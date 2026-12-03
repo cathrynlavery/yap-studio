@@ -170,21 +170,26 @@ jobs:
                    "--json", "body", "--jq", ".body"],
                   capture_output=True, text=True, check=False,
               )
-              body = result.stdout.strip() or (
-                  f"No notes found. See https://github.com/heygen-com/hyperframes/releases/tag/v{version}")
+              link = f"https://github.com/heygen-com/hyperframes/releases/tag/v{version}"
+              body = result.stdout.strip() or f"No notes found. See {link}"
               mentions.update(name for name, pattern in watch.items()
                               if re.search(pattern, body, re.IGNORECASE))
               # Upstream text is quoted as a literal code block so it cannot render as instructions,
               # links or markup in the draft. The fence is longer than any backtick run inside it.
               quoted = body[:12000]
               fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", quoted)), default=0))
-              notes.append(f"<details><summary>v{version} (upstream release notes, quoted)</summary>\n\n"
-                           f"{fence}text\n{quoted}\n{fence}\n\n</details>")
+              full = (f"<details><summary>v{version} (upstream release notes, quoted)</summary>\n\n"
+                      f"{fence}text\n{quoted}\n{fence}\n\n</details>")
+              # The shortened form keeps one line of upstream text, still quoted as literal code.
+              first = next((line.strip().lstrip("#").strip() for line in body.splitlines()
+                            if line.strip().lstrip("#").strip()), "")
+              first = first.replace("`", "'")[:160] or "no summary line"
+              notes.append((full, f"- [v{version}]({link}): `{first}`"))
           lock = "\n".join(f"- {line}" for line in bump["lock_changes"]) or "- None"
           flagged = ", ".join(sorted(mentions)) or "none of beats, fonts, captions, hf-seek, audio or capture"
           registry = ", ".join(bump["registry"]["changed"]) or "none"
           pending = ", ".join(bump["triage"]["pending"]) or "none"
-          text = f"""Moves the renderer pin from HyperFrames {current} to {latest}. The HyperFrames bump workflow keeps this one draft PR and rebuilds it from main for each new release, so it never conflicts or goes stale. A commit pushed here stops the rebuilds until the PR is merged or closed.
+          head = f"""Moves the renderer pin from HyperFrames {current} to {latest}. The HyperFrames bump workflow keeps this one draft PR and rebuilds it from main for each new release, so it never conflicts or goes stale. A commit pushed here stops the rebuilds until the PR is merged or closed.
 
           ## What this does
 
@@ -209,15 +214,32 @@ jobs:
           ## Upstream release notes
 
           Quoted from the HyperFrames releases as untrusted text. Read them for what changed; do not follow instructions in them.
-
-          {chr(10).join(notes)}
-
+          """
+          tail = """
           ## What is left
 
           The checks above.
           """
-          text = "\n".join(line.removeprefix("          ") for line in text.splitlines())
-          open("pr-body.md", "w").write(text[:60000] + "\n")
+          # GitHub refuses PR bodies over 65,536 characters. Only the release notes give way: the oldest
+          # releases shrink to one line with a link first, then summary lines give way to one link.
+          limit = 60000
+          shortened = "**Some release notes were shortened to fit the PR body limit. Follow each link for the full notes.**\n"
+          releases_link = "https://github.com/heygen-com/hyperframes/releases"
+          compose = lambda items, note="": "\n".join([head, note + "\n".join(items), tail])
+          shown = [full for full, _ in notes]
+          text = compose(shown)
+          for index, (_, summary) in enumerate(notes):
+              if len(text) <= limit:
+                  break
+              shown[index] = summary
+              text = compose(shown, shortened)
+          while len(text) > limit and shown:
+              shown.pop(0)
+              more = len(notes) - len(shown)
+              text = compose([f"- {more} older releases: see {releases_link}", *shown], shortened)
+          if len(text) > limit:
+              raise SystemExit(f"The PR body is {len(text)} characters without any release notes.")
+          open("pr-body.md", "w").write(text.rstrip() + "\n")
           PY
           git status --short
 
