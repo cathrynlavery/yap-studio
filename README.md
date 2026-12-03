@@ -254,7 +254,7 @@ yap-studio doctor --edit
 ```
 
 You need Python 3.11 or newer, [uv](https://docs.astral.sh/uv/), ffmpeg 6.1 or newer and
-Node.js 22 or newer.
+Node.js 22.19 or newer.
 To build the workspace zip from a checkout, run `uv run python scripts/build_workspace.py`. It
 writes `dist/yap-studio-workspace-<version>.zip`. [docs/install.md](https://github.com/cathrynlavery/yap-studio/blob/main/docs/install.md) has the full
 requirements, the zip builder, and plugins for Claude Code, Codex and Claude Desktop. To run each

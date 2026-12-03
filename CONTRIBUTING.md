@@ -1,7 +1,7 @@
 # Contributing
 
 Yap Studio is a Python project managed with uv. Use Python 3.11 or newer,
-ffmpeg/ffprobe 6.1 or newer, and Node 22 or newer with npm. Install `espeak-ng`
+ffmpeg/ffprobe 6.1 or newer, and Node 22.19 or newer with npm. Install `espeak-ng`
 for synthetic speech tests. See [Install](docs/install.md#requirements) for platform
 requirements and [How it works](docs/how-it-works.md) for the project layout.
 

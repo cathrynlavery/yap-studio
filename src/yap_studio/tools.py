@@ -24,7 +24,9 @@ ALLOWED_TOOLS = frozenset(
      "git"}
 )
 _STDERR_LIMIT = 64 * 1024
-MIN_NODE_MAJOR = 22
+# The pinned renderer needs undici 8.13, which requires Node 22.19 or newer.
+# Keep in sync with workspace/setup.py, which runs before the engine is installed.
+MIN_NODE_VERSION = (22, 19)
 # Keep in sync with workspace/setup.py, which runs before the engine is installed.
 HOMEBREW_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
 # Keep in sync with workspace/setup.py, which runs before the engine is installed.
@@ -52,6 +54,12 @@ def add_homebrew_path() -> None:
             os.environ["PATH"] = os.pathsep.join(folders)
 
 
+def node_version_supported(version: str | None) -> bool:
+    """Accept a `node --version` string at or above MIN_NODE_VERSION."""
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.\d+(?:[-+].*)?", (version or "").strip())
+    return match is not None and (int(match[1]), int(match[2])) >= MIN_NODE_VERSION
+
+
 @cache
 def _find_node(path: str, home: str) -> tuple[str, str, str] | None:
     """Cache a working Node/npm pair and version for this PATH and home directory."""
@@ -76,8 +84,7 @@ def _find_node(path: str, home: str) -> tuple[str, str, str] | None:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", result.stdout.strip())
-        if result.returncode == 0 and match is not None and int(match[1]) >= MIN_NODE_MAJOR:
+        if result.returncode == 0 and node_version_supported(result.stdout):
             return str(node), str(npm), result.stdout.strip()
     return None
 
