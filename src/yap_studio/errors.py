@@ -162,7 +162,7 @@ class DependencyError(YapError):
             "Node not found.",
             error_type="dependency_error",
             code="node_not_found",
-            suggested_action="Install Node 22 or newer, then try again.",
+            suggested_action="Install Node 22.19 or newer, then try again.",
         )
 
     @classmethod

@@ -11,7 +11,7 @@ from there. Install from PyPI to run the commands yourself, or from source for d
 - Python 3.11 or newer and [uv](https://docs.astral.sh/uv/getting-started/installation/).
   The checkout uses Python 3.12 by default; uv can install it for you.
 - [ffmpeg and ffprobe](https://ffmpeg.org/download.html) 6.1 or newer, on your PATH.
-- [Node.js](https://nodejs.org/en/download) 22 or newer, including npm, for captions
+- [Node.js](https://nodejs.org/en/download) 22.19 or newer, including npm, for captions
   and graphics. Verification alone does not need Node or the renderer.
 - At least 10 GB free on a local disk, plus room for your takes, intermediate layers
   and final videos. Longer projects need more space. Keep the working folder outside
@@ -57,7 +57,7 @@ several minutes.
 Clone this repository or download its source archive, open a terminal in the
 repository root, and install the system requirements above. On a Mac with Homebrew,
 `brew install uv ffmpeg node@22` installs the command-line dependencies. Yap Studio
-finds Node 22 or newer on PATH or in Homebrew's node folders. Then run:
+finds Node 22.19 or newer on PATH or in Homebrew's node folders. Then run:
 
 ```console
 uv tool install '.[asr,mcp]'

@@ -1317,7 +1317,7 @@ def test_setup_reports_one_command_for_each_missing_piece(
     assert len(calls) == 2
     output = capsys.readouterr().out
     for label in ("Install ffmpeg, which reads and writes video files.",
-                  "Install Node 22 or newer to run the renderer.",
+                  "Install Node 22.19 or newer to run the renderer.",
                   "Install the renderer and browser for video graphics.",
                   "Install the speech engine and download its model to transcribe takes."):
         assert output.count(label) == 1
@@ -2953,9 +2953,11 @@ def test_guide_opens_the_style_page_in_the_background() -> None:
 
 @pytest.mark.parametrize(("version", "npm", "returncode", "available"), [
     (None, True, 0, False), ("v20.19.0", True, 0, False),
-    ("v22.0.0", False, 0, False), ("invalid", True, 0, False),
-    ("v22.0.0", True, 1, False), ("v22.0.0", True, 0, True),
-    ("24.1.0", True, 0, True), ("v22.1.0-rc.1", True, 0, True),
+    ("v22.19.0", False, 0, False), ("invalid", True, 0, False),
+    ("v22.19.0", True, 1, False), ("v22.19.0", True, 0, True),
+    ("v22.18.9", True, 0, False), ("v22.0.0", True, 0, False),
+    ("24.1.0", True, 0, True), ("v22.20.0-rc.1", True, 0, True),
+    ("v23.0.0", True, 0, True),
 ])
 def test_setup_requires_supported_node_and_npm(
     monkeypatch: pytest.MonkeyPatch, version: str | None, npm: bool,
@@ -3006,7 +3008,7 @@ def test_setup_and_engine_node_install_places_match() -> None:
                     and any(isinstance(target, ast.Name) and target.id == name
                             for target in item.targets))
 
-    for name in ("NODE_INSTALL_PLACES", "MIN_NODE_MAJOR", "HOMEBREW_BIN_DIRS"):
+    for name in ("NODE_INSTALL_PLACES", "MIN_NODE_VERSION", "HOMEBREW_BIN_DIRS"):
         assert constant("workspace/setup.py", name) == constant("src/yap_studio/tools.py", name)
 
 
@@ -3051,7 +3053,7 @@ def test_setup_missing_node_installs_speech_and_offers_renderer_after_node(
     output = capsys.readouterr()
     assert output.err == ""
     assert "Doctor ran" in output.out
-    assert output.out.index("Install Node 22") < output.out.index("Install the renderer")
+    assert output.out.index("Install Node 22.19") < output.out.index("Install the renderer")
     assert [engine, "speech", "download"] in calls
     assert [engine, "renderer", "install"] not in calls
     node_ready = True

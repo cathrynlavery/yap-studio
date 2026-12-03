@@ -227,8 +227,7 @@ def _doctor(args: argparse.Namespace) -> int:
             node_version = tools.run_tool("node", ["--version"], timeout_s=5).stdout.strip()
         except (YapError, OSError, ValueError):
             pass
-    match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", node_version or "")
-    node_ok = npm is not None and match is not None and int(match[1]) >= tools.MIN_NODE_MAJOR
+    node_ok = npm is not None and tools.node_version_supported(node_version)
     renderer = hyperframes._npm_installed()
     browser_ok = hyperframes.installed() is not None
     lines.append(f"node     {node_version or 'not found'}")
