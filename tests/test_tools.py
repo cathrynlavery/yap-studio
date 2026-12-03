@@ -78,7 +78,7 @@ def fake_tool(
         executable = tmp_path / name
         if name == "node":
             body = ("import sys\nif sys.argv[1:] == ['--version']:\n"
-                    "    print('v22.0.0')\n    sys.exit(0)\n" + body)
+                    "    print('v22.19.0')\n    sys.exit(0)\n" + body)
             npm = tmp_path / "npm"
             npm.write_text("#!/usr/bin/env node\n")
             npm.chmod(0o755)
@@ -91,8 +91,20 @@ def fake_tool(
     return build
 
 
+@pytest.mark.parametrize(("version", "supported"), [
+    ("v22.19.0", True), ("22.19.0", True), ("v22.20.0-rc.1", True), ("v23.0.0", True),
+    ("v26.1.0\n", True), ("v22.18.9", False), ("v22.0.0", False), ("v20.19.0", False),
+    ("invalid", False), ("", False), (None, False),
+])
+def test_node_version_supported_needs_the_renderer_minimum(
+    version: str | None, supported: bool,
+) -> None:
+    assert tools.node_version_supported(version) is supported
+
+
 @pytest.mark.parametrize(("version", "returncode", "npm"), [
-    ("v22.0.0", 1, True), ("v20.0.0", 0, True), ("v22.0.0", 0, False),
+    ("v22.19.0", 1, True), ("v20.0.0", 0, True), ("v22.19.0", 0, False),
+    ("v22.18.0", 0, True),
     ("invalid", 0, True),
 ])
 def test_node_skips_unusable_first_candidate(
@@ -180,8 +192,8 @@ def test_node_install_places_prefer_path_then_newest_version(
 def test_node_finds_newest_nvm_version_under_home(
     node_bins: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    node_bins("home/.nvm/versions/node/v22.9.0/bin")
-    newest = node_bins("home/.nvm/versions/node/v22.10.0/bin")
+    node_bins("home/.nvm/versions/node/v22.19.0/bin")
+    newest = node_bins("home/.nvm/versions/node/v22.100.0/bin")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PATH", str(tmp_path / "empty"))
     monkeypatch.setattr(tools, "NODE_INSTALL_PLACES", ("~/.nvm/versions/node/*/bin",))

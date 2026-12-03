@@ -365,8 +365,7 @@ def _install_locked(*, notice: Callable[[str], None] | None, timeout_s: float) -
         else:
             shutil.rmtree(prefix)
     node_version = tools.node_version() or ""
-    match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", node_version)
-    if match is None or int(match[1]) < tools.MIN_NODE_MAJOR or tools.find_tool("npm") is None:
+    if not tools.node_version_supported(node_version) or tools.find_tool("npm") is None:
         raise DependencyError.missing_node()
     with paths.operation():
         paths.validate_output_dir(prefix.parent)

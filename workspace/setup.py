@@ -29,7 +29,9 @@ from new_project import _inbox_takes, _unused_takes, _used
 
 ROOT = Path(__file__).resolve().parent
 MIN_FREE_GB = 10
-MIN_NODE_MAJOR = 22
+# The pinned renderer needs undici 8.13, which requires Node 22.19 or newer.
+# Keep in sync with src/yap_studio/tools.py. Setup cannot import the engine yet.
+MIN_NODE_VERSION = (22, 19)
 HOME_STATE_TIMEOUT = 120
 # Keep in sync with src/yap_studio/tools.py. Setup cannot import the engine yet.
 HOMEBREW_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
@@ -257,8 +259,9 @@ def _find_node(path: str, home: str) -> tuple[str, str] | None:
             )
         except (OSError, subprocess.SubprocessError):
             continue
-        match = re.fullmatch(r"v?(\d+)\.\d+\.\d+(?:[-+].*)?", result.stdout.strip())
-        if result.returncode == 0 and match is not None and int(match[1]) >= MIN_NODE_MAJOR:
+        match = re.fullmatch(r"v?(\d+)\.(\d+)\.\d+(?:[-+].*)?", result.stdout.strip())
+        if (result.returncode == 0 and match is not None
+                and (int(match[1]), int(match[2])) >= MIN_NODE_VERSION):
             return str(node), str(npm)
     return None
 
@@ -290,7 +293,7 @@ def _engine_steps(uv: str, wheel: Path, engine: Path, hints: dict[str, str]) -> 
     if _node_available():
         return [_engine_step(uv, wheel, engine)]
     return [
-        _hint_step("node", "Install Node 22 or newer to run the renderer.", hints["node"]),
+        _hint_step("node", "Install Node 22.19 or newer to run the renderer.", hints["node"]),
         _engine_step(uv, wheel, engine, include_renderer=False),
         _renderer_step(engine),
     ]
@@ -355,7 +358,7 @@ def _missing_steps(
         else:
             steps.append(_hint_step("ffmpeg", does, hints["ffmpeg"]))
     if not report["node"]["available"]:
-        steps.append(_hint_step("node", "Install Node 22 or newer to run the renderer.",
+        steps.append(_hint_step("node", "Install Node 22.19 or newer to run the renderer.",
                                 hints["node"]))
     if not report["renderer"]["available"] or not report["renderer"]["browser"]:
         steps.append(_renderer_step(engine))

@@ -655,7 +655,7 @@ def edit_dependencies(monkeypatch: pytest.MonkeyPatch) -> Callable[[bool], None]
     def apply(present: bool) -> None:
         monkeypatch.setattr(cli.tools, "find_tool", lambda name: name if present else None)
         monkeypatch.setattr(cli.tools, "run_tool", lambda *_args, **_kwargs: SimpleNamespace(
-            stdout="v22.1.0\n"))
+            stdout="v22.19.0\n"))
         install = object() if present else None
         monkeypatch.setattr(hyperframes, "_npm_installed", lambda: install)
         monkeypatch.setattr(hyperframes, "installed", lambda: install)
