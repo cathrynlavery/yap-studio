@@ -1594,7 +1594,7 @@ def test_image_slots_refuse_paths_outside_project(
     if template in cards.OPT_IN_KINDS:
         turn_on_card_kind(layer_project, template)
     outside = layer_project.parent / f"{layer_project.name}-external.png"
-    ffmpeg.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+    ffmpeg.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
                 "color=c=red:s=640x360", "-map", "0:v:0", "-frames:v", "1",
                 str(outside)], timeout_s=30)
     shutil.copyfile(outside, layer_project / "inside.png")
@@ -1686,7 +1686,7 @@ def test_image_list_resolves_project_paths_and_tracks_each_image(
 def test_image_list_refuses_paths_outside_project(layer_project: Path, escape: str) -> None:
     enable_card_kind(layer_project, "jiggle_delete")
     outside = layer_project.parent / f"{layer_project.name}-external.png"
-    ffmpeg.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+    ffmpeg.run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-f", "lavfi", "-i",
                 "color=c=red:s=180x180", "-frames:v", "1", str(outside)], timeout_s=30)
     shutil.copyfile(outside, layer_project / "inside.png")
     if escape == "parent":
