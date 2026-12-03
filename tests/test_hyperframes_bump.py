@@ -692,14 +692,15 @@ def _pin_reply(sha: str, version: str) -> tuple[str, dict]:
 
 
 def _run_step(
-    tmp_path: Path, name: str, replies: list[tuple[str, dict]], **env: str,
+    tmp_path: Path, name: str, replies: list[tuple[str, dict]], *,
+    fakes: tuple[str, ...] = ("gh", "git"), **env: str,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], dict[str, str]]:
-    """Run a workflow step under bash -e with gh and git answered from replies."""
+    """Run a workflow step under bash -e with the fake tools answered from replies."""
     if shutil.which("jq") is None:
         pytest.skip("jq is not installed")
     tools = tmp_path / "bin"
     tools.mkdir()
-    for tool in ("gh", "git"):
+    for tool in fakes:
         (tools / tool).write_text(f"#!{sys.executable}\n{FAKE_CLI}", encoding="utf-8")
         (tools / tool).chmod(0o755)
     (tools / "replies.json").write_text(json.dumps(replies), encoding="utf-8")
@@ -847,3 +848,90 @@ def test_close_step_runs_after_a_push_or_for_a_current_standing_pr() -> None:
     )
     assert "          PR: ${{ steps.push.outputs.pr || steps.existing.outputs.pr }}" in lines
     assert "        id: push" in lines[lines.index("      - name: Open the draft PR"):start]
+
+
+BUMP_REPORT = {"lock_changes": ["hyperframes 0.8.200 -> 0.8.209"],
+               "registry": {"changed": ["blocks/title"]}, "triage": {"pending": ["blocks/title"]}}
+CHECKLIST = [
+    "## Before marking ready",
+    "- [ ] Read the notes below for anything that changes renders, captions, fonts, "
+    "`hf-seek` or `hyperframes beats`.",
+    "- [ ] The `render` CI job passes and layers match the previous pin.",
+    "- [ ] Run the registry render tests and look at registry items whose files changed: "
+    "blocks/title.",
+    "- [ ] On a Mac, run `uv run python scripts/triage_registry.py` to test-render the registry "
+    "items the triage marked pending, and commit `triage.json`: blocks/title.",
+    "- [ ] If beat detection changed, compare beat grids on real music, as in #193.",
+    "- [ ] Add what changed for creators to the pin note in `changes/hyperframes.dependencies.md`.",
+]
+LEFT = "## What is left\n\nThe checks above.\n"
+SHORTENED = ("**Some release notes were shortened to fit the PR body limit. "
+             "Follow each link for the full notes.**")
+
+
+def _release_link(version: str) -> str:
+    return f"https://github.com/heygen-com/hyperframes/releases/tag/v{version}"
+
+
+def _write_body(tmp_path: Path, notes: dict[str, str]) -> str:
+    """Run the PR body step for releases after 0.8.200 with the given upstream notes."""
+    versions = ["0.8.200", *notes, "0.9.0-beta.1"]
+    replies = [(r"^uv run python scripts/bump_hyperframes.py", {"json": BUMP_REPORT}),
+               (r"^npm view hyperframes versions", {"json": versions}),
+               *((rf"^gh release view v{re.escape(version)} ", {"json": {"body": body}})
+                 for version, body in notes.items())]
+    result, calls, _ = _run_step(
+        tmp_path, "Bump the pin and write the PR body", replies,
+        fakes=("gh", "git", "uv", "npm"), CURRENT="0.8.200", LATEST=list(notes)[-1],
+    )
+    assert result.returncode == 0, result.stderr
+    assert [call[3] for call in calls if call[:3] == ["gh", "release", "view"]] == [
+        f"v{version}" for version in notes]
+    body = (tmp_path / "pr-body.md").read_text(encoding="utf-8")
+    for line in CHECKLIST:
+        assert line in body
+    assert body.endswith(LEFT)
+    assert len(body) <= 60001
+    return body
+
+
+def test_bump_pr_body_quotes_every_release_in_full_when_it_fits(tmp_path: Path) -> None:
+    notes = {"0.8.201": "## Fixes\n- Faster seek", "0.8.209": "Captions keep their `font`."}
+    body = _write_body(tmp_path, notes)
+    assert SHORTENED not in body
+    assert "The upstream notes mention: **captions, fonts, hf-seek**." in body
+    for version, text in notes.items():
+        assert f"<summary>v{version} (upstream release notes, quoted)</summary>" in body
+        assert text in body
+    assert body.index("v0.8.201 (upstream") < body.index("v0.8.209 (upstream")
+
+
+def test_bump_pr_body_shortens_the_oldest_notes_to_a_linked_line(tmp_path: Path) -> None:
+    """Long notes shrink oldest first; the checklist and What is left always survive."""
+    notes = {f"0.8.{201 + index}": f"## Release {index} `headline`\n" + "x" * 11000
+             for index in range(8)}
+    body = _write_body(tmp_path, notes)
+    assert SHORTENED in body
+    assert "[v0.8.201](" + _release_link("0.8.201") + "): `Release 0 'headline'`" in body
+    assert "<summary>v0.8.201 (upstream" not in body
+    assert "<summary>v0.8.208 (upstream release notes, quoted)</summary>" in body
+    shortened = [version for version in notes if f"<summary>v{version} (upstream" not in body]
+    assert shortened == list(notes)[:len(shortened)]
+    for version in shortened:
+        assert f"- [v{version}]({_release_link(version)})" in body
+    assert body.index(SHORTENED) > body.index("## Upstream release notes")
+
+
+def test_bump_pr_body_links_the_releases_page_when_summaries_do_not_fit(
+    tmp_path: Path,
+) -> None:
+    notes = {f"0.8.{201 + index}": "y" * 400 for index in range(300)}
+    body = _write_body(tmp_path, notes)
+    assert SHORTENED in body
+    match = re.search(r"- (\d+) older releases: see https://github.com/heygen-com/hyperframes/"
+                      r"releases\n", body)
+    assert match is not None
+    dropped = int(match[1])
+    assert f"[v0.8.{200 + dropped}](" not in body
+    assert f"[v0.8.{201 + dropped}](" in body
+    assert "[v0.8.500](" + _release_link("0.8.500") + ")" in body
