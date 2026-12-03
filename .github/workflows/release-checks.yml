@@ -75,8 +75,8 @@ jobs:
         with:
           node-version: "22"
       - name: Install media and speech tools
-        # Retry once: bottle downloads occasionally fail on hosted runners.
-        run: brew install ffmpeg espeak-ng || { sleep 20; brew install ffmpeg espeak-ng; }
+        # Pins ffmpeg to the build the baselines were recorded with; see the script header.
+        run: sh scripts/install_ci_media_tools.sh
       - run: ffmpeg -version
       - uses: actions/cache@v6
         with:
@@ -113,8 +113,8 @@ jobs:
         with:
           node-version: "22"
       - name: Install media and speech tools
-        # Retry once: bottle downloads occasionally fail on hosted runners.
-        run: brew install ffmpeg espeak-ng || { sleep 20; brew install ffmpeg espeak-ng; }
+        # Pins ffmpeg to the build the baselines were recorded with; see the script header.
+        run: sh scripts/install_ci_media_tools.sh
       - run: ffmpeg -version
       - uses: actions/cache@v6
         with:
@@ -146,8 +146,8 @@ jobs:
         with:
           node-version: "22"
       - name: Install media and speech tools
-        # Retry once: bottle downloads occasionally fail on hosted runners.
-        run: brew install ffmpeg espeak-ng || { sleep 20; brew install ffmpeg espeak-ng; }
+        # Pins ffmpeg to the build the baselines were recorded with; see the script header.
+        run: sh scripts/install_ci_media_tools.sh
       - run: ffmpeg -version
       - run: uv sync --locked
       - run: uv cache prune --ci

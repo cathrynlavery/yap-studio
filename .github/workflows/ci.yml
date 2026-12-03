@@ -74,8 +74,8 @@ jobs:
           echo "YAP_STUDIO_PUPPETEER=$RUNNER_TEMP/pin-browser/node_modules/puppeteer" >> "$GITHUB_ENV"
           node -e 'Promise.resolve(require(process.argv[1]).executablePath()).then((path) => console.log("YAP_STUDIO_CHROME=" + path))' "$RUNNER_TEMP/pin-browser/node_modules/puppeteer" >> "$GITHUB_ENV"
       - name: Install media and speech tools
-        # Retry once: bottle downloads occasionally fail on hosted runners.
-        run: brew install ffmpeg espeak-ng || { sleep 20; brew install ffmpeg espeak-ng; }
+        # Pins ffmpeg to the build the baselines were recorded with; see the script header.
+        run: sh scripts/install_ci_media_tools.sh
       - run: ffmpeg -version
       - run: uv sync --locked --extra mcp
       - name: Install shared renderer
@@ -85,6 +85,8 @@ jobs:
       - run: uv run pytest -v -n 3 --dist=worksteal -m "not render and not asr and not helpers" --durations=20 -o faulthandler_timeout=600
       - name: Keep logs from failed tests
         if: failure()
+        # A slow upload must not use up the job timeout and hide the test failures as a cancel.
+        timeout-minutes: 5
         uses: actions/upload-artifact@v7
         with:
           name: failed-tests-shard-${{ matrix.shard }}
