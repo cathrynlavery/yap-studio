@@ -18,8 +18,30 @@ from yap_studio.covers.render import prepare_assets, render_cover
 from yap_studio.errors import OutputPathError, ValidationError, YapError
 from yap_studio.faces.project import cut_faces
 from yap_studio.project.status import ProjectContext
+from yap_studio.taste.covers import is_coral_hex
+from yap_studio.taste.model import TasteError
+from yap_studio.taste.store import load_taste
 
 SCHEMA = "yap-studio/cover@1"
+
+
+def check_cover_taste(blocks, rules=None) -> list[str]:
+    """Gate planned text colours and return the approved cover rule identities."""
+    if rules is None:
+        try:
+            rules = load_taste().rules
+        except (TasteError, OSError):
+            rules = ()
+    approved = [r for r in rules if r["scope"] == "covers" and r["status"] == "approved"]
+    for rule in approved:
+        if rule["machine"] == {"kind": "cover_check", "rule": "no_coral_text"} and any(
+            is_coral_hex(block.get(key)) for block in blocks for key in ("color", "accent_color")
+        ):
+            error = ValidationError(
+                "accent", f"coral text is blocked by your cover taste rule {rule['id']}")
+            error.suggested_action = "Set a non-coral brand accent on the style page."
+            raise error
+    return [r["id"] for r in approved]
 
 
 def require_finished(project_dir: Path, name: str | None = None) -> tuple[Path, Path]:
@@ -154,9 +176,11 @@ def _run(args: argparse.Namespace) -> int:
                                         face_boxes=tuple((f.box.x, f.box.y, f.box.w, f.box.h)
                                                          for f in faces.frames[chosen.frame])
                                         if shape == 'horizontal' else ())
-                rendered = render_cover(work, assets, style, args.look,
-                                        {key: value for key, value in values.items()
-                                         if value is not None})
+                given = {key: value for key, value in values.items() if value is not None}
+                plan = plan_blocks(args.look, given, style.data, face_box=assets.face_box,
+                                   shape=assets.shape, face_boxes=assets.face_boxes)
+                taste_rules = check_cover_taste(plan.blocks)
+                rendered = render_cover(work, assets, style, args.look, given)
                 matte_hash = receipt.sha256_file(assets.matte) if assets.matte else None
                 paths.validate_output_dir(png.parent)
                 outputs = ([{"path": str(png), "sha256": receipt.sha256_file(png)}]
@@ -183,6 +207,7 @@ def _run(args: argparse.Namespace) -> int:
                            "inset": receipt.sha256_file(inset) if inset else None,
                            "matte": matte_hash},
                 "renderer_version": rendered.renderer_version,
+                "taste_rules": taste_rules,
                 "checks": rendered.checks,
             }
             report = receipt.build_receipt(

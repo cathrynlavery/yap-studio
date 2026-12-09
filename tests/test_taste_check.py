@@ -660,3 +660,24 @@ def test_verify_fails_named_rule_on_the_same_finished_render(
     assert absent["checks"]["taste.rules"] == {
         "ran": False, "status": "skipped", "reason": "no taste record next to this render",
     }
+
+
+def test_cover_rule_is_skipped_by_video_resolution_and_check(tmp_path, capsys) -> None:
+    from test_taste_covers import approved_cover
+
+    identity = approved_cover()["id"]
+    application = render_style()
+    assert application.applied == () and application.enforced == ()
+    assert application.skipped == ({"id": identity, "reason": "not_a_style_rule"},)
+    media = tmp_path / "final.mp4"
+    media.write_bytes(b"synthetic render")
+    write_taste_record(media, application)
+    measure = Mock(side_effect=AssertionError("cover rules must not measure video style"))
+    checked = check_taste(media, read_taste_record(media), measure=measure)
+    assert checked.findings == []
+    row, = checked.rules
+    assert row["id"] == identity and row["status"] == "skipped"
+    assert row["reason"] == "not_a_style_rule"
+    measure.assert_not_called()
+    assert cli.main(["taste", "check", str(media), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["rules"] == checked.rules

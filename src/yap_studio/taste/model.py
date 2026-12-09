@@ -17,6 +17,7 @@ from yap_studio.style import loader
 TASTE_SCHEMA = "yap-studio/taste@1"
 PROPOSALS_SCHEMA = "yap-studio/taste-proposals@1"
 SNAPSHOT_SCHEMA = "yap-studio/taste-snapshot@1"
+SCOPES = ("cut", "captions", "cards", "broll", "pacing", "music", "covers")
 _BODY_FIELDS = ("scope", "condition", "sentence", "machine", "sources", "context")
 _IDENTITY_FIELDS = ("scope", "condition", "sentence", "machine")
 _SECTION_SCOPES = {
@@ -147,7 +148,7 @@ def _machine(value: Any, scope: str, location: str) -> None:
     if not isinstance(value, Mapping):
         raise TasteError(location, "expected object or null")
     kind = value.get("kind")
-    _choice(kind, ("style_field", "filler_word", "placement"), f"{location}.kind")
+    _choice(kind, ("style_field", "filler_word", "placement", "cover_check"), f"{location}.kind")
     if kind == "style_field":
         data = _object(value, ("kind", "field", "value"), location)
         section = validate_style_field(data["field"], data["value"], location)
@@ -160,6 +161,10 @@ def _machine(value: Any, scope: str, location: str) -> None:
             raise TasteError(f"{location}.word", "no double or trailing spaces")
         _choice(data["position"], ("leading", "anywhere"), f"{location}.position")
         expected_scope = "cut"
+    elif kind == "cover_check":
+        data = _object(value, ("kind", "rule"), location)
+        _choice(data["rule"], ("no_coral_text", "no_repeated_shot"), f"{location}.rule")
+        expected_scope = "covers"
     else:
         data = _object(value, ("kind", "layer", "rule"), location)
         _choice(data["layer"], ("captions", "title", "cards"), f"{location}.layer")
@@ -177,11 +182,26 @@ def _sources(value: Any, location: str) -> None:
         if not isinstance(source, Mapping):
             raise TasteError(item, "expected object")
         kind = source.get("type")
-        _choice(kind, ("comment", "measurement", "answer"), f"{item}.type")
+        _choice(kind, ("comment", "measurement", "answer", "statement", "decision"),
+                f"{item}.type")
         if kind == "answer":
             data = _object(source, ("type", "question", "answer"), item)
             _choice(data["question"], ("never",), f"{item}.question")
             _string(data["answer"], f"{item}.answer", minimum=1, maximum=200, stripped=True)
+        elif kind == "statement":
+            data = _object(source, ("type", "quote", "date"), item)
+            _string(data["quote"], f"{item}.quote", minimum=1, maximum=500)
+            _pattern(data["date"], re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}"), f"{item}.date")
+            try:
+                datetime.strptime(data["date"], "%Y-%m-%d")
+            except ValueError as exc:
+                raise TasteError(f"{item}.date", "expected a valid date") from exc
+        elif kind == "decision":
+            data = _object(source, ("type", "media_sha256", "media_name", "decision"), item)
+            _string(data["media_name"], f"{item}.media_name", minimum=1, maximum=255)
+            if any(char in data["media_name"] for char in "/\\\x00"):
+                raise TasteError(f"{item}.media_name", "expected a file name without separators")
+            _choice(data["decision"], ("approved", "scrapped"), f"{item}.decision")
         elif kind == "comment":
             data = _object(
                 source,
@@ -220,7 +240,7 @@ def _sources(value: Any, location: str) -> None:
                 _integer(frame, f"{item}.frames[{offset}]")
                 if offset and frame <= frames[offset - 1]:
                     raise TasteError(f"{item}.frames[{offset}]", "frames must be sorted and unique")
-        if kind != "answer":
+        if kind not in ("answer", "statement"):
             _pattern(data["media_sha256"], _HASH, f"{item}.media_sha256")
 
 
@@ -229,9 +249,7 @@ def validate_body(value: Any, location: str = "proposal", *, defaults: bool = Fa
     if defaults and isinstance(value, Mapping):
         value = {"condition": None, "machine": None, "context": None, **value}
     data = _object(value, _BODY_FIELDS, location)
-    _choice(
-        data["scope"], ("cut", "captions", "cards", "broll", "pacing", "music"), f"{location}.scope"
-    )
+    _choice(data["scope"], SCOPES, f"{location}.scope")
     _condition(data["condition"], f"{location}.condition")
     _string(data["sentence"], f"{location}.sentence", minimum=1, maximum=280, stripped=True)
     _machine(data["machine"], data["scope"], f"{location}.machine")

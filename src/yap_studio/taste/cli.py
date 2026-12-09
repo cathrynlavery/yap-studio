@@ -11,9 +11,10 @@ from typing import Any
 
 from yap_studio.errors import InputError, YapError
 from yap_studio.taste.check import check_taste
+from yap_studio.taste.covers import check_covers
 from yap_studio.taste.inbox import propose
 from yap_studio.taste.learn import learn, measure_style
-from yap_studio.taste.model import TasteRefusal
+from yap_studio.taste.model import SCOPES, TasteRefusal
 from yap_studio.taste.render import read_taste_record
 from yap_studio.taste.store import (
     add_proposals,
@@ -36,8 +37,15 @@ def _line(rule: dict[str, Any], *, show_status: bool = False) -> str:
         text += f" (filler word {json.dumps(machine['word'])}, {machine['position']})"
     elif machine is not None and machine["kind"] == "placement":
         text += f" (placement: {machine['layer']} {machine['rule']})"
+    elif machine is not None and machine["kind"] == "cover_check":
+        text += f" (cover check: {machine['rule']})"
     if any(source["type"] == "answer" for source in rule["sources"]):
         text += " (From your setup answers)"
+    for source in rule["sources"]:
+        if source["type"] == "statement":
+            text += f" (From what you said on {source['date']})"
+        elif source["type"] == "decision":
+            text += f" (From your review: {source['decision']})"
     if show_status:
         text += f" [{rule['status']}]"
     return text
@@ -48,7 +56,15 @@ def _run(args: argparse.Namespace) -> int:
     exit_status = 0
     try:
         command = args.taste_command
-        if command == "check":
+        if command == "check-covers":
+            result = check_covers(args.images)
+            lines = [f"{row['rule_id']} {row['check']}: {row['message']}"
+                     for row in result["findings"]]
+            lines.append(f"Cover checks: {result['status'].replace('_', ' ')} "
+                         f"({len(result['checked'])} images, {len(result['findings'])} findings).")
+            text = "\n".join(lines)
+            exit_status = int(result["status"] == "fail")
+        elif command == "check":
             media = Path(args.video).expanduser()
             record = read_taste_record(media)
             if record is None:
@@ -130,6 +146,9 @@ def _run(args: argparse.Namespace) -> int:
             pending = [
                 item for item in proposals.proposals if args.all or item["status"] == "proposed"
             ]
+            if args.scope:
+                rules = [rule for rule in rules if rule["scope"] == args.scope]
+                pending = [item for item in pending if item["scope"] == args.scope]
             result = {
                 "revision": taste.revision,
                 "sha256": snapshot.sha256,
@@ -138,9 +157,12 @@ def _run(args: argparse.Namespace) -> int:
                 "history": taste.to_json()["history"],
                 "paths": {"taste": str(taste_path()), "proposals": str(proposals_path())},
             }
+            if args.scope:
+                result["scope"] = args.scope
             summary = (
                 f"Taste revision {taste.revision} ({snapshot.sha256[:12]}), "
-                f"{len(snapshot.rules)} approved, {len(proposals.pending)} proposed"
+                f"{sum(r['status'] == 'approved' for r in rules)} approved, "
+                f"{sum(p['status'] == 'proposed' for p in pending)} proposed"
             )
             lines = [summary, *(_line(item, show_status=True) for item in (*rules, *pending))]
             if args.all:
@@ -192,7 +214,7 @@ def _run(args: argparse.Namespace) -> int:
             print(f"error: {exc.message}", file=sys.stderr)
             if exc.suggested_action:
                 print(f"fix: {exc.suggested_action}", file=sys.stderr)
-        if args.taste_command == "check":
+        if args.taste_command in ("check", "check-covers"):
             return 2
         return 3 if isinstance(exc, TasteRefusal) or exc.code == "unsafe_path" else 2
     if args.json:
@@ -208,6 +230,10 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     commands = parser.add_subparsers(dest="taste_command", required=True)
     child = commands.add_parser("check", help="check the approved rules applied to a render")
     child.add_argument("video", metavar="VIDEO")
+    child.add_argument("--json", action="store_true")
+    child.set_defaults(func=_run)
+    child = commands.add_parser("check-covers", help="check approved cover rules against images")
+    child.add_argument("images", nargs="+", metavar="IMAGE")
     child.add_argument("--json", action="store_true")
     child.set_defaults(func=_run)
     child = commands.add_parser(
@@ -240,6 +266,7 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
         child.set_defaults(func=_run)
         if command == "show":
             child.add_argument("--all", action="store_true")
+            child.add_argument("--scope", choices=SCOPES)
         elif command == "propose":
             child.add_argument("project", metavar="PROJECT")
             child.add_argument("file", metavar="FILE")
