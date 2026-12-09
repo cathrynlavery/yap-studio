@@ -94,6 +94,7 @@ const el = {
   findingsList: $('findings-list'), findingsStatus: $('findings-status'),
   findingMarkers: $('finding-markers'),
   fileDecision: $('file-decision'), fileApprove: $('file-approve'), fileUndo: $('file-undo'),
+  fileScrap: $('file-scrap'), fileUnscrap: $('file-unscrap'),
   fileSend: $('file-send'), fileDecisionStatus: $('file-decision-status'),
 };
 const composeTargetButtons = Object.keys(TARGET_NAMES).map((target) =>
@@ -1985,13 +1986,19 @@ function renderDecision() {
   el.fileDecision.hidden = !decision;
   if (!decision) return;
   const approved = Boolean(decision.approved);
+  const scrapped = Boolean(decision.scrapped);
   el.fileDecision.classList.toggle('approved', approved);
+  el.fileDecision.classList.toggle('scrapped', scrapped);
   const blocked = offline || decisionBusy || Boolean(review.media_changed) || composeBusy
     || draftOpen();
-  el.fileApprove.hidden = approved;
+  el.fileApprove.hidden = approved || scrapped;
   el.fileApprove.disabled = blocked;
+  el.fileScrap.hidden = scrapped;
+  el.fileScrap.disabled = blocked;
   el.fileUndo.hidden = !approved;
   el.fileUndo.disabled = blocked;
+  el.fileUnscrap.hidden = !scrapped;
+  el.fileUnscrap.disabled = blocked;
   el.fileSend.disabled = blocked || unsentFixCount() === 0;
   if (nextVideoTimer === null) el.fileDecisionStatus.textContent = fileDecisionText(decision);
 }
@@ -2058,10 +2065,12 @@ async function decideFile(action) {
   renderDecision();
   let decided = false;
   try {
-    const result = await api(action === 'send' ? 'api/rounds' : 'api/approve',
-      action === 'undo' ? {method: 'DELETE'} : {method: 'POST', body: {}});
+    const path = action === 'send' ? 'api/rounds'
+      : action === 'scrap' || action === 'unscrap' ? 'api/scrap' : 'api/approve';
+    const undo = action === 'undo' || action === 'unscrap';
+    const result = await api(path, undo ? {method: 'DELETE'} : {method: 'POST', body: {}});
     review.decision = result.decision;
-    decided = action !== 'undo';
+    decided = !undo;
     showStatus('');
   } catch (error) {
     showStatus(errorMessage(error));
@@ -3306,7 +3315,9 @@ function wireEvents() {
   el.rollback.addEventListener('click', () => releaseVersion('rollback'));
   el.approve.addEventListener('click', () => releaseVersion('approve'));
   el.fileApprove.addEventListener('click', () => decideFile('approve'));
+  el.fileScrap.addEventListener('click', () => decideFile('scrap'));
   el.fileUndo.addEventListener('click', () => decideFile('undo'));
+  el.fileUnscrap.addEventListener('click', () => decideFile('unscrap'));
   el.fileSend.addEventListener('click', () => decideFile('send'));
   el.makeFinal?.addEventListener('click', requestFinal);
   for (const link of [el.downloadVideo, el.downloadReport]) {

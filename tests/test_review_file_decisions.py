@@ -115,6 +115,7 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
     server, _, _ = review
     page = list_page(server)
     assert page.count("Not reviewed") == 3
+    assert '<details class="review-approved"' not in page
     start = re.search(r'id="start-reviewing" class="button-link primary" href="([^"]+)"', page)
     assert start and start.group(1).startswith("v/1/?t=")
     assert f"#list={server.list_token}" in start.group(1)
@@ -126,7 +127,12 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
     assert next_open(server, 1) == 2
     statuses = [item["status"]["label"] for item in listing(server)["videos"]]
     assert statuses == ["Approved", "Not reviewed", "Not reviewed"]
-    assert 'class="review-status approved">Approved<' in list_page(server)
+    main, approved_rows = list_page(server).split('<details class="review-approved">')
+    assert '<summary>Approved (1)</summary>' in approved_rows
+    assert 'class="review-status approved">Approved<' in approved_rows
+    assert 'href="v/1/' not in main and 'href="v/1/' in approved_rows
+    for number in (2, 3):
+        assert f'href="v/{number}/' in main and f'href="v/{number}/' not in approved_rows
 
     api(server, 2, "POST", "/api/comments", {"text": "Trim the start", "start_frame": 3})
     sent = api(server, 2, "POST", "/api/rounds", {})["decision"]
@@ -138,6 +144,7 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
     assert next_open(server, 3) is None
     page = list_page(server)
     assert "Every video has a decision." in page and "Start reviewing" not in page
+    assert '<summary>Approved (2)</summary>' in page
     assert [item["status"]["label"] for item in listing(server)["videos"]] == [
         "Approved", "Notes sent (1 fix)", "Approved"]
 
@@ -152,6 +159,33 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
         {"id": item["id"], "revision": item["updated_at"], "kind": "fix"}
         for item in second["comments"]]
     assert [item["kind"] for item in second["comments"]] == ["fix"]
+
+
+def test_scrap_moves_to_scrapped_section_and_undo_restores(review) -> None:
+    server, store, clips = review
+    decision = api(server, 1, "POST", "/api/scrap", {})["decision"]
+    assert decision["scrapped"]["reviewer"] == "Sample Reviewer"
+    assert decision["scrapped"]["scrapped_at"].endswith("Z")
+    assert decision["approved"] is None
+    assert listing(server)["videos"][0]["status"]["label"] == "Scrapped"
+    main, scrapped_rows = list_page(server).split('<details class="review-scrapped">')
+    scrapped_rows, after = scrapped_rows.split('</details>', 1)
+    assert '<summary>Scrapped (1)</summary>' in scrapped_rows
+    assert 'aria-label="Scrapped videos"' in scrapped_rows
+    assert 'href="v/1/' in scrapped_rows and 'href="v/1/' not in main + after
+    assert (f'</a><button type="button" class="review-unscrap" data-video="1" '
+            f'data-token="{server.videos[0].token}">Undo scrap</button>') in scrapped_rows
+    assert clips[0].is_file()
+    status, payload = call(server, "GET", "/v/1/api/export.json", server.videos[0].token)
+    assert status == 200 and json.loads(payload)["scrapped"] == decision["scrapped"]
+    approved = api(server, 1, "POST", "/api/approve", {})["decision"]
+    assert approved["scrapped"] is None and approved["approved"] is not None
+    assert api(server, 1, "POST", "/api/scrap", {})["decision"]["approved"] is None
+    assert api(server, 1, "DELETE", "/api/scrap")["decision"]["scrapped"] is None
+    assert listing(server)["videos"][0]["status"]["label"] == "Not reviewed"
+    assert 'href="v/1/' in list_page(server).split('<details', 1)[0]
+    document = store.root / "decisions" / f"{server.videos[0].sha256}.json"
+    assert "scrapped" not in json.loads(document.read_text())
 
 
 def test_undo_approval_and_send_needs_a_fix(review) -> None:
@@ -225,6 +259,9 @@ def test_single_file_review_approves_without_a_list(tmp_path: Path) -> None:
 
 def test_decision_status_labels() -> None:
     assert decision_status(None) is None
+    assert decision_status({"scrapped": {"scrapped_at": "x", "reviewer": None},
+                            "approved": {"approved_at": "x", "reviewer": None},
+                            "notes_sent": None}) == {"state": "scrapped", "label": "Scrapped"}
     assert decision_status({"approved": {"approved_at": "x", "reviewer": None},
                             "notes_sent": None})["label"] == "Approved"
     assert decision_status({"approved": None, "notes_sent": {"fixes": 2}})["label"] == (
@@ -265,7 +302,7 @@ def test_browser_approves_and_opens_the_next_video(review, tmp_path: Path) -> No
     assert result["errors"] == []
     assert result["undoShown"] is True
     assert result["approveBlockedByDraft"] is True
-    assert result["final"] == ["Approved", "Notes sent (1 fix)", "Approved"]
+    assert result["final"] == ["Notes sent (1 fix)", "Approved", "Approved"]
     assert result["allDecided"] == "Every video has a decision."
     for key in ("phoneUndo", "phoneApprove"):
         box = result[key]

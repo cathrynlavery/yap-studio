@@ -125,6 +125,8 @@ def decision_status(decision: dict | None) -> dict | None:
     """Name a file review's decision for the list page, or None for project reviews."""
     if decision is None:
         return None
+    if decision.get("scrapped") is not None:
+        return {"state": "scrapped", "label": "Scrapped"}
     if decision["approved"] is not None:
         return {"state": "approved", "label": "Approved"}
     sent = decision["notes_sent"]
@@ -664,6 +666,15 @@ class ReviewServer:
                     review.store.approve_media(self._selected.sha256)
                 self._json(200, {"decision": self._decision_json()})
 
+            def _file_scrap(self) -> None:
+                if self.command == "DELETE":
+                    review.store.clear_media_scrap(self._selected.sha256)
+                else:
+                    if self.headers.get("Content-Length") is not None and self._body():
+                        raise ValidationError("body", "must be an empty JSON object")
+                    review.store.scrap_media(self._selected.sha256)
+                self._json(200, {"decision": self._decision_json()})
+
             def _file_send(self) -> None:
                 if self.headers.get("Content-Length") is not None and self._body():
                     raise ValidationError("body", "must be an empty JSON object")
@@ -1088,6 +1099,7 @@ class ReviewServer:
                     if series is None:
                         decision = review.store.decision(facts.sha256)
                         value["approved"] = decision["approved"]
+                        value["scrapped"] = decision["scrapped"]
                         value["notes_sent"] = decision["notes_sent"]
                     payload = (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode(
                         "utf-8"
@@ -1359,6 +1371,8 @@ class ReviewServer:
 
             def _list_page(self) -> None:
                 items: list[str] = []
+                approved: list[str] = []
+                scrapped: list[str] = []
                 listing = self._list_json()
                 for number, (video, item) in enumerate(
                     zip(review.videos, listing["videos"], strict=True), 1
@@ -1372,12 +1386,19 @@ class ReviewServer:
                     state = escape(status["state"], quote=True) if status else ""
                     label = (f'<span class="review-status {state}">{escape(status["label"])}'
                              "</span>") if status else ""
-                    items.append(
+                    undo = (
+                        '<button type="button" class="review-unscrap" '
+                        f'data-video="{escape(str(number), quote=True)}" '
+                        f'data-token="{escape(video.token, quote=True)}">Undo scrap</button>'
+                    ) if state == "scrapped" else ""
+                    bucket = (scrapped if state == "scrapped" else
+                              approved if state == "approved" else items)
+                    bucket.append(
                         f'<li><a href="{link}"><img class="review-thumbnail" '
                         f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
                         'alt="" loading="lazy" width="160" height="90">'
                         f'<span class="review-details"><span>{escape(video.media.name)}</span>'
-                        f'<span class="muted">{length}</span>{label}</span></a></li>'
+                        f'<span class="muted">{length}</span>{label}</span></a>{undo}</li>'
                     )
                 start = next((item for item in listing["videos"]
                               if item["status"] and item["status"]["state"] == "open"), None)
@@ -1388,8 +1409,22 @@ class ReviewServer:
                     action = '<p id="start-reviewing" class="muted">Every video has a decision.</p>'
                 else:
                     action = ""
+                approved_section = (
+                    '<details class="review-approved">'
+                    f'<summary>Approved ({len(approved)})</summary>'
+                    '<ul class="review-list" aria-label="Approved videos">'
+                    + "\n".join(approved) + '</ul></details>'
+                ) if approved else ""
+                scrapped_section = (
+                    '<details class="review-scrapped">'
+                    f'<summary>Scrapped ({len(scrapped)})</summary>'
+                    '<ul class="review-list" aria-label="Scrapped videos">'
+                    + "\n".join(scrapped) + '</ul></details>'
+                ) if scrapped else ""
                 page = (_STATIC / "list.html").read_text(encoding="utf-8")
                 payload = self._with_manifest(page.replace("<!-- videos -->", "\n".join(items))
+                                              .replace("<!-- approved -->", approved_section)
+                                              .replace("<!-- scrapped -->", scrapped_section)
                                               .replace("<!-- start -->", action))
                 self._bytes(200, payload, "text/html; charset=utf-8")
 
@@ -1462,7 +1497,7 @@ class ReviewServer:
                 retry = _RETRY_PATH.fullmatch(path)
                 if path in {"/media", "/voice-fix-audio", "/api/download", "/api/download/report"}:
                     allowed = {"GET", "HEAD"}
-                elif path == "/api/approve":
+                elif path in {"/api/approve", "/api/scrap"}:
                     allowed = {"POST", "DELETE"}
                 elif path in {"/api/comments", "/api/rounds", "/api/questions/answer",
                               "/api/restore", "/api/cut", "/api/rollback", "/api/taste",
@@ -1495,6 +1530,9 @@ class ReviewServer:
                     )
                     return
                 file_review = getattr(self._video, "series", None) is None
+                if path == "/api/scrap" and not file_review:
+                    self._error(404, "not_found", "route not found")
+                    return
                 if path in {"/api/rollback", "/api/approve", "/api/download",
                             "/api/download/report", "/api/final"} and not (
                     file_review and path == "/api/approve"
@@ -1509,7 +1547,7 @@ class ReviewServer:
                                     "/api/comments", "/api/rounds",
                                     "/api/questions/answer", "/api/restore", "/api/cut",
                                     "/api/captions", "/api/caption-fixes", "/api/thumbnail"}
-                           or (file_review and path == "/api/approve")
+                           or (file_review and path in {"/api/approve", "/api/scrap"})
                            or match is not None or retry is not None)
                 if guarded and self._selected._media_changed():
                     self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
@@ -1528,6 +1566,8 @@ class ReviewServer:
                     self._json(200, self._review_json())
                 elif path == "/api/approve" and file_review:
                     self._file_approve()
+                elif path == "/api/scrap" and file_review:
+                    self._file_scrap()
                 elif path == "/api/rounds" and file_review:
                     self._file_send()
                 elif path in {"/api/rollback", "/api/approve"}:

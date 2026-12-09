@@ -72,11 +72,12 @@ async function run(listUrl, resultFile, shots) {
     });
     await phone.setViewport({width: 390, height: 844, isMobile: true, hasTouch: true});
     await phone.goto(listUrl);
+    await phone.tap('.review-approved summary');
     await phone.waitForFunction(() => [...document.querySelectorAll('.review-thumbnail')]
       .every((image) => image.naturalWidth > 0));
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await shot(phone, '5-phone-list');
-    await phone.tap('.review-list li:first-child a');
+    await phone.tap('.review-approved li:first-child a');
     await videoPage(phone, 1);
     assert.equal(await phone.$eval('#video', (node) => node.playbackRate), 1);
     await phone.select('#playback-speed', '1.5');
