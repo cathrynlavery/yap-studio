@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 from yap_studio import ffmpeg
-from yap_studio.errors import ProcessingError, ValidationError
+from yap_studio.errors import InputError, ProcessingError, ValidationError, YapError
 from yap_studio.treatments import layers
 from yap_studio.treatments.layers import TextLayer, render_layers
 from yap_studio.treatments.model import (
@@ -29,11 +29,13 @@ FPS = Fraction(30000, 1001)
 STYLE = Style(box_font="Helvetica", word_font="Georgia", reveal_font="Helvetica")
 
 
-@pytest.fixture(scope="module", autouse=True)
-def require_ass() -> None:
-    result = ffmpeg.run(["ffmpeg", "-filters"], timeout_s=30)
-    if not any(" ass " in line for line in result.stdout.splitlines()):
-        pytest.skip("ffmpeg was built without the libass ass filter")
+try:
+    _libass_available = ffmpeg.has_filters(["ass"])["ass"]
+except (YapError, OSError):
+    _libass_available = False
+needs_libass = pytest.mark.skipif(
+    not _libass_available, reason="ffmpeg lacks libass (ass filter)",
+)
 
 
 def render(plan: Plan, out_dir: Path, **kwargs: object) -> tuple[TextLayer, ...]:
@@ -63,6 +65,7 @@ def box_pixels(layer: TextLayer, frame: np.ndarray) -> np.ndarray:
     return frame[y-layer.y:y-layer.y+h, x-layer.x:x-layer.x+w]
 
 
+@needs_libass
 def test_white_box_pixels_and_movie_contract(tmp_path: Path) -> None:
     beat = TextBoxBeat("hook", 0, 1, ("H H",))
     plan = Plan((beat,), STYLE)
@@ -101,6 +104,7 @@ def test_white_box_pixels_and_movie_contract(tmp_path: Path) -> None:
     ("black_box", (0, 0, 0), 209),
     ("accent_box", (247, 89, 31), 255),
 ])
+@needs_libass
 def test_box_palette_and_opacity(tmp_path: Path, look: str,
                                  rgb: tuple[int, ...], alpha: int) -> None:
     (layer,) = render(Plan((TextBoxBeat("hook", 0, 1, ("HI",), look=look),), STYLE), tmp_path)
@@ -109,6 +113,7 @@ def test_box_palette_and_opacity(tmp_path: Path, look: str,
     assert np.any(np.all(pixels[:, :, :3] == 255, axis=2) & (pixels[:, :, 3] == 255))
 
 
+@needs_libass
 def test_outline_has_no_rectangle(tmp_path: Path) -> None:
     (layer,) = render(Plan((TextBoxBeat("hook", 0, 1, ("I     I",), look="outline"),), STYLE),
                       tmp_path)
@@ -119,6 +124,7 @@ def test_outline_has_no_rectangle(tmp_path: Path) -> None:
     assert np.any(np.all(pixels[:, :, :3] == 0, axis=2) & (pixels[:, :, 3] > 100))
 
 
+@needs_libass
 def test_staggered_boxes_and_first_seen_order(tmp_path: Path) -> None:
     beat = TextBoxBeat("stack", 0, 2, ("One", "Second", "Three"),
                        line_starts_s=(0, .5, 1))
@@ -135,6 +141,7 @@ def test_staggered_boxes_and_first_seen_order(tmp_path: Path) -> None:
     assert [layer.frames for layer in ordered] == [60, 45, 30]
 
 
+@needs_libass
 def test_behind_words_fit_color_italic_and_centre(tmp_path: Path) -> None:
     beat = BehindWordsBeat("words", 1, (BehindWord("GO", 0),
                                       BehindWord("EVERYONE", .5, accent=True, italic=True)))
@@ -160,6 +167,7 @@ def test_behind_words_fit_color_italic_and_centre(tmp_path: Path) -> None:
     assert left < 65 or left + painted[2] > 1015
 
 
+@needs_libass
 def test_behind_word_too_wide_at_minimum(tmp_path: Path) -> None:
     beat = BehindWordsBeat("wide", 1, (BehindWord("W" * 14, 0),))
     with pytest.raises(ValidationError, match=r"beats\[0\].*wide.*shorten the line"):
@@ -167,6 +175,7 @@ def test_behind_word_too_wide_at_minimum(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("*.mov"))
 
 
+@needs_libass
 def test_shadow_prevents_word_fitting_at_minimum(tmp_path: Path) -> None:
     renderer = layers._Renderer("Georgia", "word_font", tmp_path, FPS)
     assert renderer.measure(("EVERYTHING",), 160, True, "beats[0]", "wide")[2] <= 950
@@ -176,6 +185,7 @@ def test_shadow_prevents_word_fitting_at_minimum(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("*.mov"))
 
 
+@needs_libass
 def test_soft_shadow_stays_black(tmp_path: Path) -> None:
     beat = BehindWordsBeat("shadow", 1, (BehindWord("GO", 0),))
     (layer,) = render(Plan((beat,), replace(STYLE, text_color="#000000")), tmp_path)
@@ -187,6 +197,7 @@ def test_soft_shadow_stays_black(tmp_path: Path) -> None:
     assert np.any((alpha > 0) & (alpha < 115))
 
 
+@needs_libass
 def test_cutout_fits_and_reuses_longest_window(tmp_path: Path) -> None:
     beat = CutoutRevealBeat("reveal", 0, 4, ("LONGER HEADLINE", "SECOND LINE"), reveal_s=1)
     plan = Plan((beat,), STYLE)
@@ -203,6 +214,7 @@ def test_cutout_fits_and_reuses_longest_window(tmp_path: Path) -> None:
         assert renderer.measure((line,), layer.size_px, False, "beats[0]", beat.id)[2] <= 950
 
 
+@needs_libass
 def test_cutout_refuses_at_minimum(tmp_path: Path) -> None:
     beat = CutoutRevealBeat("wide", 0, 3, ("W" * 40,))
     with pytest.raises(ValidationError, match="wide.*shorten the line"):
@@ -210,6 +222,7 @@ def test_cutout_refuses_at_minimum(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("style_key", ["box_font", "word_font", "reveal_font"])
+@needs_libass
 def test_missing_font_refused(tmp_path: Path, style_key: str) -> None:
     beat = {"box_font": TextBoxBeat("font", 0, 1, ("Hello",)),
             "word_font": BehindWordsBeat("font", 1, (BehindWord("Hello", 0),)),
@@ -229,6 +242,7 @@ def test_missing_font_refused(tmp_path: Path, style_key: str) -> None:
     (BehindWordsBeat("high-word", 1, (BehindWord("GO", 0),), y=280), "move y down"),
     (CutoutRevealBeat("low-reveal", 0, 3, ("HELLO",), y=1479), "move y up or shorten"),
 ])
+@needs_libass
 def test_geometry_refusals(tmp_path: Path, beat: object, fix: str) -> None:
     with pytest.raises(ValidationError) as error:
         render(Plan((beat,), STYLE), tmp_path)
@@ -237,6 +251,7 @@ def test_geometry_refusals(tmp_path: Path, beat: object, fix: str) -> None:
     assert not list(tmp_path.glob("*.mov"))
 
 
+@needs_libass
 def test_validate_all_geometry_before_encoding(tmp_path: Path) -> None:
     plan = Plan((TextBoxBeat("good", 0, 1, ("Good",)),
                  TextBoxBeat("bad", 1, 2, ("Bad",), y=1480)), STYLE)
@@ -245,6 +260,7 @@ def test_validate_all_geometry_before_encoding(tmp_path: Path) -> None:
     assert not list(tmp_path.glob("*.mov"))
 
 
+@needs_libass
 def test_caption_override_and_scaling(tmp_path: Path) -> None:
     plan = Plan((TextBoxBeat("scale", 0, 1, ("Scale me",), y=1400),), STYLE)
     with pytest.raises(ValidationError, match="move y up"):
@@ -266,6 +282,7 @@ def test_non_vertical_refused(tmp_path: Path, width: int, height: int) -> None:
         render_layers(Plan(), (), width=width, height=height, fps=FPS, out_dir=tmp_path)
 
 
+@needs_libass
 def test_auto_sizes_scale_on_720_plate(tmp_path: Path) -> None:
     plan = Plan((BehindWordsBeat("word", 1, (BehindWord("GO", 0),)),
                  CutoutRevealBeat("reveal", 1, 4, ("HI",))), STYLE)
@@ -280,6 +297,7 @@ def test_auto_sizes_scale_on_720_plate(tmp_path: Path) -> None:
         assert np.any(decode(layer)[0, :, :, 3])
 
 
+@needs_libass
 def test_exact_safe_top_and_caption_bottom(tmp_path: Path) -> None:
     bh = int(np.ceil(round(1.18 * 58) + 2 * .22 * 58))
     plan = Plan((TextBoxBeat("top", 0, 1, ("Top",), y=269),
@@ -294,6 +312,7 @@ def test_exact_safe_top_and_caption_bottom(tmp_path: Path) -> None:
     CutoutRevealBeat("reveal", 0, 1, ("GO",), reveal_s=.5),
     TextBoxBeat("outline", 0, 1, ("GO",), look="outline", y=560),
 ])
+@needs_libass
 def test_shadow_cannot_cross_caption_top(tmp_path: Path, beat: object) -> None:
     plan = Plan((beat,), STYLE)
     (reference,) = render(plan, tmp_path / "reference")
@@ -311,6 +330,7 @@ def test_shadow_cannot_cross_caption_top(tmp_path: Path, beat: object) -> None:
     assert accepted.painted[1] + accepted.painted[3] == caption_top
 
 
+@needs_libass
 def test_shadow_cannot_cross_safe_top(tmp_path: Path) -> None:
     beat = BehindWordsBeat("word", 1, (BehindWord("GO", 0),))
     (reference,) = render(Plan((beat,), STYLE), tmp_path / "reference")
@@ -327,6 +347,56 @@ def test_empty_windows_and_unknown_key(tmp_path: Path) -> None:
                       width=1080, height=1920, fps=FPS, out_dir=tmp_path)
 
 
+@pytest.mark.parametrize("available", [False, True])
+def test_libass_availability_is_cached(monkeypatch: pytest.MonkeyPatch, available: bool) -> None:
+    calls = []
+
+    def has_filters(names: list[str]) -> dict[str, bool]:
+        calls.append(names)
+        return {"ass": available}
+
+    monkeypatch.setattr(ffmpeg, "has_filters", has_filters)
+    layers._has_libass.cache_clear()
+    try:
+        assert layers._has_libass() is available
+        assert layers._has_libass() is available
+        assert calls == [["ass"]]
+    finally:
+        layers._has_libass.cache_clear()
+
+
+@pytest.mark.parametrize("operation", ["require_libass", "verify_font", "render_layers"])
+def test_missing_libass_refused_before_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    monkeypatch.setattr(layers, "_has_libass", lambda: False)
+    monkeypatch.setattr(ffmpeg, "run", lambda *a, **k: pytest.fail("must not render text"))
+    with pytest.raises(InputError) as error:
+        if operation == "require_libass":
+            layers.require_libass()
+        elif operation == "verify_font":
+            layers.verify_font("Helvetica", "box_font", FPS)
+        else:
+            render(Plan((TextBoxBeat("hook", 0, 1, ("Hi",)),), STYLE), tmp_path / "layers")
+    assert error.value.path == "ffmpeg"
+    assert error.value.reason == (
+        "hook treatments need an ffmpeg built with libass (the ass filter); install "
+        "one, for example homebrew-ffmpeg/ffmpeg/ffmpeg, then run the command again"
+    )
+    assert not list(tmp_path.iterdir())
+
+
+def test_empty_windows_do_not_require_libass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(layers, "_has_libass", lambda: pytest.fail("must not check libass"))
+    plan = Plan((TextBoxBeat("hook", 0, 1, ("Hi",)),), STYLE)
+    assert render_layers(plan, (), width=1080, height=1920, fps=FPS,
+                         out_dir=tmp_path / "layers") == ()
+    assert not list(tmp_path.iterdir())
+
+
+@needs_libass
 def test_ass_escapes_user_text_and_filter_path(tmp_path: Path) -> None:
     text = r"{\bord99} A\NB"
     (layer,) = render(Plan((TextBoxBeat("literal", 0, 1, (text,)),), STYLE),
@@ -338,6 +408,7 @@ def test_ass_escapes_user_text_and_filter_path(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("log", [b"", b"fontselect: (Helvetica, 400, 0) -> /font.ttf, 0, Arial"])
+@needs_libass
 def test_font_selection_log_is_required(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                        log: bytes) -> None:
     original = ffmpeg.run
@@ -352,6 +423,7 @@ def test_font_selection_log_is_required(tmp_path: Path, monkeypatch: pytest.Monk
         render(Plan((TextBoxBeat("font", 0, 1, ("Hi",)),), STYLE), tmp_path)
 
 
+@needs_libass
 def test_measurement_requires_complete_raw_frame(tmp_path: Path,
                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     original = ffmpeg.run

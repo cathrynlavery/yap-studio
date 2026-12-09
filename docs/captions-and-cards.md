@@ -157,6 +157,8 @@ shows single spoken words in sequence behind the person. Use it for emphasis.
 `cutout_reveal` starts a short headline in front, then moves it behind the person
 at `start_s + reveal_s`.
 
+Treatments need an ffmpeg built with libass (the `ass` filter); `check` says so when it is missing.
+
 Save a JSON plan with this shape:
 
 ```json

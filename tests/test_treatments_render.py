@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from test_treatments_layers import needs_libass
 
 from yap_studio import ffmpeg
 from yap_studio.cli import main
@@ -18,8 +19,8 @@ from yap_studio.faces.model import VideoIdentity
 from yap_studio.matte.model import Cleanup, MatteData
 from yap_studio.project.model import Word, Words
 from yap_studio.receipt import sha256_file
-from yap_studio.treatments import render
-from yap_studio.treatments.model import PLAN_SCHEMA
+from yap_studio.treatments import layers, render
+from yap_studio.treatments.model import PLAN_SCHEMA, load_plan
 
 WIDTH, HEIGHT, FRAMES = 1080, 1920, 120
 FPS = Fraction(30)
@@ -114,6 +115,7 @@ def media(tmp_path_factory: pytest.TempPathFactory) -> Media:
     return Media(plate, folder, person)
 
 
+@needs_libass
 def test_render_pixels_exact_windows_audio_and_receipt(
     media: Media, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -210,6 +212,7 @@ def test_render_pixels_exact_windows_audio_and_receipt(
 
 @pytest.mark.parametrize("beat", [behind_word(), reveal()])
 @pytest.mark.parametrize("matte_state", ["missing", "unavailable", "wrong_hash", "wrong_frames"])
+@needs_libass
 def test_refuse_bad_matte_before_layers(
     media: Media, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, beat: dict, matte_state: str,
 ) -> None:
@@ -241,6 +244,7 @@ def test_refuse_bad_matte_before_layers(
     assert not list(tmp_path.glob(".treatments-*"))
 
 
+@needs_libass
 def test_fully_hidden_word_is_refused_and_output_removed(media: Media, tmp_path: Path) -> None:
     plan = write_plan(tmp_path, [behind_word("I")])
     out = tmp_path / "out.mp4"
@@ -251,6 +255,7 @@ def test_fully_hidden_word_is_refused_and_output_removed(media: Media, tmp_path:
     assert set(tmp_path.iterdir()) == {plan}
 
 
+@needs_libass
 def test_compositor_fallback_is_refused(
     media: Media, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -282,13 +287,13 @@ def test_compositor_fallback_is_refused(
     ("cant", [("can't", 0)], False),
 ])
 def test_ground_lines(tmp_path: Path, text: str, tokens: list, passes: bool) -> None:
-    plan = write_plan(tmp_path, [text_box(text)])
+    plan = load_plan(write_plan(tmp_path, [text_box(text)]))
     words = write_words(tmp_path, tokens)
     if passes:
-        assert render.check_treatments(plan, words=words)["grounded"] is True
+        render._ground(plan, words)
     else:
         with pytest.raises(ValidationError, match="not in the transcript") as error:
-            render.check_treatments(plan, words=words)
+            render._ground(plan, words)
         assert error.value.parameter == "beats[0].lines[0]"
 
 
@@ -305,18 +310,64 @@ def test_ground_lines(tmp_path: Path, text: str, tokens: list, passes: bool) -> 
     ("idea", [("idea", 0), ("idea", 1.5)], True),
 ])
 def test_ground_behind_word_timing(tmp_path: Path, text: str, tokens: list, passes: bool) -> None:
-    plan = write_plan(tmp_path, [behind_word(text)])
+    plan = load_plan(write_plan(tmp_path, [behind_word(text)]))
     words = write_words(tmp_path, tokens)
     if passes:
-        assert render.check_treatments(plan, words=words)["grounded"]
+        render._ground(plan, words)
     else:
         with pytest.raises(ValidationError) as error:
-            render.check_treatments(plan, words=words)
+            render._ground(plan, words)
         assert error.value.parameter == "beats[0].words[0]"
         assert text in error.value.detail
 
 
+@pytest.mark.parametrize("beat", [text_box(), behind_word(), reveal()])
 @pytest.mark.parametrize("json_output", [False, True])
+def test_cli_check_requires_libass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    beat: dict, json_output: bool,
+) -> None:
+    monkeypatch.setattr(layers, "_has_libass", lambda: False)
+    monkeypatch.setattr(ffmpeg, "run", lambda *a, **k: pytest.fail("must not render text"))
+    plan = write_plan(tmp_path, [beat])
+    assert main(["treatments", "check", str(plan),
+                 *(["--json"] if json_output else [])]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert "hook treatments need an ffmpeg built with libass (the ass filter)" in captured.err
+    assert "homebrew-ffmpeg/ffmpeg/ffmpeg, then run the command again" in captured.err
+    if json_output:
+        assert json.loads(captured.err)["error"]["code"] == "invalid_input"
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_empty_check_without_libass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+    json_output: bool,
+) -> None:
+    checks = []
+
+    def unavailable() -> bool:
+        checks.append("libass")
+        return False
+
+    monkeypatch.setattr(layers, "_has_libass", unavailable)
+    monkeypatch.setattr(render, "verify_font", lambda *a: pytest.fail("must not touch fonts"))
+    plan = write_plan(tmp_path, [])
+    report = render.check_treatments(plan)
+    assert report["valid"] and report["beats"] == 0
+    assert main(["treatments", "check", str(plan),
+                 *(["--json"] if json_output else [])]) == 0
+    captured = capsys.readouterr()
+    assert not captured.err
+    assert "plan has no beats; nothing to render" in captured.out
+    if json_output:
+        assert json.loads(captured.out) == report
+    assert checks == []
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@needs_libass
 def test_cli_check_and_empty_render(
     media: Media, tmp_path: Path, capsys: pytest.CaptureFixture, json_output: bool,
 ) -> None:
@@ -353,6 +404,7 @@ def test_cli_check_and_empty_render(
     assert "schema" in capsys.readouterr().err
 
 
+@needs_libass
 def test_render_default_style_without_style_block(media: Media, tmp_path: Path) -> None:
     plan = write_plan(tmp_path, [text_box(), behind_word(), reveal()])
     document = json.loads(plan.read_text())
@@ -373,6 +425,7 @@ def test_render_default_style_without_style_block(media: Media, tmp_path: Path) 
     ("box_font", text_box()), ("word_font", behind_word()), ("reveal_font", reveal()),
 ])
 @pytest.mark.parametrize("with_plate", [False, True])
+@needs_libass
 def test_check_refuses_missing_used_font(
     media: Media, tmp_path: Path, style_key: str, beat: dict, with_plate: bool,
 ) -> None:
@@ -388,6 +441,7 @@ def test_check_refuses_missing_used_font(
     assert set(tmp_path.iterdir()) == {plan}
 
 
+@needs_libass
 def test_check_only_verifies_used_fonts_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -408,6 +462,7 @@ def test_check_only_verifies_used_fonts_once(
     assert set(tmp_path.iterdir()) == {plan}
 
 
+@needs_libass
 def test_check_plate_bounds_without_layer_movies(
     media: Media, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -421,6 +476,7 @@ def test_check_plate_bounds_without_layer_movies(
 
 
 @pytest.mark.parametrize("json_output", [False, True])
+@needs_libass
 def test_cli_render_front_only_custom_receipt(
     media: Media, tmp_path: Path, capsys: pytest.CaptureFixture, json_output: bool,
 ) -> None:
@@ -441,6 +497,7 @@ def test_cli_render_front_only_custom_receipt(
 
 
 @pytest.mark.parametrize("target", ["plan", "plate", "words", "out", "existing"])
+@needs_libass
 def test_receipt_path_safety(
     media: Media, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str,
 ) -> None:
@@ -460,6 +517,7 @@ def test_receipt_path_safety(
     assert all(path.read_bytes() == data for path, data in before.items())
 
 
+@needs_libass
 def test_cli_output_error_exit_three(media: Media, tmp_path: Path, capsys) -> None:
     plan = write_plan(tmp_path, [text_box()])
     out = tmp_path / "existing.mp4"

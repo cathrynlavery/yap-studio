@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
+from functools import lru_cache
 from math import ceil, floor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,13 +15,28 @@ from typing import Any
 import numpy as np
 
 from yap_studio import ffmpeg
-from yap_studio.errors import ProcessingError, ValidationError
+from yap_studio.errors import InputError, ProcessingError, ValidationError
 from yap_studio.treatments.model import (
     BehindWordsBeat,
     LayerWindow,
     Plan,
     TextBoxBeat,
 )
+
+
+@lru_cache(maxsize=1)
+def _has_libass() -> bool:
+    return ffmpeg.has_filters(["ass"])["ass"]
+
+
+def require_libass() -> None:
+    """Refuse text rendering when ffmpeg lacks the libass ass filter."""
+    if not _has_libass():
+        raise InputError(
+            "ffmpeg",
+            "hook treatments need an ffmpeg built with libass (the ass filter); install "
+            "one, for example homebrew-ffmpeg/ffmpeg/ffmpeg, then run the command again",
+        )
 
 
 @dataclass(frozen=True)
@@ -188,6 +204,7 @@ class _Renderer:
 
 def verify_font(font: str, style_key: str, fps: Fraction) -> str:
     """Select an installed font through libass, refusing substitution as rendering does."""
+    require_libass()
     if not isinstance(fps, Fraction) or fps <= 0:
         raise ValidationError("fps", "expected a positive Fraction")
     with TemporaryDirectory(prefix=".font-") as scratch:
@@ -319,6 +336,7 @@ def render_layers(plan: Plan, windows: Sequence[LayerWindow], *, width: int,
             lengths.get(window.layer_key, 0), window.end_frame - window.start_frame)
     if not lengths:
         return ()
+    require_libass()
     out_dir.mkdir(parents=True, exist_ok=True)
     prepared = []
     with TemporaryDirectory(prefix=".layers-", dir=out_dir) as scratch:
