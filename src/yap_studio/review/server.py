@@ -1359,6 +1359,7 @@ class ReviewServer:
 
             def _list_page(self) -> None:
                 items: list[str] = []
+                approved: list[str] = []
                 listing = self._list_json()
                 for number, (video, item) in enumerate(
                     zip(review.videos, listing["videos"], strict=True), 1
@@ -1372,7 +1373,7 @@ class ReviewServer:
                     state = escape(status["state"], quote=True) if status else ""
                     label = (f'<span class="review-status {state}">{escape(status["label"])}'
                              "</span>") if status else ""
-                    items.append(
+                    (approved if status and status["state"] == "approved" else items).append(
                         f'<li><a href="{link}"><img class="review-thumbnail" '
                         f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
                         'alt="" loading="lazy" width="160" height="90">'
@@ -1388,8 +1389,15 @@ class ReviewServer:
                     action = '<p id="start-reviewing" class="muted">Every video has a decision.</p>'
                 else:
                     action = ""
+                approved_section = (
+                    '<details class="review-approved">'
+                    f'<summary>Approved ({len(approved)})</summary>'
+                    '<ul class="review-list" aria-label="Approved videos">'
+                    + "\n".join(approved) + '</ul></details>'
+                ) if approved else ""
                 page = (_STATIC / "list.html").read_text(encoding="utf-8")
                 payload = self._with_manifest(page.replace("<!-- videos -->", "\n".join(items))
+                                              .replace("<!-- approved -->", approved_section)
                                               .replace("<!-- start -->", action))
                 self._bytes(200, payload, "text/html; charset=utf-8")
 

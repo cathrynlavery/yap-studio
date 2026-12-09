@@ -115,6 +115,7 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
     server, _, _ = review
     page = list_page(server)
     assert page.count("Not reviewed") == 3
+    assert '<details class="review-approved"' not in page
     start = re.search(r'id="start-reviewing" class="button-link primary" href="([^"]+)"', page)
     assert start and start.group(1).startswith("v/1/?t=")
     assert f"#list={server.list_token}" in start.group(1)
@@ -126,7 +127,12 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
     assert next_open(server, 1) == 2
     statuses = [item["status"]["label"] for item in listing(server)["videos"]]
     assert statuses == ["Approved", "Not reviewed", "Not reviewed"]
-    assert 'class="review-status approved">Approved<' in list_page(server)
+    main, approved_rows = list_page(server).split('<details class="review-approved">')
+    assert '<summary>Approved (1)</summary>' in approved_rows
+    assert 'class="review-status approved">Approved<' in approved_rows
+    assert 'href="v/1/' not in main and 'href="v/1/' in approved_rows
+    for number in (2, 3):
+        assert f'href="v/{number}/' in main and f'href="v/{number}/' not in approved_rows
 
     api(server, 2, "POST", "/api/comments", {"text": "Trim the start", "start_frame": 3})
     sent = api(server, 2, "POST", "/api/rounds", {})["decision"]
@@ -138,6 +144,7 @@ def test_approve_clip_one_then_notes_on_two_then_approve_three(review) -> None:
     assert next_open(server, 3) is None
     page = list_page(server)
     assert "Every video has a decision." in page and "Start reviewing" not in page
+    assert '<summary>Approved (2)</summary>' in page
     assert [item["status"]["label"] for item in listing(server)["videos"]] == [
         "Approved", "Notes sent (1 fix)", "Approved"]
 
@@ -265,7 +272,7 @@ def test_browser_approves_and_opens_the_next_video(review, tmp_path: Path) -> No
     assert result["errors"] == []
     assert result["undoShown"] is True
     assert result["approveBlockedByDraft"] is True
-    assert result["final"] == ["Approved", "Notes sent (1 fix)", "Approved"]
+    assert result["final"] == ["Notes sent (1 fix)", "Approved", "Approved"]
     assert result["allDecided"] == "Every video has a decision."
     for key in ("phoneUndo", "phoneApprove"):
         box = result[key]
