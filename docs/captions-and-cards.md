@@ -148,6 +148,66 @@ Kinetic hook fills short lines with giant type and punches each word over the
 picture as it is spoken. It centres above the head when face data is available
 and needs the words to be spoken inside the title window.
 
+### Hook treatments
+
+Hook treatments are opt-in. Nothing is on by default. `text_box` puts one to
+three short lines in front of the picture. Use it for a compact headline. Its
+looks are `white_box`, `black_box`, `accent_box` and `outline`. `behind_words`
+shows single spoken words in sequence behind the person. Use it for emphasis.
+`cutout_reveal` starts a short headline in front, then moves it behind the person
+at `start_s + reveal_s`.
+
+Treatments need an ffmpeg built with libass (the `ass` filter); `check` says so when it is missing.
+
+Save a JSON plan with this shape:
+
+```json
+{
+  "schema": "yap-studio/hook-treatments@1",
+  "beats": [
+    {
+      "id": "hook",
+      "treatment": "text_box",
+      "start_s": 0,
+      "end_s": 2,
+      "lines": ["Start with one idea"],
+      "look": "white_box"
+    }
+  ]
+}
+```
+
+An optional `style` object sets `box_font`, `word_font`, `reveal_font`,
+`ink_color`, `text_color` and `accent_color`. The default box and reveal font is
+Avenir Next Demi Bold; the default word font is Georgia. Fonts set in `style`
+must be installed on the rendering machine. Bundled web fonts are not used by
+this renderer. A `behind_words` beat uses
+`words: [{"text": "idea", "start_s": 0}]` and `end_s` instead of `lines`.
+A `cutout_reveal` beat uses `lines`, `start_s`, `end_s` and `reveal_s`.
+Both need a usable person matte that matches the plate. They never fall back
+to front placement. A behind word must keep at least half its ink visible on
+every frame. Move `y` or choose another word if it fails.
+
+```sh
+yap-studio treatments check hook.json --plate cut.mp4 --words words.json
+yap-studio treatments render cut.mp4 hook.json --out hook.mp4 --matte matte --words words.json
+```
+
+`check` verifies that libass selects every font used by the beats without
+substitution, using a tiny test frame. It does not render the video.
+With `--plate`, it also checks frame windows. Optional `--words` grounds every
+displayed word in the transcript and
+requires behind words within 1.0 s of their spoken time. Without it, the receipt
+records `grounded: false`. An empty plan passes `check` and refuses `render`.
+`--caption-top PX` reserves the caption area on the 1080x1920 design canvas.
+Burn captions last. These commands do not burn captions.
+
+Rendering writes `<out>.treatments.json`, or the path given by `--receipt`.
+The receipt records hashes, frame windows, layer boxes, painted bounds,
+placements, fonts, sizes and behind visibility. Layer records follow draw order, with behind
+layers before front layers. Add `--json` for JSON output. Validation errors
+exit 2. Unsafe output paths exit 3.
+
 ### Short label (Text hook)
 
 Text hook uses plain Inter in joined rounded boxes near the top. It shows for the
