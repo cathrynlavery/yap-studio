@@ -1,0 +1,1 @@
+- Add opt-in `treatments check` and `treatments render` for text boxes, words behind the person and cutout reveals, with transcript grounding and render receipts. Behind treatments require a matching matte, and behind words fail when less than half their ink stays visible; burn captions last.

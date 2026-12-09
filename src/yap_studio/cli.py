@@ -1933,6 +1933,9 @@ def _parser() -> argparse.ArgumentParser:
     from yap_studio.matte.command import add_matte_parser
 
     add_matte_parser(subparsers)
+    from yap_studio.treatments.command import add_treatments_parser
+
+    add_treatments_parser(subparsers)
     from yap_studio.planner.command import add_broll_parser, add_cards_parser
 
     add_cards_parser(subparsers)
