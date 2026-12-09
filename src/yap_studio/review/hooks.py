@@ -176,6 +176,7 @@ class _Watcher:
         active = set()
         changed = self.seed
         media = None
+        events = []
         for path in files:
             match = _FILE.fullmatch(path.name)
             if not match:
@@ -193,6 +194,7 @@ class _Watcher:
                 continue
             self.cached.pop(sha, None)
             try:
+                # Only the current decision is saved. The latest send includes every open note.
                 recorded = self.store._decision(sha)
             except (InputError, RecursionError):
                 continue
@@ -212,16 +214,18 @@ class _Watcher:
                 if media is None:
                     media = _media_paths(self.directory.parent / "media-index.json")
                 name = media.get(sha)
-                event = {
+                events.append({
                     "schema": "yap-studio/decision-event@1", "id": f"{sha}:{kind}:{at}",
                     "sha": sha, "title": Path(name).stem if name else sha[:12], "decision": kind,
                     "path": name, "at": at, "reviewer": decision.get("reviewer"),
                     "fixes": sum(ref["kind"] == "fix" for ref in decision["comments"])
                     if kind == "notes" else None,
-                }
-                self.pending.extend({"event": event, "target": target, "attempts": 0,
-                                     "first_at": 0, "next_at": self.clock(), "last_error": ""}
-                                    for target in self.targets)
+                })
+        events.sort(key=lambda event: (event["at"], event["decision"] == "approved"))
+        for event in events:
+            self.pending.extend({"event": event, "target": target, "attempts": 0,
+                                 "first_at": 0, "next_at": self.clock(), "last_error": ""}
+                                for target in self.targets)
         for sha in self.seen.keys() - active:
             del self.seen[sha]
             self.cached.pop(sha, None)

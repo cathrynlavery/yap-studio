@@ -141,6 +141,30 @@ def test_notes_count_fixes_and_use_fallback_title(tmp_path, command):
     assert call["env"]["YAP_PATH"] == ""
 
 
+@pytest.mark.parametrize("approved_at", [LATER, "2026-12-09T19:20:03Z"], ids=["tied", "later"])
+def test_new_decisions_deliver_in_time_order_across_files(
+    tmp_path, command, approved_at, monkeypatch,
+):
+    args = ["hooks", "watch", "--once", "--data-dir", str(tmp_path)]
+    assert main(args) == 0
+
+    older_sha = "b" * 64
+    _decision(tmp_path, approved=approved_at, notes=True)
+    _decision(tmp_path, approved=APPROVED, sha=older_sha)
+    iterdir = Path.iterdir
+
+    def newer_file_first(directory):
+        entries = iterdir(directory)
+        return iter(sorted(entries)) if directory == tmp_path / "decisions" else entries
+
+    monkeypatch.setattr(Path, "iterdir", newer_file_first)
+    assert main(args) == 0
+
+    assert [call["event"]["id"] for call in _calls(tmp_path)] == [
+        f"{older_sha}:approved:{APPROVED}", f"{SHA}:notes:{LATER}", f"{SHA}:approved:{approved_at}",
+    ]
+
+
 def test_reapproval_clear_scrap_and_deleted_file(tmp_path, command):
     hooks.watch(tmp_path, once=True)
     for decision in ({"approved": APPROVED}, {}, {"scrap": True}, {"approved": LATER}):

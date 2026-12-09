@@ -159,6 +159,10 @@ nothing. Later starts pick up new decisions still in the store. `hooks watch --o
 scans and delivers due events once. `hooks show` prints the config path, config, and
 counts. Both commands accept `--data-dir PATH` if you use a different review data folder.
 
+The watcher reads the latest saved decision, so several changes between scans can produce
+one event. Read the review's current notes when handling a notes event, since each send
+includes every open note.
+
 The command succeeds with exit code 0. The webhook succeeds with a 2xx response.
 Each failed target retries on its own after 15, 30, and 60 seconds, then every two
 minutes for up to 24 hours. Retries survive restarts. A crash just after delivery
