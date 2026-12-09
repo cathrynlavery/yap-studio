@@ -111,6 +111,89 @@ yap-studio review --stop my-video
 `list` is the list URL, or `null` for one video; each video has `name`, `sha256`, `url` and
 `approved`.
 
+## Run a command when you decide
+
+`yap-studio hooks watch` runs a local command or sends a local webhook when someone
+presses **Approve this video** or **Send notes**. One watcher covers every file review
+that shares the same data folder, including reviews already running. Approving again
+at a later time sends another event. Scrapping a video or clearing its approval sends
+no event.
+
+Create `hooks.json` in the [review data folder](#where-reviews-are-stored). Include
+`command`, `webhook`, or both. Give the command as a list with the program first and
+each argument as a separate string. The webhook must use HTTP or HTTPS on a loopback
+address such as `127.0.0.1`, `localhost`, or `[::1]`.
+
+```json
+{
+  "on_decision": {
+    "command": ["/absolute/path/to/program", "optional-arg"],
+    "webhook": "http://127.0.0.1:8799/yap"
+  }
+}
+```
+
+The command reads JSON from standard input. It also gets `YAP_DECISION`, `YAP_SHA`,
+`YAP_TITLE`, and `YAP_PATH`. The webhook gets the same JSON in an HTTP POST.
+
+```json
+{
+  "schema": "yap-studio/decision-event@1",
+  "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:approved:2026-12-09T19:20:01Z",
+  "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "title": "final-v3",
+  "decision": "approved",
+  "path": "/absolute/path/to/final-v3.mp4",
+  "at": "2026-12-09T19:20:01Z",
+  "reviewer": "Lee",
+  "fixes": null
+}
+```
+
+For `notes`, `reviewer` is `null` and `fixes` counts the Fix notes sent. If no path
+is recorded, `path` is `null`, `YAP_PATH` is empty, and the title is the first 12
+characters of `sha`.
+
+Start with `yap-studio hooks watch`. The first run records existing decisions and sends
+nothing. Later starts pick up new decisions still in the store. `hooks watch --once`
+scans and delivers due events once. `hooks show` prints the config path, config, and
+counts. Both commands accept `--data-dir PATH` if you use a different review data folder.
+
+The watcher reads the latest saved decision, so several changes between scans can produce
+one event. Read the review's current notes when handling a notes event, since each send
+includes every open note.
+
+The command succeeds with exit code 0. The webhook succeeds with a 2xx response.
+Each failed target retries on its own after 15, 30, and 60 seconds, then every two
+minutes for up to 24 hours. Retries survive restarts. A crash just after delivery
+can repeat an event. Use its `id` if your receiver needs to deduplicate it.
+
+On macOS, save this as `~/Library/LaunchAgents/local.yap-studio.hooks.plist`. Replace
+the executable and log paths with absolute paths on your Mac.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.yap-studio.hooks</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/absolute/path/to/yap-studio</string>
+    <string>hooks</string>
+    <string>watch</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/absolute/path/to/yap-studio-hooks.log</string>
+</dict>
+</plist>
+```
+
+```console
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.yap-studio.hooks.plist
+```
+
 ## On your phone
 
 To review on your phone, add `--phone`. It prints one link:

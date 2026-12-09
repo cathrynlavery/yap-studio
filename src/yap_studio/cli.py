@@ -1861,6 +1861,9 @@ def _parser() -> argparse.ArgumentParser:
                                help="stop matching background reviews, or all without MEDIA")
     review_parser.add_argument("--detached-record", help=argparse.SUPPRESS)
     review_parser.set_defaults(func=_review)
+    from yap_studio.review.hooks import add_parser as add_hooks_parser
+
+    add_hooks_parser(subparsers)
     from yap_studio.feedback.cli import register as _register_loop_commands
     _register_loop_commands(subparsers)
     captions_parser = subparsers.add_parser("captions", help="render project or clip captions")

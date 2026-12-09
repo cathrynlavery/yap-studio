@@ -1,0 +1,2 @@
+- Run a local command or send a loopback webhook when a file review is approved or notes are sent.
+- Keep failed hook deliveries queued across watcher restarts and retry each target separately.
