@@ -14,6 +14,8 @@ test('next undecided video comes after the current one and wraps round', () => {
 
 test('file decision text names the approval, sent fixes and an earlier approval', () => {
   assert.equal(fileDecisionText(null), '');
+  assert.equal(fileDecisionText({scrapped: {reviewer: 'Sample Reviewer'}}),
+    "Scrapped by Sample Reviewer. It won't be posted.");
   assert.equal(fileDecisionText({approved: {reviewer: 'Sample Reviewer'}}), 'Approved by Sample Reviewer.');
   assert.equal(fileDecisionText({approved: {reviewer: null}}), 'Approved.');
   assert.equal(fileDecisionText({approved: null, notes_sent: {fixes: 2}}), 'Notes sent (2 fixes).');

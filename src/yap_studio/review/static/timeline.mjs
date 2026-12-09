@@ -596,6 +596,10 @@ export function storyCutStep(series, selected, home) {
 /** One line about a file review's decision for this exact file. */
 export function fileDecisionText(decision) {
   if (!decision) return '';
+  if (decision.scrapped) {
+    const by = decision.scrapped.reviewer ? ` by ${decision.scrapped.reviewer}` : '';
+    return `Scrapped${by}. It won't be posted.`;
+  }
   if (decision.approved) {
     const by = decision.approved.reviewer ? ` by ${decision.approved.reviewer}` : '';
     return `Approved${by}.`;

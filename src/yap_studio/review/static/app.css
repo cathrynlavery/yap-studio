@@ -349,9 +349,10 @@ dialog p { color: var(--ink-2); }
 .review-list li { border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-1); }
 .review-list a { display: flex; gap: 18px; align-items: center; padding: 18px; color: var(--ink); font-weight: 600; overflow-wrap: anywhere; text-underline-offset: 3px; }
 .review-list a:hover { text-decoration-thickness: 2px; }
-.review-approved { margin-top: 24px; }
-.review-approved summary { min-height: 44px; font-weight: 600; cursor: pointer; }
-.review-approved .review-list { margin-top: 12px; }
+.review-approved, .review-scrapped { margin-top: 24px; }
+.review-approved summary, .review-scrapped summary { min-height: 44px; font-weight: 600; cursor: pointer; }
+.review-approved .review-list, .review-scrapped .review-list { margin-top: 12px; }
+.review-unscrap { margin: 0 18px 18px; min-height: 44px; }
 .review-thumbnail { width: clamp(96px, 24vw, 160px); height: auto; aspect-ratio: 16 / 9; flex-shrink: 0; object-fit: contain; background: var(--player); border-radius: 8px; }
 .review-details { min-width: 0; }
 .review-list .muted { display: block; margin: 6px 0 10px; font-weight: 400; font-variant-numeric: tabular-nums; }
@@ -367,6 +368,7 @@ dialog p { color: var(--ink-2); }
 .file-decision-status { margin: 10px 0 0; color: var(--ink-2); font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
 .file-decision-status:empty { display: none; }
 .file-decision.approved .file-decision-status { color: var(--done-ink); }
+.file-decision.scrapped .file-decision-status { color: var(--ink-2); }
 
 @media (max-width: 960px) {
   .topbar-inner { padding: 0 18px; }

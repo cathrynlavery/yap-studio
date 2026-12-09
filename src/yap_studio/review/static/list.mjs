@@ -3,6 +3,23 @@ import {keepSyncing, mountOfflineTools, offlineUrls, openOutbox, refreshWorker} 
 
 const listToken = new URLSearchParams(location.search).get('t');
 
+document.addEventListener('click', async (event) => {
+  const button = event.target.closest('.review-unscrap');
+  if (!button || button.disabled) return;
+  button.disabled = true;
+  const {video: n, token} = button.dataset;
+  try {
+    const response = await fetch(`v/${n}/api/scrap`, {
+      method: 'DELETE', headers: {'X-Yap-Token': token},
+    });
+    if (!response.ok) throw new Error(`Request failed (${response.status})`);
+    location.reload();
+  } catch {
+    button.disabled = false;
+    button.textContent = 'Could not undo. Try again';
+  }
+});
+
 async function getJson(url, token) {
   const response = await fetch(url, {headers: {'X-Yap-Token': token}});
   if (!response.ok) throw new Error(`Request failed (${response.status})`);

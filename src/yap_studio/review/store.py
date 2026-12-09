@@ -353,7 +353,7 @@ class ReviewStore:
             return False
         decision = self._decision(sha256)
         return (self._has_comments(sha256) or decision["approved"] is not None
-                or decision["notes_sent"] is not None)
+                or decision["notes_sent"] is not None or decision.get("scrapped") is not None)
 
     def _decision_path(self, sha256: str) -> Path:
         self._review_path(sha256)
@@ -367,7 +367,8 @@ class ReviewStore:
                     "notes_sent": None}
         try:
             if (not isinstance(data, dict)
-                    or set(data) != {"schema", "sha256", "approved", "notes_sent"}
+                    or set(data) not in ({"schema", "sha256", "approved", "notes_sent"},
+                                         {"schema", "sha256", "approved", "notes_sent", "scrapped"})
                     or data["schema"] != _DECISION_SCHEMA or data["sha256"] != sha256):
                 raise ValueError("invalid decision document")
             approved = data["approved"]
@@ -379,6 +380,15 @@ class ReviewStore:
                             and not isinstance(approved["reviewer"], str))):
                     raise ValueError("invalid approval")
                 datetime.fromisoformat(approved["approved_at"])
+            if "scrapped" in data:
+                scrapped = data["scrapped"]
+                if (not isinstance(scrapped, dict)
+                        or set(scrapped) != {"scrapped_at", "reviewer"}
+                        or not isinstance(scrapped["scrapped_at"], str)
+                        or (scrapped["reviewer"] is not None
+                            and not isinstance(scrapped["reviewer"], str))):
+                    raise ValueError("invalid scrap")
+                datetime.fromisoformat(scrapped["scrapped_at"])
             sent = data["notes_sent"]
             if sent is not None:
                 if (not isinstance(sent, dict) or set(sent) != {"sent_at", "comments"}
@@ -405,6 +415,7 @@ class ReviewStore:
                   and (item.id, item.updated_at) not in refs]
         return {
             "approved": dict(decision["approved"]) if decision["approved"] else None,
+            "scrapped": dict(decision["scrapped"]) if decision.get("scrapped") else None,
             "notes_sent": {
                 "sent_at": sent["sent_at"],
                 "fixes": sum(ref["kind"] == "fix" for ref in sent["comments"]),
@@ -424,9 +435,31 @@ class ReviewStore:
         """Record that the reviewer approved this exact file content."""
         with self._write_lock():
             decision = self._decision(sha256)
+            decision.pop("scrapped", None)
             decision["approved"] = {"approved_at": self._timestamp(),
                                     "reviewer": self._reviewer_unlocked()}
             self._write(self._decision_path(sha256), decision)
+            comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
+            return self._decision_view(decision, comments)
+
+    def scrap_media(self, sha256: str) -> dict:
+        """Scrap this exact file content without deleting the media."""
+        with self._write_lock():
+            decision = self._decision(sha256)
+            decision["scrapped"] = {"scrapped_at": self._timestamp(),
+                                    "reviewer": self._reviewer_unlocked()}
+            decision["approved"] = None
+            self._write(self._decision_path(sha256), decision)
+            comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
+            return self._decision_view(decision, comments)
+
+    def clear_media_scrap(self, sha256: str) -> dict:
+        """Remove a scrap decision, keeping any sent notes."""
+        with self._write_lock():
+            decision = self._decision(sha256)
+            if "scrapped" in decision:
+                del decision["scrapped"]
+                self._write(self._decision_path(sha256), decision)
             comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
             return self._decision_view(decision, comments)
 
@@ -447,6 +480,7 @@ class ReviewStore:
             comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
             if not self._decision_view(decision, comments)["unsent_fixes"]:
                 raise RoundConflictError("Add a Fix note before sending notes.", "no_fix_notes")
+            decision.pop("scrapped", None)
             decision["approved"] = None
             decision["notes_sent"] = {
                 "sent_at": self._timestamp(),
