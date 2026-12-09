@@ -1,2 +1,2 @@
-- Pin the renderer to HyperFrames 0.10.10. Cards, titles and captions render the same as on 0.9.23.
+- Pin the renderer to HyperFrames 0.10.29. Cards, titles and captions render the same as on 0.9.23.
 - Renders no longer hold an earlier scene's frame after a clip-path reveal, fonts kept in dot-prefixed folders now load, and music beat grids come out the same as before. Rendering now needs Node 22.19 or newer.
