@@ -22,9 +22,9 @@ TREATMENTS: tuple[Treatment, ...] = ("text_box", "behind_words", "cutout_reveal"
 Look = Literal["white_box", "black_box", "accent_box", "outline"]
 LOOKS: tuple[Look, ...] = ("white_box", "black_box", "accent_box", "outline")
 
-DEFAULT_BOX_FONT = "Poppins SemiBold"
-DEFAULT_WORD_FONT = "Instrument Serif"
-DEFAULT_REVEAL_FONT = "Poppins SemiBold"
+DEFAULT_BOX_FONT = "Avenir Next Demi Bold"
+DEFAULT_WORD_FONT = "Georgia"
+DEFAULT_REVEAL_FONT = "Avenir Next Demi Bold"
 DEFAULT_INK_COLOR = "#0B0D0B"
 DEFAULT_TEXT_COLOR = "#FBFBFD"
 DEFAULT_ACCENT_COLOR = "#F7591F"

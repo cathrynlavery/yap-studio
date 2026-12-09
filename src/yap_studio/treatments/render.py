@@ -7,6 +7,7 @@ import re
 import string
 import unicodedata
 from dataclasses import asdict
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -18,8 +19,8 @@ from yap_studio.matte.composite import CardOverlay, _matte_path, composite_video
 from yap_studio.project.model import load_words
 from yap_studio.receipt import sha256_file
 from yap_studio.text_hook import unspoken_numbers
-from yap_studio.treatments.layers import render_layers
-from yap_studio.treatments.model import BehindWordsBeat, Plan, frame_windows, load_plan
+from yap_studio.treatments.layers import render_layers, verify_font
+from yap_studio.treatments.model import BehindWordsBeat, Plan, TextBoxBeat, frame_windows, load_plan
 
 RECEIPT_SCHEMA = "yap-studio/hook-treatments-receipt@1"
 
@@ -90,16 +91,24 @@ def _plate_info(plate: Path) -> ffmpeg.MediaInfo:
 def check_treatments(
     plan_path: Path, *, plate: Path | None = None, words: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate a plan, optionally against a plate clock and transcript, without rendering."""
+    """Validate a plan and its libass fonts, optionally against a plate clock and transcript."""
     with paths.operation():
         plan = load_plan(plan_path)
         windows = None
+        fps = Fraction(30)
         if plate is not None:
             info = _plate_info(plate)
+            fps = info.fps
             windows = [asdict(window)
                        for window in frame_windows(plan, info.fps, info.video_frames)]
         if words is not None:
             _ground(plan, words)
+        for style_key in dict.fromkeys(
+            "box_font" if isinstance(beat, TextBoxBeat) else
+            "word_font" if isinstance(beat, BehindWordsBeat) else "reveal_font"
+            for beat in plan.beats
+        ):
+            verify_font(getattr(plan.style, style_key), style_key, fps)
         return {"valid": True, "beats": len(plan.beats), "grounded": words is not None,
                 "frame_windows": windows,
                 "message": ("plan has no beats; nothing to render"
@@ -185,7 +194,8 @@ def render_treatments(
                         layer = layers[window.layer_key]
                         beat_layers.append({
                             "id": card.id, "key": layer.key, "draw_order": order,
-                            "box": list(layer.box), "x": layer.x, "y": layer.y,
+                            "box": list(layer.box), "painted": list(layer.painted),
+                            "x": layer.x, "y": layer.y,
                             "width": layer.width, "height": layer.height,
                             "placement": card.placement, "start_frame": card.start_frame,
                             "end_frame": card.end_frame, "fonts": list(layer.fonts),

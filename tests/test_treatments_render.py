@@ -197,6 +197,7 @@ def test_render_pixels_exact_windows_audio_and_receipt(
     for record in records:
         source = captured[record["key"]][0]
         assert record["box"] == list(source.box)
+        assert record["painted"] == list(source.painted)
         assert record["fonts"] == list(source.fonts) and record["fonts"]
         assert record["size_px"] == source.size_px
         assert source.path.exists() is False
@@ -352,12 +353,67 @@ def test_cli_check_and_empty_render(
     assert "schema" in capsys.readouterr().err
 
 
-def test_check_plate_bounds_without_rendering(
+def test_render_default_style_without_style_block(media: Media, tmp_path: Path) -> None:
+    plan = write_plan(tmp_path, [text_box(), behind_word(), reveal()])
+    document = json.loads(plan.read_text())
+    del document["style"]
+    plan.write_text(json.dumps(document))
+    assert render.check_treatments(plan, plate=media.plate)["valid"]
+    out = tmp_path / "default.mp4"
+    report = render.render_treatments(media.plate, plan, out, matte_dir=media.matte)
+    assert ffmpeg.probe(out, count_frames=True).video_frames == FRAMES
+    assert np.count_nonzero(np.abs(luma(out, 15).astype(int) -
+                                   luma(media.plate, 15).astype(int)) > 30) > 1000
+    assert [beat["layers"][0]["fonts"] for beat in report["beats"]] == [
+        ["Avenir Next.ttc"], ["Georgia.ttf"], ["Avenir Next.ttc"],
+    ]
+
+
+@pytest.mark.parametrize(("style_key", "beat"), [
+    ("box_font", text_box()), ("word_font", behind_word()), ("reveal_font", reveal()),
+])
+@pytest.mark.parametrize("with_plate", [False, True])
+def test_check_refuses_missing_used_font(
+    media: Media, tmp_path: Path, style_key: str, beat: dict, with_plate: bool,
+) -> None:
+    plan = write_plan(tmp_path, [beat])
+    document = json.loads(plan.read_text())
+    document["style"][style_key] = "No Such Font Family 123"
+    plan.write_text(json.dumps(document))
+    with pytest.raises(ValidationError) as error:
+        render.check_treatments(plan, plate=media.plate if with_plate else None)
+    assert error.value.parameter == f"style.{style_key}"
+    assert (f"install No Such Font Family 123 or set style.{style_key} to an installed font"
+            in str(error.value))
+    assert set(tmp_path.iterdir()) == {plan}
+
+
+def test_check_only_verifies_used_fonts_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = write_plan(tmp_path, [text_box(), text_box(id="second", start_s=2, end_s=3)])
+    document = json.loads(plan.read_text())
+    document["style"].update(word_font="No Such Font Family 123", reveal_font="Missing")
+    plan.write_text(json.dumps(document))
+    selected = []
+    original = render.verify_font
+
+    def verify(font: str, style_key: str, fps: Fraction) -> str:
+        selected.append((font, style_key, fps))
+        return original(font, style_key, fps)
+
+    monkeypatch.setattr(render, "verify_font", verify)
+    assert render.check_treatments(plan)["valid"]
+    assert selected == [("Helvetica", "box_font", FPS)]
+    assert set(tmp_path.iterdir()) == {plan}
+
+
+def test_check_plate_bounds_without_layer_movies(
     media: Media, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = write_plan(tmp_path, [text_box(end_s=5)])
     monkeypatch.setattr(render, "render_layers",
-                        lambda *a, **k: pytest.fail("check renders nothing"))
+                        lambda *a, **k: pytest.fail("check must not encode layer movies"))
     assert render.check_treatments(plan)["valid"]
     with pytest.raises(ValidationError, match="past total_frames"):
         render.check_treatments(plan, plate=media.plate)

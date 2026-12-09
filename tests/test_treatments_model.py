@@ -101,9 +101,9 @@ def test_public_constants_and_empty_plan() -> None:
         text_color=DEFAULT_TEXT_COLOR,
         accent_color=DEFAULT_ACCENT_COLOR,
     )
-    assert plan.style.box_font == "Poppins SemiBold"
-    assert plan.style.word_font == "Instrument Serif"
-    assert plan.style.reveal_font == "Poppins SemiBold"
+    assert plan.style.box_font == "Avenir Next Demi Bold"
+    assert plan.style.word_font == "Georgia"
+    assert plan.style.reveal_font == "Avenir Next Demi Bold"
     assert plan.style.ink_color == "#0B0D0B"
     assert plan.style.text_color == "#FBFBFD"
     assert plan.style.accent_color == "#F7591F"

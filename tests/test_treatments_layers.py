@@ -47,7 +47,15 @@ def decode(layer: TextLayer) -> np.ndarray:
          "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"],
         timeout_s=30, binary=True,
     ).stdout
-    return np.frombuffer(raw, dtype=np.uint8).reshape(-1, layer.height, layer.width, 4)
+    frames = np.frombuffer(raw, dtype=np.uint8).reshape(-1, layer.height, layer.width, 4)
+    ys, xs = np.nonzero(frames[0, :, :, 3])
+    assert layer.painted == (layer.x + int(xs.min()), layer.y + int(ys.min()),
+                             int(xs.max() - xs.min()) + 1, int(ys.max() - ys.min()) + 1)
+    px, py, pw, ph = layer.painted
+    bx, by, bw, bh = layer.box
+    assert layer.x < px <= bx and bx + bw <= px + pw < layer.x + layer.width
+    assert layer.y < py <= by and by + bh <= py + ph < layer.y + layer.height
+    return frames
 
 
 def box_pixels(layer: TextLayer, frame: np.ndarray) -> np.ndarray:
@@ -86,6 +94,7 @@ def test_white_box_pixels_and_movie_contract(tmp_path: Path) -> None:
     assert json.loads(json.dumps(record)) == record
     assert record["path"] == str(layer.path)
     assert record["box"] == list(layer.box) and record["fonts"] == list(layer.fonts)
+    assert record["painted"] == list(layer.painted)
 
 
 @pytest.mark.parametrize(("look", "rgb", "alpha"), [
@@ -101,10 +110,10 @@ def test_box_palette_and_opacity(tmp_path: Path, look: str,
 
 
 def test_outline_has_no_rectangle(tmp_path: Path) -> None:
-    (layer,) = render(Plan((TextBoxBeat("hook", 0, 1, ("AIR GAP",), look="outline"),), STYLE),
+    (layer,) = render(Plan((TextBoxBeat("hook", 0, 1, ("I     I",), look="outline"),), STYLE),
                       tmp_path)
     pixels = box_pixels(layer, decode(layer)[0])
-    assert np.mean(pixels[:, :, 3] == 0) > .5
+    assert np.all(pixels[:, pixels.shape[1] // 2, 3] == 0)
     assert np.any(pixels[:, :, 3] == 255)
     assert np.any((pixels[:, :, 3] > 0) & (pixels[:, :, 3] < 255))
     assert np.any(np.all(pixels[:, :, :3] == 0, axis=2) & (pixels[:, :, 3] > 100))
@@ -128,7 +137,7 @@ def test_staggered_boxes_and_first_seen_order(tmp_path: Path) -> None:
 
 def test_behind_words_fit_color_italic_and_centre(tmp_path: Path) -> None:
     beat = BehindWordsBeat("words", 1, (BehindWord("GO", 0),
-                                      BehindWord("EVERYTHING", .5, accent=True, italic=True)))
+                                      BehindWord("EVERYONE", .5, accent=True, italic=True)))
     short, long = render(Plan((beat,), STYLE), tmp_path)
     assert 160 <= long.size_px < short.size_px == 360
     for layer in (short, long):
@@ -144,11 +153,24 @@ def test_behind_words_fit_color_italic_and_centre(tmp_path: Path) -> None:
     assert any("Italic" in font for font in long.fonts)
     # Prove that the next whole pixel no longer fits, using the same real renderer.
     renderer = layers._Renderer("Georgia", "word_font", tmp_path, FPS)
-    assert renderer.measure(("EVERYTHING",), long.size_px + 1, True, "beats[0]", "words")[2] > 950
+    ink = renderer.measure(("EVERYONE",), long.size_px + 1, True, "beats[0]", "words")
+    painted = renderer.measure(("EVERYONE",), long.size_px + 1, True, "beats[0]", "words",
+                               shadow=True)
+    left = round((1080 - ink[2]) / 2) + painted[0] - ink[0]
+    assert left < 65 or left + painted[2] > 1015
 
 
 def test_behind_word_too_wide_at_minimum(tmp_path: Path) -> None:
     beat = BehindWordsBeat("wide", 1, (BehindWord("W" * 14, 0),))
+    with pytest.raises(ValidationError, match=r"beats\[0\].*wide.*shorten the line"):
+        render(Plan((beat,), STYLE), tmp_path)
+    assert not list(tmp_path.glob("*.mov"))
+
+
+def test_shadow_prevents_word_fitting_at_minimum(tmp_path: Path) -> None:
+    renderer = layers._Renderer("Georgia", "word_font", tmp_path, FPS)
+    assert renderer.measure(("EVERYTHING",), 160, True, "beats[0]", "wide")[2] <= 950
+    beat = BehindWordsBeat("wide", 1, (BehindWord("EVERYTHING", 0, italic=True),))
     with pytest.raises(ValidationError, match=r"beats\[0\].*wide.*shorten the line"):
         render(Plan((beat,), STYLE), tmp_path)
     assert not list(tmp_path.glob("*.mov"))
@@ -265,6 +287,37 @@ def test_exact_safe_top_and_caption_bottom(tmp_path: Path) -> None:
     top, bottom = render(plan, tmp_path)
     assert top.box[1] == 269
     assert bottom.box[1] + bottom.box[3] == 1480
+
+
+@pytest.mark.parametrize("beat", [
+    BehindWordsBeat("word", 1, (BehindWord("GO", 0),)),
+    CutoutRevealBeat("reveal", 0, 1, ("GO",), reveal_s=.5),
+    TextBoxBeat("outline", 0, 1, ("GO",), look="outline", y=560),
+])
+def test_shadow_cannot_cross_caption_top(tmp_path: Path, beat: object) -> None:
+    plan = Plan((beat,), STYLE)
+    (reference,) = render(plan, tmp_path / "reference")
+    decode(reference)
+    caption_top = reference.box[1] + reference.box[3]
+    shadow_extent = reference.painted[1] + reference.painted[3] - caption_top
+    assert shadow_extent > 0
+    with pytest.raises(ValidationError, match=r"beats\[0\].*move y up or shorten"):
+        render(plan, tmp_path / "rejected", caption_top=caption_top)
+    assert not list((tmp_path / "rejected").glob("*.mov"))
+    moved = Plan((replace(beat, y=beat.y - shadow_extent),), STYLE)
+    (accepted,) = render(moved, tmp_path / "accepted", caption_top=caption_top)
+    decode(accepted)
+    assert accepted.box[1] + accepted.box[3] == caption_top - shadow_extent
+    assert accepted.painted[1] + accepted.painted[3] == caption_top
+
+
+def test_shadow_cannot_cross_safe_top(tmp_path: Path) -> None:
+    beat = BehindWordsBeat("word", 1, (BehindWord("GO", 0),))
+    (reference,) = render(Plan((beat,), STYLE), tmp_path / "reference")
+    assert reference.painted[1] < reference.box[1]
+    moved = replace(beat, y=beat.y + 269 - reference.box[1])
+    with pytest.raises(ValidationError, match="move y down"):
+        render(Plan((moved,), STYLE), tmp_path / "rejected")
 
 
 def test_empty_windows_and_unknown_key(tmp_path: Path) -> None:

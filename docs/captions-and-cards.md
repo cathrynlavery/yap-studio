@@ -176,7 +176,10 @@ Save a JSON plan with this shape:
 ```
 
 An optional `style` object sets `box_font`, `word_font`, `reveal_font`,
-`ink_color`, `text_color` and `accent_color`. A `behind_words` beat uses
+`ink_color`, `text_color` and `accent_color`. The default box and reveal font is
+Avenir Next Demi Bold; the default word font is Georgia. Fonts set in `style`
+must be installed on the rendering machine. Bundled web fonts are not used by
+this renderer. A `behind_words` beat uses
 `words: [{"text": "idea", "start_s": 0}]` and `end_s` instead of `lines`.
 A `cutout_reveal` beat uses `lines`, `start_s`, `end_s` and `reveal_s`.
 Both need a usable person matte that matches the plate. They never fall back
@@ -188,16 +191,18 @@ yap-studio treatments check hook.json --plate cut.mp4 --words words.json
 yap-studio treatments render cut.mp4 hook.json --out hook.mp4 --matte matte --words words.json
 ```
 
-`check` validates without rendering. With `--plate`, it also checks frame
-windows. Optional `--words` grounds every displayed word in the transcript and
+`check` verifies that libass selects every font used by the beats without
+substitution, using a tiny test frame. It does not render the video.
+With `--plate`, it also checks frame windows. Optional `--words` grounds every
+displayed word in the transcript and
 requires behind words within 1.0 s of their spoken time. Without it, the receipt
 records `grounded: false`. An empty plan passes `check` and refuses `render`.
 `--caption-top PX` reserves the caption area on the 1080x1920 design canvas.
 Burn captions last. These commands do not burn captions.
 
 Rendering writes `<out>.treatments.json`, or the path given by `--receipt`.
-The receipt records hashes, frame windows, layer boxes, placements, fonts,
-sizes and behind visibility. Layer records follow draw order, with behind
+The receipt records hashes, frame windows, layer boxes, painted bounds,
+placements, fonts, sizes and behind visibility. Layer records follow draw order, with behind
 layers before front layers. Add `--json` for JSON output. Validation errors
 exit 2. Unsafe output paths exit 3.
 
