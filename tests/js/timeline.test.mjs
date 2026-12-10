@@ -669,7 +669,9 @@ test('page folds handled earlier notes while keeping open and clarification note
   assert.equal(toggle.getAttribute('aria-expanded'), 'false');
   assert.equal(handled.hidden, true);
 
+  const activeRows = [...element('thread-list').children];
   await toggle.emit('click');
+  activeRows.forEach((row, index) => assert.equal(element('thread-list').children[index], row));
   assert.equal(handled.hidden, false);
   assert.equal(handled.children[0].className, 'done');
   assert.equal(handled.querySelector('.thread-text').textContent, 'Handled note');
@@ -677,6 +679,7 @@ test('page folds handled earlier notes while keeping open and clarification note
   assert.equal(toggle.textContent, 'Hide 1 handled');
   assert.equal(toggle.getAttribute('aria-expanded'), 'true');
   await toggle.emit('click');
+  activeRows.forEach((row, index) => assert.equal(element('thread-list').children[index], row));
   assert.equal(handled.hidden, true);
   assert.equal(toggle.textContent, 'Show 1 handled');
 

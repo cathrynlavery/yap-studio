@@ -1337,6 +1337,14 @@ async function openReplyEvidence(thread) {
   }
 }
 
+function renderThreadDoneToggle() {
+  const handledCount = (review.series?.threads ?? []).filter((thread) => thread.done).length;
+  el.threadDoneToggle.hidden = handledCount === 0;
+  el.threadDoneToggle.textContent = `${showHandledThreads ? 'Hide' : 'Show'} ${handledCount} handled`;
+  el.threadDoneToggle.setAttribute('aria-expanded', String(showHandledThreads));
+  el.threadDoneList.hidden = !showHandledThreads || handledCount === 0;
+}
+
 function renderThreads() {
   const threads = review.series?.threads ?? [];
   const active = threads.filter((thread) => !thread.done);
@@ -1344,10 +1352,7 @@ function renderThreads() {
   el.earlierThreads.hidden = threads.length === 0;
   el.threadEmpty.hidden = threads.length === 0 || active.length > 0;
   el.threadEmpty.textContent = 'All earlier notes handled.';
-  el.threadDoneToggle.hidden = handled.length === 0;
-  el.threadDoneToggle.textContent = `${showHandledThreads ? 'Hide' : 'Show'} ${handled.length} handled`;
-  el.threadDoneToggle.setAttribute('aria-expanded', String(showHandledThreads));
-  el.threadDoneList.hidden = !showHandledThreads || handled.length === 0;
+  renderThreadDoneToggle();
   el.threadList.replaceChildren();
   el.threadDoneList.replaceChildren();
   for (const thread of [...active, ...handled]) {
@@ -3177,7 +3182,7 @@ function wireEvents() {
   });
   el.threadDoneToggle.addEventListener('click', () => {
     showHandledThreads = !showHandledThreads;
-    renderThreads();
+    renderThreadDoneToggle();
   });
   el.videoMap.setAttribute('data-expanded', 'false');
   el.videoMapToggle.setAttribute('aria-expanded', 'false');
