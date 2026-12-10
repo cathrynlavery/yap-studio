@@ -1,8 +1,9 @@
 name: HyperFrames bump
 
-# Once a day, rebuild one standing draft PR from main that moves the renderer
-# pin to the newest HyperFrames release, and close older bump PRs. The PR waits
-# for a person to check renders and beats.
+# Once a day, rebuild one standing PR from main that moves the renderer pin to
+# the newest HyperFrames release, and close older bump PRs. The PR is ready for
+# review and the release render checks run on it, so it can merge on the usual
+# gate. It stays a draft only when a registry item or beat detection needs a person.
 on:
   schedule:
     - cron: "23 14 * * *"
@@ -161,7 +162,7 @@ jobs:
                if re.fullmatch(r"\d+\.\d+\.\d+", v) and parts(current) < parts(v) <= parts(latest)),
               key=parts,
           )
-          notes, mentions = [], set()
+          notes, mentions, unread = [], set(), []
           watch = {"beats": r"\bbeats?\b", "fonts": r"\bfonts?\b", "captions": r"\bcaptions?\b",
                    "hf-seek": r"hf-seek|\bseek\b", "audio": r"\baudio\b", "capture": r"\bcapture\b"}
           for version in releases:
@@ -171,6 +172,8 @@ jobs:
                   capture_output=True, text=True, check=False,
               )
               link = f"https://github.com/heygen-com/hyperframes/releases/tag/v{version}"
+              if not result.stdout.strip():
+                  unread.append(version)
               body = result.stdout.strip() or f"No notes found. See {link}"
               mentions.update(name for name, pattern in watch.items()
                               if re.search(pattern, body, re.IGNORECASE))
@@ -189,7 +192,25 @@ jobs:
           flagged = ", ".join(sorted(mentions)) or "none of beats, fonts, captions, hf-seek, audio or capture"
           registry = ", ".join(bump["registry"]["changed"]) or "none"
           pending = ", ".join(bump["triage"]["pending"]) or "none"
-          head = f"""Moves the renderer pin from HyperFrames {current} to {latest}. The HyperFrames bump workflow keeps this one draft PR and rebuilds it from main for each new release, so it never conflicts or goes stale. A commit pushed here stops the rebuilds until the PR is merged or closed.
+          hold = [reason for reason, needed in (
+              (f"registry items changed: {registry}", bump["registry"]["changed"]),
+              (f"registry items wait for a test render: {pending}", bump["triage"]["pending"]),
+              ("the upstream notes mention beats", "beats" in mentions),
+              # Notes that could not be read cannot show that beats are unchanged.
+              (f"release notes could not be read: {', '.join(unread)}", unread),
+          ) if needed]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"hold={'true' if hold else 'false'}\n")
+          if hold:
+              status = ("This stays a draft until a person checks it: " + "; ".join(hold)
+                        + ". Mark it ready when the checks below are done.")
+          else:
+              status = ("It is ready for review: CI and the release render checks run on this head, "
+                        "and it merges once they pass, Greptile scores it 5/5 and every review "
+                        "thread is resolved. Close it to skip this release.")
+          head = f"""Moves the renderer pin from HyperFrames {current} to {latest}. The HyperFrames bump workflow keeps this one PR and rebuilds it from main for each new release, so it never conflicts or goes stale. A commit pushed here stops the rebuilds until the PR is merged or closed.
+
+          {status}
 
           ## What this does
 
@@ -200,7 +221,7 @@ jobs:
 
           {lock}
 
-          ## Before marking ready
+          ## Checks before merging
 
           The upstream notes mention: **{flagged}**.
 
@@ -243,10 +264,13 @@ jobs:
           PY
           git status --short
 
-      - name: Open the draft PR
+      - name: Open the PR
         id: push
         if: steps.bump.outcome == 'success'
         env:
+          HOLD: ${{ steps.bump.outputs.hold }}
+          # The job's own token has Actions write; a bump token may not.
+          ACTIONS_TOKEN: ${{ github.token }}
           LATEST: ${{ steps.check.outputs.latest }}
           BRANCH: ${{ steps.existing.outputs.branch }}
           PR: ${{ steps.existing.outputs.pr }}
@@ -279,6 +303,11 @@ jobs:
             exit 1
           fi
           echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          # Render tests run only in Release checks, so every new head gets the full suite.
+          GH_TOKEN="$ACTIONS_TOKEN" gh workflow run release-checks.yml --ref "$BRANCH" -f render=full
+          if [ "$HOLD" != "true" ]; then
+            gh pr ready "$PR"
+          fi
           if [ "$HAS_BUMP_TOKEN" != "true" ]; then
             gh workflow run ci.yml --ref "$BRANCH"
           fi
