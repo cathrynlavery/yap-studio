@@ -1,1 +1,0 @@
-- Require Node 22.19 or newer, the minimum the pinned renderer's HTTP library supports. Setup and `doctor` now report older Node 22 releases as unsupported.

@@ -1,2 +1,0 @@
-- Move approved videos into a collapsed section at the bottom of the review list.
-- Scrap a video without deleting it, with an Undo scrap button in its collapsed list section.

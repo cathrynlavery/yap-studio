@@ -2,6 +2,68 @@
 
 ## Unreleased
 
+## 1.5.0 (2026-12-09)
+
+File reviews now have Approve and Send notes buttons, work on a phone with no connection, and let you mark notes done; approved videos move to the bottom of the list. Covers can be reviewed in feed mockups, and a local command or webhook can run when a video is approved or notes are sent. New opt-in hook treatments put text in a box, words behind you or a cutout reveal over your video. Music stays level under your voice and can loop a short track, and verify checks text against the TikTok and Reels safe areas. Rendering moves to HyperFrames 0.10.29 and needs Node 22.19 or newer.
+
+### Features
+
+- Phone reviews work with no connection: Download for offline saves the list, each video page and its video on the phone, and notes added offline wait on the phone and save once when the review is reachable again.
+- Review pages can be added to the Home Screen and keep their review link.
+- File reviews get Approve this video and Send notes. Approving records the reviewer and time for that exact file, then the next undecided video opens; once every video has a decision the list opens again.
+- The review list shows a thumbnail and Approved, Notes sent or Not reviewed for each video and has a Start reviewing button.
+- Reviews offer 1×, 1.5× and 2× playback, keeping the chosen speed as you move to the next video.
+- The JSON export and `review --json` include each file's approval, and an approval does not carry over to changed file content.
+- Move approved videos into a collapsed section at the bottom of the review list.
+- Scrap a video without deleting it, with an Undo scrap button in its collapsed list section.
+- Review notes can be marked done with who handled them and an optional note. The Comments list and timeline show only open notes; Show N done reveals the rest, each with a Reopen button, and the list says "All notes handled." when nothing is open.
+- Agents mark notes with `yap-studio review done MEDIA --comment ID --by NAME [--note TEXT]`, or `--reopen`, or by sending `{"done": {"by": ..., "note": ...}}` (or `{"done": null}`) to the comment's PATCH route.
+- Done notes are not sent as drafts, do not count as unsent fixes, and are left out of the copied feedback text; the JSON export keeps their `done` record.
+- Review cover images with feed mockups and notes without timestamps.
+- Group cover options in portrait grids beside video reviews.
+- Record cover approvals, scraps and sent notes as covers taste proposals; identify covers in decision hook events.
+- Run a local command or send a loopback webhook when a file review is approved or notes are sent.
+- Keep failed hook deliveries queued across watcher restarts and retry each target separately.
+- Add opt-in `treatments check` and `treatments render` for text boxes, words behind the person and cutout reveals, with transcript grounding and render receipts. Behind treatments require a matching matte, and behind words fail when less than half their ink stays visible; burn captions last.
+- `music DIR --file TRACK --loop` repeats a track shorter than the video with a 0.5 s crossfade until it covers the cut. Looping only happens when you ask for it, and beds from tracks that are already long enough don't change.
+- A supplied track only has to cover the cut. The silent end hold no longer counts toward its length.
+- `music --file` reads the track from the folder you run the command in, checks it has playable audio before saving it, and saves the path relative to the project when the track is inside it. A missing or unreadable track leaves project.json as it was.
+- A prepared `music/bed.wav` from another video that is too short is refused with the path to its original track, since its fade and silent end are already built in.
+- Cut verify warns when an edge placed at the quietest dip keeps the end of the word before it, or the start of the word after it, and suggests the `from.offset_s` or `to.offset_s` that drops the stray sound.
+- Verify checks that cards, titles, captions and pictures on a 9:16 render sit inside the TikTok and Instagram Reels safe areas, the same areas `hyperframes check` uses. A card or title deep past a top or bottom edge fails; side edges, captions and pictures are warnings, and a warning names text under TikTok's buttons. YouTube Shorts is checked with `--platform shorts`.
+- Verify fails when `hyperframes check` found text over a face, text outside the safe areas or audio a render would lose in a caption or graphics layer.
+
+### Fixes
+
+- Verify catches planned boundary words heard as a changed form across a cut, such as "commands" for "command", and suggests moving the edge to keep the word clean.
+- ElevenLabs setup messages and `doctor` link to the page where you create an API key and name the permissions music, sound effects and voice fixes each need.
+- A single unknown word after `yap-studio feedback`, such as `feedback schema`, is refused as an unknown subcommand instead of being saved as a note. Quote a sentence or use `--stdin`.
+- `yap-studio feedback remove FINGERPRINT` deletes a pending local note before it is sent.
+- Product reports keep style setting names such as `music.level` readable, and a failed final names the checks that failed.
+- The "seen again" comment on a repeated report says where in the code it was raised.
+- Fillers trims re-transcribed words to their measured voice, so a pause trim after a stretched last word is no longer rejected for keeping that word.
+- Allow more renderer startup time under parallel load while keeping frame and pixel based deadlines.
+- Check the full fake API key in the SFX redaction test so runner hostnames cannot cause false failures.
+- Keep background music at a consistent level under loud and quiet voices, with level ducking that follows the take's loudness.
+- After a manual `assemble`, `versions save` saves the verified final with its caption and card windows, as `run` does, so replies can see caption and card changes. When the final doesn't match the current cut, captions or graphics, it saves the cut and says so.
+
+### Dependencies
+
+- Pin the renderer to HyperFrames 0.10.29. Cards, titles and captions render the same as on 0.9.23.
+- Renders no longer hold an earlier scene's frame after a clip-path reveal, fonts kept in dot-prefixed folders now load, and music beat grids come out the same as before.
+- Shader transitions blend the same in long renders as in short ones, blurred grow and turn moves render at the right size, and a Mac without WebGL renders on one worker instead of refusing to start.
+- Require Node 22.19 or newer, the minimum the pinned renderer's HTTP library supports. Setup and `doctor` now report older Node 22 releases as unsupported.
+
+### Docs
+
+- Add the yapstudio.app website under site/ with download and setup instructions, a five-step editing guide, and email updates signup.
+- Keep website files out of Python packages.
+
+### Tests
+
+- Wait for the grandchild PID to be written before checking that a detached run stops its process group.
+- Guard that captions opening on the same repeated word still get unique layer IDs, so a version with them saves for review.
+
 ## 1.4.0 (2026-11-04)
 
 Horizontal videos can now use colour grades, zooms and transitions, and a misspoken word can be fixed in your own voice. Three new looks, Lo-fi, Hi-fi and Showcase, join the style page. The Text hook label now shows for the opening only, and videos end with half a second of stillness instead of a second and a half.

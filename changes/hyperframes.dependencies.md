@@ -1,3 +1,0 @@
-- Pin the renderer to HyperFrames 0.10.29. Cards, titles and captions render the same as on 0.9.23.
-- Renders no longer hold an earlier scene's frame after a clip-path reveal, fonts kept in dot-prefixed folders now load, and music beat grids come out the same as before. Rendering now needs Node 22.19 or newer.
-- Shader transitions blend the same in long renders as in short ones, blurred grow and turn moves render at the right size, and a Mac without WebGL renders on one worker instead of refusing to start.

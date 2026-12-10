@@ -1,3 +1,0 @@
-- Review cover images with feed mockups and notes without timestamps.
-- Group cover options in portrait grids beside video reviews.
-- Record cover approvals, scraps and sent notes as covers taste proposals; identify covers in decision hook events.
