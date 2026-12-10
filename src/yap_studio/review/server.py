@@ -262,6 +262,7 @@ class ReviewVideo:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     media_identity: tuple[int, int, int, int, int] | None = None
     series: ReviewSeries | None = None
+    cover_for: dict | None = None
     _known_media: KnownMedia = field(default_factory=KnownMedia, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -298,6 +299,7 @@ class ReviewServer:
         additional_videos: Sequence[ReviewVideo] = (),
         *,
         series: ReviewSeries | None = None,
+        cover_for: dict | None = None,
         send_runner: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         from yap_studio.review.phone import is_lan_address
@@ -314,9 +316,12 @@ class ReviewServer:
         self.token = token if token is not None else (
             link["token"] if link is not None else secrets.token_urlsafe(24)
         )
-        first = ReviewVideo(media, sha256, previous_sha, self.token, media_identity, series)
+        first = ReviewVideo(
+            media, sha256, previous_sha, self.token, media_identity, series, cover_for=cover_for,
+        )
         self.media, self.sha256, self.previous_sha = first.media, first.sha256, first.previous_sha
         self.series = first.series
+        self.cover_for = first.cover_for
         self.phone: dict | None = None
         self._media_identity = first.media_identity
         self._known_media = first._known_media
@@ -647,10 +652,15 @@ class ReviewServer:
                     if self._video.series is not None and self._video.series.project_dir is not None
                     else "claude-code",
                     "media_changed": self._selected._media_changed(),
-                    "cover": {"mockups": [
-                        {"label": label, "url": f"api/cover-mockup?view={key}"}
-                        for key, label, _ in cover_mockups(self._selected.media.path)
-                    ]} if is_cover(self._selected.media.path) else None,
+                    "cover": {
+                        "mockups": [
+                            {"label": label, "url": f"api/cover-mockup?view={key}"}
+                            for key, label, _ in cover_mockups(self._selected.media.path)
+                        ],
+                        **({"for": cover_for}
+                           if (cover_for := getattr(self._video, "cover_for", None)) is not None
+                           else {}),
+                    } if is_cover(self._selected.media.path) else None,
                     "text_hook": self._text_hook(),
                     "phone": phone,
                     "home": for_path(self._video.series.project_dir
@@ -706,6 +716,7 @@ class ReviewServer:
                         decision=decision,
                         comments=(review.store.comments(self._selected.sha256)
                                   if decision == "notes" else ()),
+                        video=getattr(self._video, "cover_for", None),
                     )
                 except Exception as exc:
                     detail = " ".join(str(exc).splitlines())
@@ -1447,6 +1458,7 @@ class ReviewServer:
                         "url": f"v/{number}/?t={video.token}#list={review.list_token}",
                         "decision": decision, "status": decision_status(decision),
                         "cover": is_cover(video.media.path),
+                        "cover_for": video.cover_for,
                     })
                 return {"videos": videos, "list": f"?t={review.list_token}"}
 

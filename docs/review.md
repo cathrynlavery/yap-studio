@@ -27,9 +27,15 @@ Joins whose source edges no longer meet in the reviewed version are left out.
 
 ## Reviewing covers
 
-Open cover images with `yap-studio review option.png` (PNG, JPG, JPEG or WebP).
-You can pass covers on their own or alongside edits. Directory expansion stays video-only so
-feed mockups beside covers never become review items.
+When a video finishes, `run` and `versions save` make three cover options from your chosen text
+hook (option 1 is the current pick) and append them as image files right after the video in
+`yap-studio review --versions DIR`. Turn this off with `yap-studio auto-covers off` (or
+`YAP_STUDIO_NO_AUTO_COVERS=1`). Approving a cover option records it against that video.
+
+Open cover images directly with `yap-studio review option.png` (PNG, JPG, JPEG or WebP).
+Always put covers up for review as image files in this mode and never render a cover to `.mp4`
+for review. You can pass covers on their own or alongside edits. Directory expansion stays
+video-only so feed mockups beside covers never become review items.
 
 The review list adapts its heading and labels to what you passed: covers only, videos only, or
 both (with a visible Video or Cover label on every row when mixed). Items stay in argument

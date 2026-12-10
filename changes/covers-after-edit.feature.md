@@ -1,0 +1,1 @@
+- When a video finishes, run and versions save make three cover options from your chosen text hook and list them right after the video in its review. Approving one records it against that video. Turn this off with yap-studio auto-covers off.

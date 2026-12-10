@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import webbrowser
+from collections.abc import Sequence
 from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlsplit
@@ -99,7 +100,12 @@ def ensure_versions(project_dir: Path) -> dict:
             "command": command}
 
 
-def start(args: argparse.Namespace, *, newest_sha: str | None = None) -> int:
+def start(
+    args: argparse.Namespace,
+    *,
+    newest_sha: str | None = None,
+    cover_shas: Sequence[str] = (),
+) -> int:
     """Serialize review launches so concurrent callers cannot start duplicates."""
     import fcntl
 
@@ -109,28 +115,43 @@ def start(args: argparse.Namespace, *, newest_sha: str | None = None) -> int:
     with os.fdopen(fd, "w") as lock:
         os.fchmod(lock.fileno(), 0o600)
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return _start(args, newest_sha=newest_sha)
+        return _start(args, newest_sha=newest_sha, cover_shas=tuple(cover_shas))
 
 
-def _reusable(path: Path, saved: dict, command: list[str], newest_sha: str | None) -> bool:
+def _reusable(
+    path: Path,
+    saved: dict,
+    command: list[str],
+    newest_sha: str | None,
+    cover_shas: Sequence[str] = (),
+) -> bool:
     if newest_sha is None or saved.get("command") != command:
         return False
     videos = saved.get("document", {}).get("videos", [])
-    if len(videos) != 1 or videos[0].get("sha256") != newest_sha:
+    expected = [newest_sha, *cover_shas]
+    if (not isinstance(videos, list) or len(videos) != len(expected)
+            or not all(isinstance(item, dict) for item in videos)):
+        return False
+    if [item.get("sha256") for item in videos] != expected:
         return False
     if background.command_matches(saved.get("pid"), path) is not True:
         return False
-    url = urlsplit(videos[0].get("local_url") or videos[0]["url"])
-    api = url._replace(path=url.path.rstrip("/") + "/api/review").geturl()
     try:
-        with urlopen(api, timeout=3) as response:
-            payload = json.load(response)
-        return payload["media"]["sha256"] == newest_sha and not payload["media_changed"]
-    except (OSError, URLError, ValueError, KeyError):
+        for item, expected_sha in zip(videos, expected, strict=True):
+            url = urlsplit(item.get("local_url") or item["url"])
+            api = url._replace(path=url.path.rstrip("/") + "/api/review").geturl()
+            with urlopen(api, timeout=3) as response:
+                payload = json.load(response)
+            if payload["media"]["sha256"] != expected_sha or payload["media_changed"]:
+                return False
+        return True
+    except (OSError, URLError, ValueError, KeyError, TypeError):
         return False
 
 
-def _start(args: argparse.Namespace, *, newest_sha: str | None) -> int:
+def _start(
+    args: argparse.Namespace, *, newest_sha: str | None, cover_shas: Sequence[str] = (),
+) -> int:
     """Reuse a matching live version page or spawn one and wait for its links."""
     media = [str(Path(value).resolve()) for value in args.media]
     command = [sys.executable, "-m", "yap_studio", "review", *media]
@@ -153,7 +174,7 @@ def _start(args: argparse.Namespace, *, newest_sha: str | None) -> int:
         if previous is None:
             background.remove_record(path)
         elif previous.get("media") == media and previous.get("versions") == args.versions:
-            if args.versions and _reusable(path, previous, command, newest_sha):
+            if args.versions and _reusable(path, previous, command, newest_sha, cover_shas):
                 return _show(previous, args)
             signaled, done = background.stop_record(path, previous)
             if done is None:

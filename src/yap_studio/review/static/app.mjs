@@ -1045,7 +1045,7 @@ function renderHeader() {
   el.name.textContent = title;
   if (el.reviewHeading) {
     el.reviewHeading.hidden = !review.cover;
-    if (review.cover) el.reviewHeading.textContent = 'Review this cover';
+    if (review.cover) el.reviewHeading.textContent = review.cover.for?.name ? `Review this cover for ${review.cover.for.name}` : 'Review this cover';
   }
   document.title = review.cover
     ? `Review this cover · ${title} · Yap Studio`

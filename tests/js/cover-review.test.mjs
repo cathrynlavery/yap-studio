@@ -384,3 +384,47 @@ test('coverPinNumbers, fileDecisionText and allDecidedText helpers handle covers
   assert.equal(timeline.allDecidedText([{cover: false}, {cover: true}]),
     'Every video and cover has a decision.');
 });
+
+test('cover heading names the video when review.cover.for is present', async () => {
+  const staticRoot = new URL('../../src/yap_studio/review/static/', import.meta.url);
+  const appSource = readFileSync(new URL('app.mjs', staticRoot), 'utf8');
+  class Element {
+    constructor() {
+      this.value = '';
+      this.textContent = '';
+      this.children = [];
+      this.hidden = false;
+      this.classList = {add() {}, remove() {}, toggle() {}, contains: () => false};
+    }
+    setAttribute() {}
+    removeAttribute() {}
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren() { this.children = []; }
+    addEventListener() {}
+  }
+  const nodes = new Map();
+  const get = (id) => {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  };
+  const source = appSource
+    .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
+    .replace(/start\(\);\s*$/u, 'globalThis.page = {renderHeader, setReview: (value) => { review = value; }};');
+  const context = vm.createContext({
+    ...timeline,
+    URLSearchParams,
+    location: new URL('http://review.test/v/2/?t=cover-token'),
+    document: {title: '', getElementById: get, createElement: () => new Element(), body: new Element()},
+    window: {addEventListener() {}},
+    setInterval() {},
+  });
+  vm.runInContext(source, context);
+  context.page.setReview({
+    media: {name: 'v1-option-1-photo.png', sha256: 'c1', duration_s: 0.04, cfr: true},
+    cover: {mockups: [], for: {name: 'demo-v1.mp4', sha256: 'v1', version: 'v1'}},
+    comments: [],
+  });
+  context.page.renderHeader();
+  assert.equal(get('review-heading').hidden, false);
+  assert.equal(get('review-heading').textContent, 'Review this cover for demo-v1.mp4');
+});

@@ -769,3 +769,130 @@ def test_saved_final_carries_caption_and_card_windows(reel: Path) -> None:
     caption = by_kind["caption"]
     assert caption.id == "caption:t1:0-t1:1" and caption.text == "First words"
     assert 0 <= caption.start < caption.end
+
+
+def _write_text_hook(root: Path) -> None:
+    plans = root / "plans"
+    plans.mkdir(exist_ok=True)
+    write_json(plans / "text-hook.json", {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": ["First cover title", "Second cover title", "Third cover title"],
+        "chosen": "First cover title",
+        "source": "idea",
+    })
+
+
+def test_run_makes_three_covers_and_review_lists_them_after_video(
+    reel: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from test_covers_options import fake_cover_maker
+
+    from yap_studio.covers import options
+
+    monkeypatch.delenv("YAP_STUDIO_NO_AUTO_COVERS", raising=False)
+    _write_text_hook(reel)
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(options, "make_cover", fake_cover_maker(calls))
+
+    result = chain.run(reel)
+    assert result["status"] == "finished", result["stopped"]
+    assert result["version"] == "v1"
+    assert result["steps"][-1] == {"name": "version", "state": "done", "detail": "v1"}
+    assert result["covers"]["status"] == "made"
+    assert result["covers"]["manifest"] == "covers/v1-options.json"
+    assert len(result["covers"]["paths"]) == 3
+    assert all((reel / rel).is_file() for rel in result["covers"]["paths"])
+    assert (reel / "covers/v1-options.json").is_file()
+
+    # Review preparation lists the series video first, then the three cover options in order.
+    args = SimpleNamespace(
+        allow_host=[], public_base=None, versions=True, media=[str(reel)], reviewer=None,
+    )
+    _, videos, _ = cli._prepare_review(args)
+    assert len(videos) == 4
+    assert videos[0].series is not None and videos[0].cover_for is None
+    assert [v.media.name for v in videos[1:]] == [
+        "v1-option-1-photo.png", "v1-option-2-photo.png", "v1-option-3-photo.png",
+    ]
+    expected_for = {
+        "name": videos[0].media.name,
+        "sha256": videos[0].sha256,
+        "version": "v1",
+    }
+    assert all(v.cover_for == expected_for for v in videos[1:])
+
+    # Unchanged rerun does not regenerate covers.
+    calls.clear()
+    again = chain.run(reel)
+    assert again["status"] == "finished"
+    assert again["covers"] is None
+    assert calls == []
+
+
+def test_run_cover_failure_warns_without_failing_run_and_review_keeps_video(
+    reel: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from yap_studio.covers import options
+
+    monkeypatch.delenv("YAP_STUDIO_NO_AUTO_COVERS", raising=False)
+    _write_text_hook(reel)
+    monkeypatch.setattr(
+        options, "make_cover",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cover render exploded")),
+    )
+    result = chain.run(reel)
+    assert result["status"] == "finished"
+    assert result["version"] == "v1"
+    assert result["covers"]["status"] == "failed"
+    assert "cover render exploded" in result["covers"]["message"]
+    assert "covers failed: cover render exploded" in result["warnings"]
+    assert not (reel / "covers/v1-options.json").exists()
+
+    args = SimpleNamespace(
+        allow_host=[], public_base=None, versions=True, media=[str(reel)], reviewer=None,
+    )
+    _, videos, _ = cli._prepare_review(args)
+    assert len(videos) == 1
+    assert videos[0].series is not None
+
+
+@pytest.mark.parametrize("mode", ["setting", "env"])
+def test_run_respects_auto_covers_off(
+    reel: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from yap_studio.covers import options
+
+    monkeypatch.delenv("YAP_STUDIO_NO_AUTO_COVERS", raising=False)
+    _write_text_hook(reel)
+    if mode == "setting":
+        assert cli.main(["auto-covers", "off"]) == 0
+    else:
+        monkeypatch.setenv("YAP_STUDIO_NO_AUTO_COVERS", "1")
+    monkeypatch.setattr(
+        options, "make_cover",
+        lambda *_a, **_kw: pytest.fail("make_cover must not run when auto-covers is off"),
+    )
+    result = chain.run(reel)
+    assert result["status"] == "finished"
+    assert result["covers"] == {"status": "off", "paths": [], "manifest": None, "message": None}
+    assert not any("covers failed:" in warning for warning in result["warnings"])
+
+
+def test_run_pilot_never_makes_covers(
+    project: Path, monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    from yap_studio.covers import options
+
+    monkeypatch.delenv("YAP_STUDIO_NO_AUTO_COVERS", raising=False)
+    _write_text_hook(project)
+    monkeypatch.setattr(
+        options, "make_cover",
+        lambda *_a, **_kw: pytest.fail("pilot runs must never make covers"),
+    )
+    result = chain.run(project, frames=(30, 89))
+    assert result["status"] == "finished"
+    assert result["covers"] is None

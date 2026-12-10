@@ -468,6 +468,46 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
     store = ReviewStore(data_dir())
     videos: list[ReviewVideo] = [version_video(args.media, store, _review_media_paths)] \
         if args.versions else []
+    if (args.versions and videos and videos[0].series is not None
+            and videos[0].series.project_dir is not None):
+        from yap_studio.covers.options import review_options
+
+        first = videos[0]
+        newest = first.series.versions[-1]
+        options = review_options(first.series.project_dir, newest.version_id, first.sha256)
+        cover_for = {
+            "name": first.media.name,
+            "sha256": first.sha256,
+            "version": newest.version_id,
+        }
+        cover_videos: list[ReviewVideo] = []
+        cover_seen = {first.sha256}
+        for option in options:
+            option_path = option["path"]
+            try:
+                result = store.hash_media(option_path)
+                if result.sha256 != option["sha256"] or result.sha256 in cover_seen:
+                    cover_videos = []
+                    break
+                media = probe_media(option_path)
+                if file_identity(option_path) != result.identity:
+                    cover_videos = []
+                    break
+            except YapError:
+                cover_videos = []
+                break
+            cover_seen.add(result.sha256)
+            store.comments(result.sha256)
+            if result.previous_sha256 is not None:
+                store.comments(result.previous_sha256)
+            cover_videos.append(
+                ReviewVideo(
+                    media, result.sha256, result.previous_sha256,
+                    media_identity=result.identity, cover_for=cover_for,
+                )
+            )
+        if len(cover_videos) == len(options):
+            videos.extend(cover_videos)
     seen: set[str] = set()
     for media_path in media_paths:
         result = store.hash_media(media_path)
@@ -575,7 +615,11 @@ def _review(args: argparse.Namespace) -> int:
         _review_error(exc, json_output=args.json)
         return 2
     if args.detach:
-        return detach.start(args, newest_sha=videos[0].sha256 if args.versions else None)
+        return detach.start(
+            args,
+            newest_sha=videos[0].sha256 if args.versions else None,
+            cover_shas=tuple(video.sha256 for video in videos[1:]) if args.versions else (),
+        )
     if args.port is None:
         args.port = 0
     first = videos[0]
@@ -585,6 +629,7 @@ def _review(args: argparse.Namespace) -> int:
             first.media, first.sha256, first.previous_sha, store, host=host,
             port=args.port, token=first.token, media_identity=first.media_identity,
             allowed_hosts=hosts, additional_videos=videos[1:], series=first.series,
+            cover_for=first.cover_for,
         )
 
     stopping = False
@@ -1982,6 +2027,9 @@ def _parser() -> argparse.ArgumentParser:
 
     add_video_type_parser(subparsers)
     release_notice.add_parser(subparsers)
+    from yap_studio.covers.options import add_parser as add_auto_covers_parser
+
+    add_auto_covers_parser(subparsers)
     return parser
 
 

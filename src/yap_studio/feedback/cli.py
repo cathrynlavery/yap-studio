@@ -27,6 +27,11 @@ def _versions(args: argparse.Namespace) -> int:
             else:
                 manifest = save_version(project, media=Path(args.media) if args.media else None,
                                         note=args.note, layers=layers)
+            covers = None
+            if final is not None:
+                from yap_studio.covers.options import make_options
+
+                covers = make_options(project, manifest.id)
             final_ref = f"final/{manifest.project}.mp4"
             if not args.media and final is None and (project / final_ref).is_file():
                 print(f"note: saved cut/cut.mp4, not {final_ref}, which does not match the "
@@ -34,12 +39,20 @@ def _versions(args: argparse.Namespace) -> int:
                       f"{shlex.quote(args.project)} to make a new final, then save again.",
                       file=sys.stderr)
             if args.json:
-                print(json.dumps(manifest.to_dict(), ensure_ascii=False))
+                payload = manifest.to_dict()
+                if covers is not None:
+                    payload["covers"] = covers
+                print(json.dumps(payload, ensure_ascii=False))
             else:
                 taste = manifest.snapshots["taste"]
                 suffix = f" with taste revision {taste['revision']}" if taste is not None else ""
                 print(f"Saved {manifest.id} from {manifest.media['source']} "
                       f"({manifest.media['frame_count']} frames) in versions/{manifest.id}{suffix}")
+                if covers is not None:
+                    if covers["status"] == "made":
+                        print(f"Made {len(covers['paths'])} cover options for {manifest.id}.")
+                    elif covers["status"] == "failed":
+                        print(f"note: covers failed: {covers['message']}", file=sys.stderr)
         elif args.version_command in {"rollback", "approve"}:
             from yap_studio.feedback.release import approve, rollback
 

@@ -298,11 +298,18 @@ Show the story cut to the creator before building the final. Stop for their revi
 cut and apply their notes. The review opens in the browser on this Mac; its phone link is
 for watching on a phone. If a note could refer to
 two moments, quote nearby transcript words and ask which one they mean. Save the finished
-video as a version and show it for another review, so earlier comments carry over. A passing
+video as a version and show it for another review, so earlier comments carry over. When a
+video finishes, three cover options are made automatically from the text hook the creator
+already chose and appear as image files right after the video in the same review list, with
+option 1 as the current pick. Put covers up for review as image files (png, jpg, or webp) in
+cover review mode and never render a cover to `.mp4` for review. A passing
 technical check does not replace the creator's approval.
 
-After a horizontal video is finished, offer a 1280x720 YouTube thumbnail with
-`yap-studio cover DIR`. Show the proposed headline as plain text in chat and wait for
+Automatic cover options use the text hook the creator already chose; turn them off with
+`yap-studio auto-covers off`. When `run.result.covers.status` is `failed`, tell the creator
+and make covers with `yap-studio cover DIR`. For manual `yap-studio cover DIR` runs, or
+after a horizontal video is finished when offering a 1280x720 YouTube thumbnail,
+show the proposed headline as plain text in chat and wait for
 the creator to choose the text before rendering. Use `--look photo --headline "..."`
 for a headline, `--look number --number "..." --label "..."` for a number, or
 `--look before-after --before "..." --after "..."` for a comparison. Mark one key

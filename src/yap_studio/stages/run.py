@@ -271,6 +271,7 @@ def save_final(
 
 def _version(root: Path, state: dict[str, Any]) -> tuple[bool, str]:
     """Save the verified final and its layer windows unless it is already the newest version."""
+    from yap_studio.covers.options import make_options
     from yap_studio.feedback.versions import load_versions
 
     final = root / state["final"]
@@ -280,6 +281,10 @@ def _version(root: Path, state: dict[str, Any]) -> tuple[bool, str]:
         return True, previous[-1].id
     manifest = save_final(root, final, note=state["note"])
     state["version"] = manifest.id
+    covers = make_options(root, manifest.id)
+    state["covers"] = covers
+    if covers["status"] == "failed":
+        state["warnings"].append(f"covers failed: {covers['message']}")
     return False, manifest.id
 
 
@@ -304,7 +309,7 @@ def run(
         raise InputError(str(project_dir), "no project.json here; run yap-studio init first")
     state: dict[str, Any] = {"allow_violations": allow_violations, "note": note,
                              "frames": frames, "pilot": None,
-                             "final": None, "version": None, "words": None,
+                             "final": None, "version": None, "words": None, "covers": None,
                              "warnings": [], "notices": []}
     steps: list[dict[str, Any]] = []
     stopped = None
@@ -343,6 +348,7 @@ def run(
         "pilot": state["pilot"] if stopped is None else None,
         "version": state["version"],
         "words": state["words"],
+        "covers": state["covers"],
         "warnings": state["warnings"],
         "notices": state["notices"],
         "next": (f"yap-studio run {quoted}" if stopped or frames is not None else

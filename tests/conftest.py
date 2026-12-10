@@ -27,6 +27,7 @@ if str(_TESTS) not in sys.path:
 import synth  # noqa: E402
 
 os.environ["YAP_STUDIO_NO_UPDATE_NOTICE"] = "1"
+os.environ["YAP_STUDIO_NO_AUTO_COVERS"] = "1"
 
 
 @pytest.fixture(autouse=True)

@@ -3359,3 +3359,59 @@ def test_cover_approve_undo_scrap_and_undo_scrap_status_and_decision_json(
     decision = json.loads(body)["decision"]
     assert decision["scrapped"] is None
     assert decision["approved"] is None
+
+
+def test_cover_approval_with_cover_for_records_video_in_proposal_and_api(
+    cover_server: ReviewServer,
+) -> None:
+    from yap_studio.taste.store import load_proposals, proposals_path
+
+    base_dir = cover_server.media.path.parent
+    video_path = base_dir.parent / "demo-v1.mp4"
+    video_path.write_bytes(VIDEO)
+    video_sha = receipt.sha256_file(video_path)
+    video_item = server_module.ReviewVideo(
+        replace(cover_server.media, path=video_path, name="demo-v1.mp4"),
+        video_sha, token="video-token",
+    )
+    cover_for = {"name": "demo-v1.mp4", "sha256": video_sha, "version": "v1"}
+    cover_item = replace(cover_server.videos[0], token="cover-token", cover_for=cover_for)
+    cover_server.videos = (video_item, cover_item)
+    cover_server.list_token = "list-token"
+
+    # /api/list exposes cover_for and the list page heads the group "Covers for demo-v1.mp4".
+    status, _, list_body = _in_process_request(cover_server, "GET", "/api/list", token="list-token")
+    assert status == 200
+    listed = json.loads(list_body)["videos"]
+    assert listed[0]["cover_for"] is None
+    assert listed[1]["cover_for"] == cover_for
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert "<h2>Covers for demo-v1.mp4</h2>" in html
+
+    # /v/2/api/review exposes cover.for.
+    status, _, review_body = _in_process_request(
+        cover_server, "GET", "/v/2/api/review", token="cover-token",
+    )
+    assert status == 200
+    assert json.loads(review_body)["cover"]["for"] == cover_for
+
+    # Approving the cover records a covers proposal whose source names the video.
+    status, _, payload = _in_process_request(
+        cover_server, "POST", "/v/2/api/approve", {}, token="cover-token",
+    )
+    assert status == 200 and json.loads(payload)["decision"]["approved"] is not None
+    assert proposals_path().is_file()
+    proposals = load_proposals().pending
+    assert len(proposals) == 1
+    proposal = proposals[0]
+    assert proposal["scope"] == "covers"
+    assert proposal["sources"] == [{
+        "type": "decision",
+        "decision": "approved",
+        "media_sha256": cover_item.sha256,
+        "media_name": "option.png",
+        "video_name": "demo-v1.mp4",
+        "video_sha256": video_sha,
+        "video_version": "v1",
+    }]
+    assert proposal["context"].endswith(" for demo-v1.mp4")
