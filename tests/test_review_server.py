@@ -2973,6 +2973,7 @@ def test_cover_decision_records_taste_and_undo_does_not(
     proposal = proposals[0]
     assert proposal["scope"] == "covers" and proposal["status"] == "proposed"
     assert proposal["sentence"].startswith(f"{decision.capitalize()} cover:")
+    assert f"option.png ({cover_server.sha256[:12]})." in proposal["sentence"]
     assert proposal["sources"] == [{"type": "decision", "decision": decision,
                                      "media_sha256": cover_server.sha256,
                                      "media_name": "option.png"}]
@@ -3010,7 +3011,7 @@ def test_video_approval_records_no_cover_taste(cover_server: ReviewServer) -> No
     assert server.store.decision(server.sha256)["approved"] is not None
     assert not proposals_path().exists()
     assert json.loads(_in_process_request(server, "GET", "/api/review")[2])["cover"] is None
-    assert _in_process_request(server, "GET", "/api/cover-mockup?i=0")[0] == 404
+    assert _in_process_request(server, "GET", "/api/cover-mockup?view=feed-1")[0] == 404
 
 
 @pytest.mark.parametrize("route", ["approve", "scrap", "rounds"])
@@ -3056,11 +3057,11 @@ def test_cover_mockups_are_private_and_recomputed(
         prefix = "/v/1"
     data = json.loads(_in_process_request(cover_server, "GET", prefix + "/api/review")[2])
     assert data["cover"] == {"mockups": [
-        {"label": "Feed 1", "url": "api/cover-mockup?i=0"},
-        {"label": "Profile grid", "url": "api/cover-mockup?i=1"},
+        {"label": "Feed 1", "url": "api/cover-mockup?view=feed-1"},
+        {"label": "Profile grid", "url": "api/cover-mockup?view=grid"},
     ]}
-    for index, path, content_type in ((0, feed, "image/png"), (1, grid, "image/jpeg")):
-        route = f"{prefix}/api/cover-mockup?i={index}"
+    for view, path, content_type in (("feed-1", feed, "image/png"), ("grid", grid, "image/jpeg")):
+        route = f"{prefix}/api/cover-mockup?view={view}"
         for token in (None, "wrong", "other-token"):
             assert _in_process_request(cover_server, "GET", route, token=token)[0] == 403
         status, headers, payload = _in_process_request(
@@ -3068,27 +3069,37 @@ def test_cover_mockups_are_private_and_recomputed(
         )
         assert status == 200 and headers["Content-Type"] == content_type
         assert payload == path.read_bytes()
-    for query in ("i=2", "i=-1", "i=bad", "", "i=0&i=1"):
+    for query in ("view=unknown", "view=feed-2", "view=feed-3", "view=", "", "i=0",
+                  "view=feed-1&view=grid", "view=grid&view=grid", "view=grid&view="):
         status, _, payload = _in_process_request(
             cover_server, "GET", prefix + "/api/cover-mockup?" + query,
         )
         assert status == 404 and json.loads(payload)["error"]["code"] == "not_found"
     feed.unlink()
     assert json.loads(_in_process_request(cover_server, "GET", prefix + "/api/review")[2])[
-        "cover"]["mockups"] == [{"label": "Profile grid", "url": "api/cover-mockup?i=0"}]
+        "cover"]["mockups"] == [{"label": "Profile grid", "url": "api/cover-mockup?view=grid"}]
+    assert _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=feed-1",
+    )[0] == 404
+    # Removing an earlier view must not change what an existing grid link serves.
+    assert _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=grid",
+    )[2] == grid.read_bytes()
     # A local link can keep an image extension even when its target has none.
     local = cover.parent / "local-image"
     local.write_bytes(cover.read_bytes())
     feed.symlink_to(local)
     status, headers, payload = _in_process_request(
-        cover_server, "GET", prefix + "/api/cover-mockup?i=0",
+        cover_server, "GET", prefix + "/api/cover-mockup?view=feed-1",
     )
     assert status == 200 and headers["Content-Type"] == "image/png"
     assert payload == local.read_bytes()
     feed.unlink()
     with grid.open("wb") as stream:
         stream.truncate(20 * 1024 * 1024 + 1)
-    assert _in_process_request(cover_server, "GET", prefix + "/api/cover-mockup?i=0")[0] == 404
+    assert _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=grid",
+    )[0] == 404
 
 
 def test_cover_media_and_portrait_thumbnail(cover_server: ReviewServer, monkeypatch) -> None:

@@ -34,12 +34,18 @@ Start reviewing opens an undecided video first, then an undecided cover.
 For `option.png`, name feed mockups `option-feed-1.png`, `option-feed-2.png`,
 `option-feed-3.png` and `option-grid.png`. PNG, JPG and JPEG mockups work. Put them in
 `feed-mockups/` beside the cover, or directly beside it; `feed-mockups/` takes priority.
-The **In your feed** strip opens each mockup full size in a new tab.
+The **In your feed** strip opens each mockup full size in a new tab. Offline downloads
+include the cover and its mockups. Mockup links keep their view if another mockup is removed;
+a missing view returns 404.
 
 Approve, scrap or send notes just as you would for an edit. Cover notes have no time range.
 These decisions become pending covers taste proposals. Review them with
 `yap-studio taste show --scope covers`, accept a rule with `yap-studio taste approve ID`,
 then check future options with `yap-studio taste check-covers IMAGE...`.
+Approved and scrapped examples include a short content ID, so same-named images stay separate.
+Only unconditional cover checks are enforced automatically. `check-covers` lists conditional
+checks as skipped for judgement; they also do not block cover generation. Coral share counts
+pixels with alpha at least 128 against all pixels; repeated-shot checks composite over white.
 
 ## Several videos
 

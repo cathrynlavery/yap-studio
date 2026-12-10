@@ -34,6 +34,8 @@ def check_cover_taste(blocks, rules=None) -> list[str]:
             rules = ()
     approved = [r for r in rules if r["scope"] == "covers" and r["status"] == "approved"]
     for rule in approved:
+        if rule["condition"] is not None:
+            continue
         if rule["machine"] == {"kind": "cover_check", "rule": "no_coral_text"} and any(
             is_coral_hex(block.get(key)) for block in blocks for key in ("color", "accent_color")
         ):

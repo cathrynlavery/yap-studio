@@ -2573,6 +2573,15 @@ function renderCover() {
   }
 }
 
+function leaveCover() {
+  document.body?.classList.remove('cover-review');
+  el.video.hidden = false;
+  el.coverImage.hidden = true;
+  el.coverImage.removeAttribute('src');
+  el.coverFeed.hidden = true;
+  el.coverMockups.replaceChildren();
+}
+
 function renderReview(fresh, preserveStatus = false) {
   const freshFps = fresh.media.cfr ? parseFps(fresh.media.fps) : null;
   if (fresh.media.cfr && !freshFps) throw new Error('The video frame rate could not be read.');
@@ -2609,6 +2618,7 @@ function renderReview(fresh, preserveStatus = false) {
       clearPlayerDeadlines();
       renderCover();
     } else {
+      leaveCover();
       beginPlayerLoad();
       el.video.src = versionUrl('media', selectedVersion, token);
     }

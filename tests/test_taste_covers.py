@@ -49,7 +49,8 @@ def write_image(path: Path, rgb: np.ndarray) -> Path:
     raw = path.with_suffix(".rgb")
     raw.write_bytes(rgb.astype(np.uint8).tobytes())
     height, width = rgb.shape[:2]
-    ffmpeg.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", "rgb24",
+    pixel_format = "rgba" if rgb.shape[-1] == 4 else "rgb24"
+    ffmpeg.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pixel_format", pixel_format,
                 "-video_size", f"{width}x{height}", "-i", str(raw), "-frames:v", "1", str(path)],
                timeout_s=30)
     return path
@@ -123,8 +124,8 @@ def test_new_sources_require_every_field(kind) -> None:
 
 
 @pytest.mark.parametrize("decision,expected", [
-    ("approved", "Approved cover: cover.png. Use it as a reference for new covers."),
-    ("scrapped", "Scrapped cover: cover.png. Avoid covers like this one."),
+    ("approved", "Approved cover: cover.png (aaaaaaaaaaaa). Use it as a reference for new covers."),
+    ("scrapped", "Scrapped cover: cover.png (aaaaaaaaaaaa). Avoid covers like this one."),
 ])
 def test_decision_bodies(decision, expected) -> None:
     body, = decision_proposals(media_path="/renders/cover.png", media_sha256="a" * 64,
@@ -276,7 +277,8 @@ def test_coral_share_limit_is_inclusive(monkeypatch, pixels, expected) -> None:
     rgb.reshape(-1, 3)[:pixels] = [240, 60, 0]
     assert CORAL_SHARE_LIMIT == .003
     assert coral_share(rgb)[0] == pixels / 10000
-    monkeypatch.setattr(cover_checks, "_rgb", lambda _path: rgb)
+    rgba = np.dstack((rgb, np.full(rgb.shape[:2], 255, dtype=np.uint8)))
+    monkeypatch.setattr(cover_checks, "_rgb", lambda _path: rgba)
     result = check_covers(["boundary.png"], rules=[approved_cover()])
     assert result["status"] == expected
     assert len(result["findings"]) == int(expected == "fail")
@@ -302,9 +304,9 @@ def test_repeated_shots(tmp_path) -> None:
 
 @pytest.mark.parametrize("distance,expected", [(11, "fail"), (12, "fail"), (13, "pass")])
 def test_repeated_shot_distance_limit(monkeypatch, distance, expected) -> None:
-    monkeypatch.setattr(cover_checks, "_rgb", lambda _path: np.zeros((8, 9, 3), dtype=np.uint8))
+    monkeypatch.setattr(cover_checks, "_rgb", lambda _path: np.zeros((8, 9, 4), dtype=np.uint8))
     hashes = iter([0, (1 << distance) - 1])
-    monkeypatch.setattr(cover_checks, "shot_hash", lambda _rgb: next(hashes))
+    monkeypatch.setattr(cover_checks, "shot_hash", lambda _rgb, _alpha: next(hashes))
     result = check_covers(["first.png", "second.png"], rules=[approved_cover("no_repeated_shot")])
     assert result["status"] == expected
     assert len(result["findings"]) == int(expected == "fail")
@@ -316,7 +318,7 @@ def test_no_approved_machine_rules(tmp_path) -> None:
     image = write_image(tmp_path / "red.png", np.full((32, 32, 3), [232, 69, 44]))
     store.add_proposals(cover_body())
     assert check_covers([image]) == {"checked": [str(image)], "rules": [], "findings": [],
-                                    "status": "no_rules"}
+                                    "skipped": [], "status": "no_rules"}
     rule = approved_cover()
     assert check_covers([image], rules=[{**rule, "status": "revoked"}])["status"] == "no_rules"
     assert check_covers([image], rules=[{**rule, "machine": None}])["status"] == "no_rules"
@@ -329,3 +331,56 @@ def test_unreadable_cover_is_input_error(tmp_path, contents) -> None:
         path.write_bytes(contents)
     with pytest.raises(InputError):
         check_covers([path], rules=[])
+
+
+@pytest.mark.parametrize("decision", ["approved", "scrapped"])
+def test_same_named_cover_decisions_keep_separate_examples(decision) -> None:
+    for digest in ("a" * 64, "b" * 64, "a" * 64):
+        record_cover_decision(media_path="cover.png", media_sha256=digest, decision=decision)
+    proposals = store.load_proposals().pending
+    assert len(proposals) == 2
+    assert {p["sources"][0]["media_sha256"] for p in proposals} == {"a" * 64, "b" * 64}
+
+
+@pytest.mark.parametrize("check", ["no_coral_text", "no_repeated_shot"])
+def test_conditional_cover_checks_are_skipped(tmp_path, check) -> None:
+    image = write_image(tmp_path / "coral.png", np.full((32, 32, 3), [232, 69, 44]))
+    rule = {**approved_cover(check),
+            "condition": {"text": "When the headline is small", "tags": []}}
+    result = check_covers([image, image], rules=[rule])
+    assert result["status"] == "no_rules"
+    assert result["rules"] == [] and result["findings"] == []
+    assert result["skipped"] == [{"rule_id": rule["id"], "reason": "condition_needs_judgement"}]
+    unconditional = {**rule, "id": "unconditional", "condition": None}
+    result = check_covers([image, image], rules=[rule, unconditional])
+    assert result["status"] == "fail" and result["rules"] == ["unconditional"]
+    assert all(row["rule_id"] == "unconditional" for row in result["findings"])
+    assert result["skipped"] == [{"rule_id": rule["id"], "reason": "condition_needs_judgement"}]
+
+
+def test_transparent_coral_pixels_do_not_fail_cover_check(tmp_path) -> None:
+    rgba = np.full((640, 360, 4), [232, 69, 44, 0], dtype=np.uint8)
+    rgba[100:200, 100:200] = [255, 255, 255, 255]
+    image = write_image(tmp_path / "transparent.png", rgba)
+    approved_cover()
+    result = check_covers([image])
+    assert result["status"] == "pass" and result["findings"] == []
+
+
+def test_coral_share_alpha_threshold_uses_all_pixels_in_denominator() -> None:
+    rgb = np.full((2, 2, 3), [240, 60, 0], dtype=np.uint8)
+    alpha = np.array([[0, 127], [128, 255]], dtype=np.uint8)
+    assert coral_share(rgb, alpha) == (.5, (240, 60, 0))
+
+
+def test_repeated_shots_composite_transparency_over_white(tmp_path) -> None:
+    rgba = np.zeros((640, 360, 4), dtype=np.uint8)
+    rgba[..., :3] = np.arange(360, dtype=np.uint16)[None, :, None] % 256
+    rgba[:, 180:, 3] = 128
+    alpha = rgba[..., 3:] / 255
+    white_composite = (rgba[..., :3] * alpha + 255 * (1 - alpha)).round().astype(np.uint8)
+    transparent = write_image(tmp_path / "transparent.png", rgba)
+    opaque = write_image(tmp_path / "white.png", white_composite)
+    approved_cover("no_repeated_shot")
+    result = check_covers([transparent, opaque])
+    assert result["findings"][0]["evidence"] == {"distance": 0}

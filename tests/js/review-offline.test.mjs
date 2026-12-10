@@ -115,6 +115,20 @@ test('client ids, sizes, storage text, page addresses and pending rows', () => {
   assert.equal(row.error, 'refused');
 });
 
+test('offline covers include every mockup with its token, prefix and selected version', () => {
+  for (const prefix of ['', 'v/2/']) {
+    for (const current of [null, 3]) {
+      const review = {series: current === null ? null : {current}, cover: {mockups: [
+        {url: 'api/cover-mockup?view=feed-1'}, {url: 'api/cover-mockup?view=grid'},
+      ]}};
+      const urls = offlineUrls(prefix, 'cover-token', review);
+      const version = current === null ? '' : '&version=3';
+      assert.ok(urls.data.includes(`${prefix}api/cover-mockup?view=feed-1${version}&t=cover-token`));
+      assert.ok(urls.data.includes(`${prefix}api/cover-mockup?view=grid${version}&t=cover-token`));
+    }
+  }
+});
+
 function worker() {
   const listeners = {};
   const context = vm.createContext({
@@ -171,6 +185,43 @@ test('the worker keys saved data by address and token', () => {
   assert.equal(key('https://review.test/api/review?version=3', 'abc'),
     'https://review.test/api/review?t=abc&version=3');
   assert.notEqual(key('https://review.test/api/review', 'one'), key('https://review.test/api/review', 'two'));
+});
+
+test('the worker serves saved mockups like thumbnails, isolated by token, version and view', async () => {
+  const source = readFileSync(new URL('../../src/yap_studio/review/static/sw.js', import.meta.url), 'utf8');
+  const listeners = {};
+  const saved = new Map();
+  const context = vm.createContext({
+    self: {addEventListener: (name, handler) => { listeners[name] = handler; },
+      location: {origin: 'https://review.test'}},
+    caches: {open: async () => ({keys: async () => [],
+      match: async (key) => saved.get(key)?.clone(),
+      put: async (key, response) => saved.set(key, response.clone())})},
+    fetch: async () => { throw new TypeError('offline'); },
+    Response, Headers, Blob, URL, setTimeout, clearTimeout, Promise, Date,
+  });
+  vm.runInContext(source, context);
+  for (const prefix of ['', '/v/2']) {
+    const base = `https://review.test${prefix}/api/cover-mockup`;
+    saved.set(`${base}?t=one&version=3&view=grid`, new Response('grid image'));
+    const request = async (query, token) => {
+      let response;
+      listeners.fetch({request: {method: 'GET', url: `${base}?${query}`,
+        headers: new Headers(token ? {'X-Yap-Token': token} : {})},
+      respondWith: (value) => { response = value; }, waitUntil() {}});
+      assert.ok(response, 'mockup requests are handled by the worker');
+      return response;
+    };
+    for (const token of [null, 'one']) {
+      const response = await request(`view=grid&version=3${token ? '' : '&t=one'}`, token);
+      assert.equal(response.headers.get('X-Yap-Offline'), '1');
+      assert.equal(await response.text(), 'grid image');
+    }
+    for (const query of ['view=grid&version=3&t=two', 'view=grid&version=2&t=one',
+      'view=feed-1&version=3&t=one']) {
+      await assert.rejects(() => request(query), /offline/);
+    }
+  }
 });
 
 test('offline polls answered from the saved copy do not re-render; a live answer does', async () => {

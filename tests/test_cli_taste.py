@@ -696,6 +696,8 @@ def test_show_covers_scope_filters_rules_and_proposals(capsys, json_output) -> N
         assert "(cover check: no_coral_text)" in captured.out
         assert "(From what you said on 2026-12-09)" in captured.out
         assert "(From your review: scrapped)" in captured.out
+        assert ("Scrapped cover: cover.png (aaaaaaaaaaaa). Avoid covers like this one."
+                in captured.out)
         assert "\n    Scrapped in review. File: cover.png" in captured.out
 
 
@@ -727,3 +729,34 @@ def test_check_covers_cli(tmp_path, capsys, outcome, json_output) -> None:
         assert f"Cover checks: {outcome.replace('_', ' ')}" in captured.out
         if outcome == "fail":
             assert "no_coral_text:" in captured.out and "cover.png" in captured.out
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_check_covers_reports_conditional_rules_as_skipped(tmp_path, capsys, json_output) -> None:
+    import numpy as np
+    from test_taste_covers import cover_body, write_image
+
+    image = write_image(tmp_path / "coral.png", np.full((32, 32, 3), [232, 69, 44]))
+    identities = []
+    for check in ("no_coral_text", "no_repeated_shot"):
+        identity = add_proposals({**cover_body(check), "condition": {
+            "text": "When the headline is small", "tags": [],
+        }})[0].id
+        approve(identity)
+        identities.append((identity, check))
+    assert cli.main(["taste", "check-covers", str(image),
+                     *(["--json"] if json_output else [])]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if json_output:
+        result = json.loads(captured.out)
+        assert result["status"] == "no_rules" and result["rules"] == []
+        assert result["skipped"] == [
+            {"rule_id": identity, "reason": "condition_needs_judgement"}
+            for identity, _ in identities
+        ]
+    else:
+        for identity, check in identities:
+            assert (f"{identity} {check}: skipped, it has a condition "
+                    "(When the headline is small)") in captured.out
+        assert "Cover checks: no rules" in captured.out

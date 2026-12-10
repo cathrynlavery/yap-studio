@@ -248,3 +248,15 @@ def test_cover_taste_gate_tolerates_missing_and_unreadable_taste() -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("broken json")
     assert command.check_cover_taste([{"color": "#E8452C"}]) == []
+
+
+def test_conditional_cover_taste_does_not_block_planned_coral_text() -> None:
+    from test_taste_covers import cover_body
+
+    from yap_studio.taste import store
+
+    identity = store.add_proposals({**cover_body(), "condition": {
+        "text": "When the headline is small", "tags": [],
+    }})[0].id
+    store.approve(identity)
+    assert command.check_cover_taste([{"color": "#E8452C"}]) == [identity]

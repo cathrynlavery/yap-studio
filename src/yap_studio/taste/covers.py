@@ -44,9 +44,10 @@ def decision_proposals(*, media_path, media_sha256, decision, comments) -> list[
     name = name[:199] + "…" if len(name) > 200 else name
     body = {"scope": "covers", "condition": None, "machine": None}
     if decision != "notes":
-        sentence = (f"Approved cover: {name}. Use it as a reference for new covers."
+        sentence = (f"Approved cover: {name} ({media_sha256[:12]}). "
+                    "Use it as a reference for new covers."
                     if decision == "approved" else
-                    f"Scrapped cover: {name}. Avoid covers like this one.")
+                    f"Scrapped cover: {name} ({media_sha256[:12]}). Avoid covers like this one.")
         return [{**body, "sentence": sentence, "sources": [{
             "type": "decision", "media_sha256": media_sha256, "media_name": path.name,
             "decision": decision,
@@ -87,8 +88,9 @@ def is_coral_hex(color: str) -> bool:
     return (hue * 360 <= 40 or hue * 360 >= 345) and saturation >= .55 and value >= .55
 
 
-def coral_share(rgb: np.ndarray) -> tuple[float, tuple[int, int, int] | None]:
-    """Measure saturated, bright coral pixels and return their median colour."""
+def coral_share(rgb: np.ndarray, alpha: np.ndarray | None = None
+                ) -> tuple[float, tuple[int, int, int] | None]:
+    """Measure visible coral pixels as a share of all pixels, with their median colour."""
     pixels = rgb.astype(np.float64)
     maximum = pixels.max(axis=-1)
     chroma = maximum - pixels.min(axis=-1)
@@ -98,13 +100,18 @@ def coral_share(rgb: np.ndarray) -> tuple[float, tuple[int, int, int] | None]:
     saturation = np.divide(chroma, maximum, out=np.zeros_like(chroma), where=maximum > 0)
     coral = ((red == maximum) & (hue >= 5) & (hue <= 30)
              & (saturation >= .70) & (maximum >= .80 * 255))
+    if alpha is not None:
+        coral &= alpha >= 128
     if not coral.any():
         return 0.0, None
     return float(coral.mean()), tuple(int(c) for c in np.median(rgb[coral], axis=0))
 
 
-def shot_hash(rgb: np.ndarray) -> int:
-    """Return a 64-bit difference hash from a 9 by 8 block-averaged image."""
+def shot_hash(rgb: np.ndarray, alpha: np.ndarray | None = None) -> int:
+    """Return a 64-bit difference hash, compositing transparency over white."""
+    if alpha is not None:
+        opacity = alpha[..., None] / 255
+        rgb = rgb * opacity + 255 * (1 - opacity)
     gray = rgb @ np.array([.299, .587, .114])
     height, width = gray.shape
     rows = np.linspace(0, height, 9, dtype=int)
@@ -126,28 +133,31 @@ def _rgb(path: Path) -> np.ndarray:
     try:
         raw = ffmpeg.run([
             "ffmpeg", "-v", "error", "-i", str(path), "-vf", "scale=360:640",
-            "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+            "-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1",
         ], timeout_s=90, binary=True).stdout
     except (YapError, OSError) as exc:
         raise InputError(str(path), "cannot decode cover image") from exc
-    if len(raw) != 360 * 640 * 3:
+    if len(raw) != 360 * 640 * 4:
         raise InputError(str(path), "cannot decode cover image")
-    return np.frombuffer(raw, dtype=np.uint8).reshape(640, 360, 3)
+    return np.frombuffer(raw, dtype=np.uint8).reshape(640, 360, 4)
 
 
 def check_covers(paths, *, rules=None) -> dict:
     """Check cover pixels and repeated shots only against approved machine rules."""
     if rules is None:
         rules = cover_rules()["rules"]
-    enforced = [r for r in rules if r["scope"] == "covers" and r["status"] == "approved"
-                and r["machine"] is not None and r["machine"]["kind"] == "cover_check"]
+    machine_rules = [r for r in rules if r["scope"] == "covers" and r["status"] == "approved"
+                     and r["machine"] is not None and r["machine"]["kind"] == "cover_check"]
+    enforced = [r for r in machine_rules if r["condition"] is None]
+    skipped = [{"rule_id": r["id"], "reason": "condition_needs_judgement"}
+               for r in machine_rules if r["condition"] is not None]
     images = [(str(p), _rgb(Path(p).expanduser())) for p in paths]
     findings = []
     for rule in enforced:
         check = rule["machine"]["rule"]
         if check == "no_coral_text":
-            for path, rgb in images:
-                share, color = coral_share(rgb)
+            for path, rgba in images:
+                share, color = coral_share(rgba[..., :3], rgba[..., 3])
                 if share >= CORAL_SHARE_LIMIT:
                     findings.append({
                         "rule_id": rule["id"], "check": check, "status": "fail", "paths": [path],
@@ -156,7 +166,7 @@ def check_covers(paths, *, rules=None) -> dict:
                                      "color": "#" + "".join(f"{c:02X}" for c in color)},
                     })
         elif check == "no_repeated_shot":
-            hashes = [(path, shot_hash(rgb)) for path, rgb in images]
+            hashes = [(path, shot_hash(rgba[..., :3], rgba[..., 3])) for path, rgba in images]
             for (first, a), (second, b) in combinations(hashes, 2):
                 distance = (a ^ b).bit_count()
                 if distance <= REPEAT_DISTANCE:
@@ -167,5 +177,5 @@ def check_covers(paths, *, rules=None) -> dict:
                         "evidence": {"distance": distance},
                     })
     return {"checked": [path for path, _ in images], "rules": [r["id"] for r in enforced],
-            "findings": findings,
+            "findings": findings, "skipped": skipped,
             "status": "fail" if findings else "pass" if enforced else "no_rules"}

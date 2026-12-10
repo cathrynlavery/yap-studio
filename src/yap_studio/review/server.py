@@ -618,8 +618,8 @@ class ReviewServer:
                     else "claude-code",
                     "media_changed": self._selected._media_changed(),
                     "cover": {"mockups": [
-                        {"label": label, "url": f"api/cover-mockup?i={index}"}
-                        for index, (label, _) in enumerate(cover_mockups(self._selected.media.path))
+                        {"label": label, "url": f"api/cover-mockup?view={key}"}
+                        for key, label, _ in cover_mockups(self._selected.media.path)
                     ]} if is_cover(self._selected.media.path) else None,
                     "text_hook": self._text_hook(),
                     "phone": phone,
@@ -1198,18 +1198,19 @@ class ReviewServer:
 
             def _cover_mockup(self, query: dict[str, list[str]]) -> None:
                 try:
-                    indices = query.get("i", [])
-                    if (not is_cover(self._selected.media.path) or len(indices) != 1
-                            or not re.fullmatch(r"[0-9]+", indices[0])):
+                    views = query.get("view", [])
+                    if (not is_cover(self._selected.media.path) or len(views) != 1
+                            or views[0] not in {"feed-1", "feed-2", "feed-3", "grid"}):
                         raise ValueError
-                    _, image = cover_mockups(self._selected.media.path)[int(indices[0])]
+                    image = next(image for key, _, image in cover_mockups(self._selected.media.path)
+                                 if key == views[0])
                     with image.open("rb") as stream:
                         if os.fstat(stream.fileno()).st_size > 20 * 1024 * 1024:
                             raise ValueError
                         payload = stream.read(20 * 1024 * 1024 + 1)
                     if len(payload) > 20 * 1024 * 1024:
                         raise ValueError
-                except (IndexError, ValueError, OSError):
+                except (StopIteration, ValueError, OSError):
                     self._error(404, "not_found", "cover mockup not found")
                     return
                 self._bytes(200, payload, _MEDIA_TYPES[image.suffix.lower()])

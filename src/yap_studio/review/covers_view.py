@@ -3,7 +3,7 @@
 from pathlib import Path
 
 
-def cover_mockups(cover: Path) -> list[tuple[str, Path]]:
+def cover_mockups(cover: Path) -> list[tuple[str, str, Path]]:
     """Find at most one local, regular image for each feed view, in display order."""
     parent = cover.parent.resolve()
     directories = (parent / "feed-mockups", parent)
@@ -17,7 +17,7 @@ def cover_mockups(cover: Path) -> list[tuple[str, Path]]:
                 try:
                     resolved = candidate.resolve()
                     if resolved.parent in allowed and resolved.is_file():
-                        found.append((label, candidate))
+                        found.append((suffix, label, candidate))
                         break
                 except (OSError, RuntimeError):
                     continue

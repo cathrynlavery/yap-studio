@@ -20,8 +20,10 @@ def test_mockups_follow_view_directory_and_extension_order(tmp_path):
     ):
         (directory / name).touch()
     assert cover_mockups(cover) == [
-        ("Feed 1", feed / "option-feed-1.jpg"), ("Feed 2", feed / "option-feed-2.png"),
-        ("Feed 3", tmp_path / "option-feed-3.jpeg"), ("Profile grid", feed / "option-grid.png"),
+        ("feed-1", "Feed 1", feed / "option-feed-1.jpg"),
+        ("feed-2", "Feed 2", feed / "option-feed-2.png"),
+        ("feed-3", "Feed 3", tmp_path / "option-feed-3.jpeg"),
+        ("grid", "Profile grid", feed / "option-grid.png"),
     ]
 
 
@@ -37,7 +39,9 @@ def test_mockups_ignore_directories_external_links_and_broken_links(tmp_path):
     (feed / "option-feed-2.png").mkdir()
     (feed / "option-feed-3.jpg").symlink_to(folder / "missing.jpg")
     (feed / "option-grid.png").symlink_to("option-grid.png")
-    assert cover_mockups(folder / "option.png") == [("Feed 1", folder / "option-feed-1.jpg")]
+    assert cover_mockups(folder / "option.png") == [
+        ("feed-1", "Feed 1", folder / "option-feed-1.jpg"),
+    ]
 
 
 def test_mockups_refuse_escaping_feed_directory_symlink(tmp_path):
@@ -84,7 +88,7 @@ const context = vm.createContext({...timeline, URLSearchParams,
 });
 vm.runInContext(source, context);
 vm.runInContext(`
-  review = {cover: {mockups: [{label: 'Feed 1', url: 'api/cover-mockup?i=0'}]},
+  review = {cover: {mockups: [{label: 'Feed 1', url: 'api/cover-mockup?view=feed-1'}]},
     media: {name: 'option.png'}};
   displayedTime = 99;
   selection = {inTime: 1, outTime: 2};
@@ -97,7 +101,7 @@ assert.equal(get('video').src, undefined);
 assert.equal(get('cover-image').src, 'media?t=cover-token');
 assert.equal(get('cover-image').hidden, false);
 const link = get('cover-mockups').children[0];
-assert.equal(link.href, 'api/cover-mockup?i=0&t=cover-token');
+assert.equal(link.href, 'api/cover-mockup?view=feed-1&t=cover-token');
 assert.equal(link.children[0].src, link.href);
 assert.equal(link.target, '_blank');
 assert.equal(link.rel, 'noopener');

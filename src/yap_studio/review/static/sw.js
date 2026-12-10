@@ -9,7 +9,7 @@ const NETWORK_WAIT_MS = 6000;
 const OFFLINE_HOLD_MS = 30000;
 const STATIC_PATH = /^\/(?:v\/[1-9][0-9]*\/)?static\/([A-Za-z0-9_-]+\.(?:css|mjs|svg))$/;
 const MEDIA_PATH = /^\/(?:v\/[1-9][0-9]*\/)?media$/;
-const DATA_PATH = /^\/(?:v\/[1-9][0-9]*\/)?api\/(?:review|list|removed|words|captions|video-map|thumbnail)$/;
+const DATA_PATH = /^\/(?:v\/[1-9][0-9]*\/)?api\/(?:review|list|removed|words|captions|video-map|thumbnail|cover-mockup)$/;
 const PAGE_PATH = /^\/(?:v\/[1-9][0-9]*\/)?$/;
 
 let offlineUntil = 0;

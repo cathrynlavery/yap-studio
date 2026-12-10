@@ -11,7 +11,7 @@ from typing import Any
 
 from yap_studio.errors import InputError, YapError
 from yap_studio.taste.check import check_taste
-from yap_studio.taste.covers import check_covers
+from yap_studio.taste.covers import check_covers, cover_rules
 from yap_studio.taste.inbox import propose
 from yap_studio.taste.learn import learn, measure_style
 from yap_studio.taste.model import SCOPES, TasteRefusal
@@ -57,9 +57,14 @@ def _run(args: argparse.Namespace) -> int:
     try:
         command = args.taste_command
         if command == "check-covers":
-            result = check_covers(args.images)
+            rules = {r["id"]: r for r in cover_rules()["rules"]}
+            result = check_covers(args.images, rules=rules.values())
             lines = [f"{row['rule_id']} {row['check']}: {row['message']}"
                      for row in result["findings"]]
+            for row in result["skipped"]:
+                rule = rules[row["rule_id"]]
+                lines.append(f"{rule['id']} {rule['machine']['rule']}: skipped, "
+                             f"it has a condition ({rule['condition']['text']})")
             lines.append(f"Cover checks: {result['status'].replace('_', ' ')} "
                          f"({len(result['checked'])} images, {len(result['findings'])} findings).")
             text = "\n".join(lines)

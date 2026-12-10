@@ -1174,6 +1174,7 @@ test('page polls and loads the review after an offline initial launch', async ()
     }
     addEventListener() {}
     setAttribute(key, value) { this.attributes[key] = value; }
+    removeAttribute(key) { delete this.attributes[key]; }
     replaceChildren(...children) { this.children = children; }
     append(...children) { this.children.push(...children); }
   }
