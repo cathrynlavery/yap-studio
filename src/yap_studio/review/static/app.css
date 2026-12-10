@@ -85,6 +85,7 @@ h1 { margin: 0; font-size: clamp(1.4rem, 2vw, 1.85rem); font-weight: 680; letter
 .muted { color: var(--muted); margin: 6px 0 0; }
 .header-actions, .previous-actions, .playback-controls, .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .header-actions { flex-direction: column; align-items: flex-end; flex-shrink: 0; }
+#all-videos { min-height: 44px; white-space: nowrap; }
 
 .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 420px); gap: 28px; align-items: start; }
 .players { display: grid; min-width: 0; gap: 16px; align-items: start; }
@@ -376,6 +377,8 @@ dialog p { color: var(--ink-2); }
 .cover-grid a { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; color: var(--ink); text-decoration: none; }
 .cover-thumbnail { display: block; width: 100%; height: auto; aspect-ratio: 9 / 16; object-fit: contain; background: var(--player); border-radius: 8px; }
 .cover-grid small, .cover-grid .review-status { max-width: 100%; overflow-wrap: anywhere; }
+.review-here { outline: 2px solid var(--ink); outline-offset: 3px; }
+.cover-grid li.review-here { border-radius: 8px; }
 @media (min-width: 760px) {
   .cover-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
 }

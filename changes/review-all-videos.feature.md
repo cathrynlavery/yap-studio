@@ -1,0 +1,1 @@
+- Review pages opened from the list have an All videos button that returns to the list at the item you were on, keeping a note you were typing.

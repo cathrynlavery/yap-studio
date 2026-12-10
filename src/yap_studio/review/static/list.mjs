@@ -3,6 +3,31 @@ import {keepSyncing, mountOfflineTools, offlineUrls, openOutbox, refreshWorker} 
 
 const listToken = new URLSearchParams(location.search).get('t');
 
+function fromVideoNumber(hash) {
+  const value = new URLSearchParams(String(hash ?? '').replace(/^#/, '')).get('from');
+  return value && /^[1-9][0-9]*$/.test(value) ? Number(value) : null;
+}
+
+function highlightReturnedRow() {
+  const number = fromVideoNumber(location.hash);
+  if (number === null) return null;
+  // Keep the return marker out of a link copied from the address bar.
+  try { history.replaceState(null, '', location.pathname + location.search); } catch { /* Best effort. */ }
+  const prefix = `v/${number}/`;
+  const row = [...document.querySelectorAll('.review-list li, .cover-grid li')].find((item) => {
+    const link = item.querySelector('a');
+    const href = link?.getAttribute ? (link.getAttribute('href') ?? '') : (link?.href ?? '');
+    return href.startsWith(prefix);
+  });
+  if (!row) return null;
+  const details = row.closest?.('details');
+  if (details) details.open = true;
+  row.classList.add('review-here');
+  row.setAttribute('aria-current', 'true');
+  row.scrollIntoView?.({block: 'center'});
+  return row;
+}
+
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('.review-unscrap');
   if (!button || button.disabled) return;
@@ -52,6 +77,7 @@ async function entries() {
 }
 
 async function start() {
+  highlightReturnedRow();
   if (!listToken) return;
   await refreshWorker().catch(() => false);
   mountOfflineTools(document.getElementById('offline-tools'), {pages: rows, entries}, {all: true, shell: [

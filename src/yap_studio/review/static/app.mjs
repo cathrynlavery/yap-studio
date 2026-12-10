@@ -52,7 +52,7 @@ const el = {
   playPause: $('play-pause'), previousFrame: $('previous-frame'), nextFrame: $('next-frame'),
   playbackSpeed: $('playback-speed'),
   shortcutHint: $('shortcut-hint'),
-  newComment: $('new-comment'), copy: $('copy-feedback'), copyHint: $('copy-notes-hint'),
+  newComment: $('new-comment'), allVideos: $('all-videos'), copy: $('copy-feedback'), copyHint: $('copy-notes-hint'),
   previousBanner: $('previous-banner'),
   previousMessage: $('previous-message'), previousView: $('previous-view'),
   previousCopy: $('previous-copy'), previousText: $('previous-text'),
@@ -183,6 +183,7 @@ let suppressMatchUntil = 0;
 let openingReplyEvidence = false;
 let replyEvidenceTime = null;
 const showDoneKey = `yap-review-show-done:${location.pathname}`;
+const draftKey = `yap-review-draft:${location.pathname}`;
 let showDone = false;
 const emptyText = el.empty.textContent;
 const openComments = () => (review?.comments ?? []).filter((item) => !item.done);
@@ -959,6 +960,7 @@ function renderHeader() {
     const label = home && home === review.home?.phone_url ? phoneLinkLabel(review.home.phone_via) : '';
     el.homeLink.textContent = 'Back to Yap Studio' + (label ? ` · ${label}` : '');
   }
+  renderAllVideos();
   el.copy.disabled = openComments().length === 0;
   const phoneLink = $('phone-link');
   if (phoneLink) {
@@ -2025,8 +2027,50 @@ function readListToken() {
 }
 
 function currentVideoNumber() {
-  const match = location.pathname.match(/\/v\/([1-9][0-9]*)\/$/);
+  const match = String(location.pathname ?? '').match(/\/v\/([1-9][0-9]*)\/$/);
   return match ? Number(match[1]) : null;
+}
+
+function allVideosUrl() {
+  const current = currentVideoNumber();
+  if (!reviewListToken || current === null) return null;
+  return `../../?t=${encodeURIComponent(reviewListToken)}#from=${current}`;
+}
+
+function renderAllVideos() {
+  if (!el.allVideos) return;
+  const href = allVideosUrl();
+  el.allVideos.hidden = !href;
+  if (href) el.allVideos.href = href;
+  else el.allVideos.removeAttribute?.('href');
+}
+
+function currentDraftText() {
+  if (!el.compose.hidden) return el.composeText.value;
+  if (editState) return editState.textarea.value;
+  return '';
+}
+
+function saveDraftForReturn() {
+  const text = currentDraftText();
+  if (!text.trim()) return;
+  try { sessionStorage.setItem(draftKey, text); } catch { /* Best effort without storage. */ }
+}
+
+function restoreDraft() {
+  if (!review || notesLocked() || review.media_changed) return;
+  let saved = null;
+  try {
+    saved = sessionStorage.getItem(draftKey);
+    if (saved !== null) sessionStorage.removeItem(draftKey);
+  } catch {
+    return;
+  }
+  if (!saved || !saved.trim() || draftOpen()) return;
+  openCompose({focus: false});
+  if (el.compose.hidden) return;
+  el.composeText.value = saved;
+  updateComposeSubmit();
 }
 
 function cancelNextVideo() {
@@ -3305,6 +3349,7 @@ function wireEvents() {
   el.composeCancel.addEventListener('click', closeCompose);
   el.composeClearRange.addEventListener('click', clearSelection);
   el.selectionClear.addEventListener('click', clearSelection);
+  el.allVideos?.addEventListener('click', saveDraftForReturn);
   el.copy.addEventListener('click', () => {
     if (openComments().length) copyText(review.text, openComments().length);
   });
@@ -3388,11 +3433,14 @@ async function start() {
     return;
   }
   reviewListToken = readListToken();
+  renderAllVideos();
   wireEvents();
   try {
     await loadReview();
   } catch { /* loadReview already displayed the API error. */ }
+  restoreDraft();
   await setupOffline();
+  restoreDraft();
 }
 
 start();
