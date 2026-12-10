@@ -2802,3 +2802,44 @@ def test_legacy_hidden_chapter_faces_require_new_caption_placement(layer_project
     write(target, record)
     assert state(layer_project, "captions")["state"] == "stale"
     assert not captions(layer_project)["noop"]
+
+
+def test_phrases_starting_with_same_source_word_have_unique_layer_ids(
+    layer_project: Path, checked_layers: list[dict], fake_layers: list[dict],
+) -> None:
+    from yap_studio.feedback.versions import parse_layers
+    from yap_studio.stages.run import layer_windows
+
+    document = json.loads((layer_project / "cut/cut-words.json").read_bytes())
+    document["words"] = [
+        {"id": "t1:0", "segment": "s1", "text": "Small", "start": 0.1, "end": 0.2},
+        {"id": "t1:1", "segment": "s1", "text": "steps.", "start": 0.3, "end": 0.45},
+        {"id": "t1:0", "segment": "s2", "text": "Small", "start": 1.0, "end": 1.1},
+        {"id": "t1:3", "segment": "s2", "text": "words.", "start": 1.2, "end": 1.4},
+        {"id": "t1:0", "segment": "s3", "text": "Small", "start": 1.8, "end": 1.9},
+        {"id": "t1:1", "segment": "s3", "text": "steps.", "start": 2.0, "end": 2.2},
+    ]
+    staged = write(layer_project / "staged-repeated-start-words.json", document)
+    previous = read_receipt(layer_project / "cut")
+    with StageRun(layer_project, "cut") as run:
+        for name, digest in previous["inputs"].items():
+            run.record_inputs(name, digest)
+        run.outputs.update({item["path"]: item for item in previous["outputs"]})
+        run.replace_output(layer_project / "cut/cut-words.json", staged)
+        run.finish(extra={"plan": previous["plan"]})
+
+    captions(layer_project)
+
+    phrases = json.loads((layer_project / "captions/phrases.json").read_bytes())["phrases"]
+    assert [phrase["ids"][0] for phrase in phrases] == ["t1:0", "t1:0", "t1:0"]
+
+    layout = json.loads((layer_project / "captions/layout.json").read_bytes())
+    assert [item["id"] for item in layout["captions"]] == ["caption-0", "caption-1", "caption-2"]
+
+    layers_doc = layer_windows(layer_project)
+    caption_ids = [item["id"] for item in layers_doc["layers"] if item["kind"] == "caption"]
+    assert caption_ids == ["caption:t1:0-t1:1", "caption:t1:0-t1:3", "caption:t1:0-t1:1#2"]
+    assert len(set(caption_ids)) == len(caption_ids) == 3
+
+    parsed = parse_layers(layers_doc, source="layers.json")
+    assert [layer.id for layer in parsed if layer.kind == "caption"] == caption_ids
