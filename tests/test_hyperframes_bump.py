@@ -786,7 +786,7 @@ def test_bump_reuses_one_standing_pr_unless_a_person_holds_it(
 def test_bump_pushes_the_standing_branch_over_the_head_it_checked(
     tmp_path: Path, pr: str, hold: str,
 ) -> None:
-    """The branch moves only from the checked head; the PR is ready with render checks unless held."""
+    """The branch moves only from the checked head; renders start; ready unless held."""
     expected = STANDING if pr else ""
     replies = [(r"^gh pr create", {"out": f"https://github.com/{REPO}/pull/60\n"})]
     result, calls, outputs = _run_step(
