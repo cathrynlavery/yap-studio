@@ -1,1 +1,0 @@
-- Guard that captions opening on the same repeated word still get unique layer IDs, so a version with them saves for review.
