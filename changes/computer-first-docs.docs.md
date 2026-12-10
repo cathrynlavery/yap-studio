@@ -1,0 +1,1 @@
+- Setup and review instructions open the style and review pages on your computer first, with the phone link as an option. The README covers 1.5.0, and the Claude Desktop install uses the `.mcpb` from each release.

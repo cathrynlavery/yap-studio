@@ -310,7 +310,12 @@ codex plugin add yap-studio@yap-studio
 
 ### Claude Desktop
 
-Build the bundle and open the resulting `.mcpb` file:
+Download `yap-studio-<version>.mcpb` from the
+[latest release](https://github.com/cathrynlavery/yap-studio/releases/latest) and open it.
+Claude Desktop installs it as an extension, and chats can then run verify on a finished video.
+To edit videos in the Claude app, use its Code tab with the workspace above.
+
+To build the bundle from a checkout instead:
 
 ```console
 uv run python scripts/build_mcpb.py

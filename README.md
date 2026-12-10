@@ -9,7 +9,7 @@ For people with more to say than time to edit. 30 card types. Every cut checked.
 Drop in your raw takes, stumbles and all. An agent in Claude Code, the Claude app's Code tab,
 Codex or Cursor cuts the dead air and the
 restarts, adds your captions, cards, B-roll and music, and checks the video before you see it.
-You leave notes from your phone, and the next version follows them.
+You leave notes on your computer or your phone, and the next version follows them.
 
 <p>
 <a href="https://github.com/cathrynlavery/yap-studio/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/cathrynlavery/yap-studio?style=flat&color=2f3bff"></a>
@@ -120,7 +120,8 @@ note. When the story is right, press Make the final video.</td>
 
 <p align="center"><img src="https://github.com/cathrynlavery/yap-studio/raw/refs/heads/main/docs/images/journey/9-phone.jpg" alt="The finished video, the video type question and the footage step on a phone" width="100%"></p>
 
-The same pages work on a phone over the same Wi-Fi or Tailscale. Anything paid, such as
+Everything happens in your computer's browser. The same pages also work on a phone over the
+same Wi-Fi or Tailscale, if you'd rather review there. Anything paid, such as
 generated music, still goes through your agent in chat, and your agent asks first.
 
 ## Made with Yap Studio
@@ -151,8 +152,12 @@ Made something with it? Share it in [Discussions](https://github.com/cathrynlave
   computer with no account, or come from your own ElevenLabs kit.
 - Captions and cards that stay off your face. When faces were measured, a final that covers
   them fails its check. Otherwise, verify reports face clearance as "not measured".
-- Phone review with comments pinned to a frame, a range or a spot on the picture, and versions
-  side by side with earlier comments carried over.
+- Hook treatments if you want them: text in a box, words behind you, or a cutout reveal over
+  your video.
+- Covers and YouTube thumbnails, checked in feed mockups before you post.
+- Review in your browser with comments pinned to a frame, a range or a spot on the picture,
+  versions side by side with earlier comments carried over, and Approve or Send notes when
+  you're done. On a phone, a review can be saved for watching with no connection.
 
 ## Your notes become your taste
 
@@ -203,13 +208,13 @@ report are in [docs/verify.md](https://github.com/cathrynlavery/yap-studio/blob/
 ## How it works
 
 <p align="center">
-<img src="https://github.com/cathrynlavery/yap-studio/raw/refs/heads/main/docs/images/how-it-works.svg" alt="How Yap Studio works: your footage is transcribed on your computer, the agent plans the story, Yap Studio cuts it, builds the picture, assembles and verifies it, and you review on your phone. Comments make the next version; approved notes become taste rules for the next video." width="100%">
+<img src="https://github.com/cathrynlavery/yap-studio/raw/refs/heads/main/docs/images/how-it-works.svg" alt="How Yap Studio works: your footage is transcribed on your computer, the agent plans the story, Yap Studio cuts it, builds the picture, assembles and verifies it, and you review on your Mac or your phone. Comments make the next version; approved notes become taste rules for the next video." width="100%">
 </p>
 
 Your speech is transcribed on your computer, word by word. The agent reads the transcript and
 picks the story. It keeps your words and your meaning and makes nothing up. HyperFrames draws
-the captions, titles and cards, and Yap Studio assembles and verifies the video before it reaches
-your phone. Each round of comments makes a new version.
+the captions, titles and cards, and Yap Studio assembles and verifies the video before you see
+it. Each round of comments makes a new version.
 
 ## Four kinds of video
 
