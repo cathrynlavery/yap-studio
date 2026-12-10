@@ -191,8 +191,10 @@ sound."`. For the final, say what it adds and anything you left out and why.
 Each review below uses `--detach`, so the command prints its JSON and returns while the page
 keeps serving. Do not run it as a background task. An unchanged version review with the same
 options reuses the live page. A changed review of DIR replaces the earlier page.
-Read `phone.url` and `phone.via` from its JSON output. Say "Same Wi-Fi only" for `wifi` or
-"Anywhere on your tailnet" for `tailscale`. End your reply with the `phone.url` link. When Yap
+The review opens in the browser on this Mac, and the creator can watch and comment there.
+Read `phone.url` and `phone.via` from its JSON output and offer the link once for watching on
+a phone: say "Same Wi-Fi only" for `wifi` or "Anywhere on your tailnet" for `tailscale`.
+End your reply with the `phone.url` link. When Yap
 Studio home is open, it shows a Watch button for the review on its own, so say the review is ready
 there. Keep `yap-studio home wait --workspace . --json` running as a background task while you
 stop for the creator: their notes and their approval arrive through it (see Yap Studio home in
@@ -521,7 +523,7 @@ when they pressed a page button.
    caption, tell the creator the time and offer `yap-studio captions DIR --back box`.
    If `warnings` name a word heard with no caption, or a caption that is not heard, tell the
    creator the word and the time, and do not say every word is captioned.
-7. Review the final on Yap Studio home, or get a phone link with
+7. Review the final on Yap Studio home, or open the review with
    `yap-studio review --versions DIR --phone --json --detach`. The final joins the cut's versions,
    so earlier comments carry over. Stop for the creator's review. Apply notes as in step 4,
    then run `yap-studio cut DIR`. Repeat step 5 and run

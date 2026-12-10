@@ -204,8 +204,9 @@ Yap Studio home opens the style page itself from its Look step, and the page lin
 creator is not using Yap Studio home, run `yap-studio style pick --workspace . --inbox inbox --phone --no-open --detach --json`.
 It prints the link and returns while the page keeps serving. Do not run it as a background task.
 Running it again with the same options returns the same link.
-Give the creator `phone.url` from its JSON and say it opens on
-their phone. The page opens on looks under their video, with saved styles first. Tap a look
+Run `open URL` with its `url` so the page opens in the browser on this Mac, where the creator
+can make every choice. Mention `phone.url` once, for choosing on a phone instead. The page
+opens on looks under their video, with saved styles first. Tap a look
 and Save style, or choose Customize to go step by step: Font, Captions, Colors, Text at the top, then the
 optional More choices list (Grade, Opening, Cards, B-roll, Moves, Moments, Sound). Back to
 looks returns to the grid. Fine-tuning stays inside closed More folds. Describe it that way and
@@ -294,7 +295,8 @@ include stock, or generated pictures they approve on a cost sheet after saying y
 for this video.
 
 Show the story cut to the creator before building the final. Stop for their review of the
-cut and apply their notes. The review link opens on their phone. If a note could refer to
+cut and apply their notes. The review opens in the browser on this Mac; its phone link is
+for watching on a phone. If a note could refer to
 two moments, quote nearby transcript words and ask which one they mean. Save the finished
 video as a version and show it for another review, so earlier comments carry over. A passing
 technical check does not replace the creator's approval.
