@@ -781,16 +781,17 @@ def test_bump_reuses_one_standing_pr_unless_a_person_holds_it(
     assert ("::warning::" in result.stdout) is (scenario == "person pushed to it")
 
 
+@pytest.mark.parametrize("hold", ["false", "true"])
 @pytest.mark.parametrize("pr", ["", "60"])
 def test_bump_pushes_the_standing_branch_over_the_head_it_checked(
-    tmp_path: Path, pr: str,
+    tmp_path: Path, pr: str, hold: str,
 ) -> None:
-    """The branch moves only from the checked head, and its PR is opened or reset to draft."""
+    """The branch moves only from the checked head; the PR is ready with render checks unless held."""
     expected = STANDING if pr else ""
     replies = [(r"^gh pr create", {"out": f"https://github.com/{REPO}/pull/60\n"})]
     result, calls, outputs = _run_step(
-        tmp_path, "Open the draft PR", replies, PR=pr, BRANCH="hyperframes-bump/latest",
-        EXPECTED=expected, HAS_BUMP_TOKEN="true" if pr else "false",
+        tmp_path, "Open the PR", replies, PR=pr, BRANCH="hyperframes-bump/latest",
+        EXPECTED=expected, HAS_BUMP_TOKEN="true" if pr else "false", HOLD=hold,
     )
     assert result.returncode == 0, result.stderr
     title = f"render: pin HyperFrames {LATEST}"
@@ -807,13 +808,20 @@ def test_bump_pushes_the_standing_branch_over_the_head_it_checked(
                 "hyperframes-bump/latest", "--title", title, "--body-file", "pr-body.md"] in calls
     dispatch = ["gh", "workflow", "run", "ci.yml", "--ref", "hyperframes-bump/latest"]
     assert (dispatch in calls) is (not pr)
+    ready = ["gh", "pr", "ready", "60"]
+    renders = ["gh", "workflow", "run", "release-checks.yml", "--ref", "hyperframes-bump/latest",
+               "-f", "render=full"]
+    assert (ready in calls) is (hold == "false")
+    assert (renders in calls) is (hold == "false")
+    if hold == "false":
+        assert calls.index(push) < calls.index(ready) < calls.index(renders)
 
 
 def test_bump_stops_when_the_branch_moved_after_the_check(tmp_path: Path) -> None:
     """A push since the check fails the lease, so nothing is overwritten or edited."""
     replies = [(r"^git push", {"code": 1})]
     result, calls, _ = _run_step(
-        tmp_path, "Open the draft PR", replies, PR="60", BRANCH="hyperframes-bump/latest",
+        tmp_path, "Open the PR", replies, PR="60", BRANCH="hyperframes-bump/latest",
         EXPECTED=STANDING, HAS_BUMP_TOKEN="false",
     )
     assert result.returncode != 0
@@ -847,13 +855,13 @@ def test_close_step_runs_after_a_push_or_for_a_current_standing_pr() -> None:
         "        if: steps.push.outcome == 'success' || steps.existing.outputs.current == 'true'"
     )
     assert "          PR: ${{ steps.push.outputs.pr || steps.existing.outputs.pr }}" in lines
-    assert "        id: push" in lines[lines.index("      - name: Open the draft PR"):start]
+    assert "        id: push" in lines[lines.index("      - name: Open the PR"):start]
 
 
 BUMP_REPORT = {"lock_changes": ["hyperframes 0.8.200 -> 0.8.209"],
                "registry": {"changed": ["blocks/title"]}, "triage": {"pending": ["blocks/title"]}}
 CHECKLIST = [
-    "## Before marking ready",
+    "## Checks before merging",
     "- [ ] Read the notes below for anything that changes renders, captions, fonts, "
     "`hf-seek` or `hyperframes beats`.",
     "- [ ] The `render` CI job passes and layers match the previous pin.",
@@ -893,6 +901,30 @@ def _write_body(tmp_path: Path, notes: dict[str, str]) -> str:
     assert body.endswith(LEFT)
     assert len(body) <= 60001
     return body
+
+
+@pytest.mark.parametrize(("report", "notes", "hold"), [
+    ({"registry": {"changed": []}, "triage": {"pending": []}}, "Faster seek", "false"),
+    ({"registry": {"changed": []}, "triage": {"pending": []}}, "Beats line up", "true"),
+    ({"registry": {"changed": ["blocks/title"]}, "triage": {"pending": []}}, "Faster", "true"),
+])
+def test_bump_holds_a_draft_only_when_a_person_must_check(
+    tmp_path: Path, report: dict, notes: str, hold: str,
+) -> None:
+    """Changed registry items, pending test renders or beat changes keep the PR a draft."""
+    replies = [(r"^uv run python scripts/bump_hyperframes.py",
+                {"json": {"lock_changes": [], **report}}),
+               (r"^npm view hyperframes versions", {"json": ["0.8.200", "0.8.201"]}),
+               (r"^gh release view v0\.8\.201 ", {"json": {"body": notes}})]
+    result, _, outputs = _run_step(
+        tmp_path, "Bump the pin and write the PR body", replies,
+        fakes=("gh", "git", "uv", "npm"), CURRENT="0.8.200", LATEST="0.8.201",
+    )
+    assert result.returncode == 0, result.stderr
+    assert outputs["hold"] == hold
+    body = (tmp_path / "pr-body.md").read_text(encoding="utf-8")
+    assert ("This stays a draft until a person checks it" in body) is (hold == "true")
+    assert ("It is ready for review" in body) is (hold == "false")
 
 
 def test_bump_pr_body_quotes_every_release_in_full_when_it_fits(tmp_path: Path) -> None:
