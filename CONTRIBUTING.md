@@ -50,10 +50,10 @@ version; they are set at release.
 A daily workflow keeps one PR, on the `hyperframes-bump/latest` branch, that
 pins the newest HyperFrames release. Each new release rebuilds that branch from
 main, rewrites `changes/hyperframes.dependencies.md` for the new pin and closes
-older bump PRs. The PR is ready for review, and the workflow starts CI and the
-full Release checks render suite on its head, so it can merge on the usual review
-gate. It stays a draft only when a person has to look: a registry item changed or
-waits for a test render, or the upstream notes mention beats. A commit pushed to
+older bump PRs. The workflow starts CI and the full Release checks render suite on
+its head. The PR is ready for review, so it can merge on the usual review gate.
+It stays a draft only when a person has to look: a registry item changed or waits
+for a test render, the upstream notes mention beats, or they could not be read. A commit pushed to
 that branch stops the rebuilds until the PR is merged or closed.
 
 The bump also re-reads every registry item at the new commit and refreshes

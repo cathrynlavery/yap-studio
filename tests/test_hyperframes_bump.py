@@ -812,9 +812,7 @@ def test_bump_pushes_the_standing_branch_over_the_head_it_checked(
     renders = ["gh", "workflow", "run", "release-checks.yml", "--ref", "hyperframes-bump/latest",
                "-f", "render=full"]
     assert (ready in calls) is (hold == "false")
-    assert (renders in calls) is (hold == "false")
-    if hold == "false":
-        assert calls.index(push) < calls.index(ready) < calls.index(renders)
+    assert calls.index(push) < calls.index(renders)
 
 
 def test_bump_stops_when_the_branch_moved_after_the_check(tmp_path: Path) -> None:
@@ -907,6 +905,7 @@ def _write_body(tmp_path: Path, notes: dict[str, str]) -> str:
     ({"registry": {"changed": []}, "triage": {"pending": []}}, "Faster seek", "false"),
     ({"registry": {"changed": []}, "triage": {"pending": []}}, "Beats line up", "true"),
     ({"registry": {"changed": ["blocks/title"]}, "triage": {"pending": []}}, "Faster", "true"),
+    ({"registry": {"changed": []}, "triage": {"pending": []}}, "", "true"),
 ])
 def test_bump_holds_a_draft_only_when_a_person_must_check(
     tmp_path: Path, report: dict, notes: str, hold: str,

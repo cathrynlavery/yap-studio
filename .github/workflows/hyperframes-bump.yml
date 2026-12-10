@@ -162,7 +162,7 @@ jobs:
                if re.fullmatch(r"\d+\.\d+\.\d+", v) and parts(current) < parts(v) <= parts(latest)),
               key=parts,
           )
-          notes, mentions = [], set()
+          notes, mentions, unread = [], set(), []
           watch = {"beats": r"\bbeats?\b", "fonts": r"\bfonts?\b", "captions": r"\bcaptions?\b",
                    "hf-seek": r"hf-seek|\bseek\b", "audio": r"\baudio\b", "capture": r"\bcapture\b"}
           for version in releases:
@@ -172,6 +172,8 @@ jobs:
                   capture_output=True, text=True, check=False,
               )
               link = f"https://github.com/heygen-com/hyperframes/releases/tag/v{version}"
+              if not result.stdout.strip():
+                  unread.append(version)
               body = result.stdout.strip() or f"No notes found. See {link}"
               mentions.update(name for name, pattern in watch.items()
                               if re.search(pattern, body, re.IGNORECASE))
@@ -194,6 +196,8 @@ jobs:
               (f"registry items changed: {registry}", bump["registry"]["changed"]),
               (f"registry items wait for a test render: {pending}", bump["triage"]["pending"]),
               ("the upstream notes mention beats", "beats" in mentions),
+              # Notes that could not be read cannot show that beats are unchanged.
+              (f"release notes could not be read: {', '.join(unread)}", unread),
           ) if needed]
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               output.write(f"hold={'true' if hold else 'false'}\n")
@@ -265,6 +269,8 @@ jobs:
         if: steps.bump.outcome == 'success'
         env:
           HOLD: ${{ steps.bump.outputs.hold }}
+          # The job's own token has Actions write; a bump token may not.
+          ACTIONS_TOKEN: ${{ github.token }}
           LATEST: ${{ steps.check.outputs.latest }}
           BRANCH: ${{ steps.existing.outputs.branch }}
           PR: ${{ steps.existing.outputs.pr }}
@@ -297,10 +303,10 @@ jobs:
             exit 1
           fi
           echo "pr=$PR" >> "$GITHUB_OUTPUT"
+          # Render tests run only in Release checks, so every new head gets the full suite.
+          GH_TOKEN="$ACTIONS_TOKEN" gh workflow run release-checks.yml --ref "$BRANCH" -f render=full
           if [ "$HOLD" != "true" ]; then
             gh pr ready "$PR"
-            # Render tests run only in Release checks, so the new head gets the full suite.
-            gh workflow run release-checks.yml --ref "$BRANCH" -f render=full
           fi
           if [ "$HAS_BUMP_TOKEN" != "true" ]; then
             gh workflow run ci.yml --ref "$BRANCH"
