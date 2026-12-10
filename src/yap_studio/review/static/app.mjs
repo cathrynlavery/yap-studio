@@ -20,7 +20,7 @@ import {
   versionBadges, reportStatusLabel, offlineState, approvalConfirmation,
   findingKindLabel, findingSourceLabel, findingEvidenceText, findingNoteBody, findingAdded,
   pictureRect, pinAt, pinPoint, pinText, pinBody, pinInSpan, pinShown, captionAt,
-  fileDecisionText, listTokenFrom, nextUndecided,
+  coverPinNumbers, fileDecisionText, allDecidedText, listTokenFrom, nextUndecided,
 } from './timeline.mjs';
 
 const agentName = () => ({codex: 'Codex', cursor: 'Cursor'}[review?.agent] ?? 'Claude Code');
@@ -31,9 +31,11 @@ const el = {
   captionEveryLabel: $('caption-every-label'), captionError: $('caption-error'),
   captionSave: $('caption-save'), captionCancel: $('caption-cancel'),
   textHook: $('text-hook-panel'),
+  reviewHeading: $('review-heading'), playerPanel: $('player-panel'),
   name: $('media-name'), facts: $('media-facts'), status: $('status'),
   video: $('video'), codecError: $('codec-error'), scrubber: $('scrubber'),
-  coverImage: $('cover-image'), coverFeed: $('cover-feed'), coverMockups: $('cover-mockups'),
+  coverFrame: $('cover-frame'), coverImage: $('cover-image'), coverPins: $('cover-pins'),
+  coverFeed: $('cover-feed'), coverMockups: $('cover-mockups'),
   playerMessage: $('player-message'), playerRetry: $('player-retry'),
   offlinePlayer: $('offline-player'), offlinePlayerMessage: $('offline-player-message'),
   offlinePlayerRetry: $('offline-player-retry'),
@@ -186,8 +188,9 @@ const showDoneKey = `yap-review-show-done:${location.pathname}`;
 const draftKey = `yap-review-draft:${location.pathname}`;
 let showDone = false;
 const emptyText = el.empty.textContent;
+const coverEmptyText = 'Tap the cover to pin a note to a spot, or press Comment for a general note.';
 const openComments = () => (review?.comments ?? []).filter((item) => !item.done);
-const mediaChangedMessage = () => `This video changed after the page opened. Ask ${agentName()} to open the review again to see the new one.`;
+const mediaChangedMessage = () => `This ${review?.cover ? 'cover' : 'video'} changed after the page opened. Ask ${agentName()} to open the review again to see the new one.`;
 
 function showStatus(message) {
   refreshStatusError = false;
@@ -407,6 +410,14 @@ function timelinePercent(time) {
 }
 
 function renderSelection() {
+  if (review?.cover) {
+    el.selection.hidden = true;
+    el.selectionReadout.hidden = true;
+    el.composeClearRange.hidden = true;
+    el.composeTime.textContent = '';
+    renderRangePanel();
+    return;
+  }
   const marked = completeSelection();
   renderRangePanel();
   const hasMark = selection && Object.keys(selection).length > 0;
@@ -579,6 +590,13 @@ async function commentOnRange(kind) {
 
 function updateTimeline() {
   if (review === null) return;
+  if (review.cover) {
+    el.readout.textContent = '';
+    el.composeTime.textContent = '';
+    renderSelection();
+    renderPin();
+    return;
+  }
   const length = duration();
   const current = currentPositionText();
   const total = length === null ? 'unknown' : secondsText(length);
@@ -622,43 +640,36 @@ function seekTime(time) {
 
 function seekComment(comment) {
   selectedId = comment.id;
-  if (review?.cover) { renderComments(); return; }
+  if (review?.cover) {
+    renderComments();
+    el.list.querySelector?.(`[data-comment-id="${comment.id}"]`)?.scrollIntoView?.({block: 'nearest'});
+    return;
+  }
   if (fps && comment.start_frame !== null) seekFrame(comment.pin?.frame ?? comment.start_frame);
   else seekTime(comment.pin?.time_s ?? comment.start_s);
   renderComments();
 }
 
 function pinMode() {
-  return Boolean(review && !review.cover && !replyNavigationBlocked(true) && !activeWrites && !cutBusy
+  return Boolean(review && !replyNavigationBlocked(true) && !activeWrites && !cutBusy
     && (editState || !el.compose.hidden));
 }
 
-function renderPin() {
-  renderCaptionAccess();
-  const draft = editState ? editState.pin : composePin;
-  const composeText = composePin ? pinText(composePin)
-    : 'Tap the picture to pin a spot (optional).';
-  if (el.composePinText.textContent !== composeText) el.composePinText.textContent = composeText;
-  if (el.composePinRemove.hidden !== !composePin) el.composePinRemove.hidden = !composePin;
-  if (editState?.pinText) {
-    const editText = draft ? pinText(draft)
-      : 'Tap the picture to pin a spot (optional).';
-    if (editState.pinText.textContent !== editText) editState.pinText.textContent = editText;
-    if (editState.pinRemove.hidden !== !draft) editState.pinRemove.hidden = !draft;
+function activePictureRect() {
+  if (review?.cover) {
+    return pictureRect(el.coverImage.getBoundingClientRect(),
+      el.coverImage.naturalWidth, el.coverImage.naturalHeight);
   }
-  const comment = editState?.comment ?? review?.comments.find((item) => item.id === selectedId);
-  const isDraft = pinMode() && (editState ? editState.pinTouched : !el.compose.hidden);
-  const pin = isDraft ? draft : (editState ? editState.pin : comment?.pin);
-  const visible = pin && !notesLocked() && !switchingVersion && !review?.media_changed && el.video.paused
-    && (isDraft || pinShown({...comment, pin}, fps, fps ? currentFrame() : null, displayedTime));
-  if (el.pinLayer.hidden !== !visible) el.pinLayer.hidden = !visible;
-  if (!visible) return;
-  const box = el.video.getBoundingClientRect();
-  const rect = pictureRect(box, el.video.videoWidth, el.video.videoHeight);
-  const centre = pinPoint(rect, pin);
-  const wrap = el.video.closest('.video-wrap').getBoundingClientRect();
-  const left = `${centre.left - wrap.left}px`;
-  const top = `${centre.top - wrap.top}px`;
+  return pictureRect(el.video.getBoundingClientRect(),
+    el.video.videoWidth, el.video.videoHeight);
+}
+
+function pinWrapRect() {
+  const media = review?.cover ? el.coverImage : el.video;
+  return (media.closest?.('.video-wrap') ?? el.pinLayer?.parentElement ?? media).getBoundingClientRect();
+}
+
+function positionPinMarker(left, top) {
   if (pinPosition.left !== left) {
     el.pinMarker.style.setProperty('--pin-left', left);
     pinPosition.left = left;
@@ -669,9 +680,89 @@ function renderPin() {
   }
 }
 
+function renderPin() {
+  renderCaptionAccess();
+  const draft = editState ? editState.pin : composePin;
+  const pinHint = review?.cover
+    ? 'Tap the cover to pin a spot (optional).'
+    : 'Tap the picture to pin a spot (optional).';
+  const composeText = composePin ? pinText(composePin) : pinHint;
+  if (el.composePinText.textContent !== composeText) el.composePinText.textContent = composeText;
+  if (el.composePinRemove.hidden !== !composePin) el.composePinRemove.hidden = !composePin;
+  if (editState?.pinText) {
+    const editText = draft ? pinText(draft) : pinHint;
+    if (editState.pinText.textContent !== editText) editState.pinText.textContent = editText;
+    if (editState.pinRemove.hidden !== !draft) editState.pinRemove.hidden = !draft;
+  }
+  if (review?.cover) {
+    const blocked = notesLocked() || switchingVersion || Boolean(review.media_changed);
+    const numbers = coverPinNumbers(review.comments);
+    const canMeasure = typeof el.coverImage.getBoundingClientRect === 'function';
+    const rect = canMeasure ? activePictureRect() : null;
+    const wrap = canMeasure ? pinWrapRect() : null;
+    if (el.coverPins) {
+      el.coverPins.replaceChildren();
+      let placed = 0;
+      if (!blocked && rect && wrap) {
+        for (const comment of sortComments(openComments())) {
+          const number = numbers.get(comment.id);
+          if (!number || editState?.id === comment.id) continue;
+          const centre = pinPoint(rect, comment.pin);
+          const marker = makeButton(
+            String(number),
+            `cover-pin-marker${selectedId === comment.id ? ' selected' : ''}`,
+            () => seekComment(comment),
+          );
+          marker.dataset.commentId = comment.id;
+          marker.setAttribute('aria-label', `Note ${number} pin`);
+          marker.setAttribute('aria-pressed', String(selectedId === comment.id));
+          marker.style.setProperty('--pin-left', `${centre.left - wrap.left}px`);
+          marker.style.setProperty('--pin-top', `${centre.top - wrap.top}px`);
+          el.coverPins.append(marker);
+          placed += 1;
+        }
+      }
+      el.coverPins.hidden = placed === 0;
+    }
+    const isDraft = pinMode() && Boolean(draft);
+    const visible = isDraft && !blocked;
+    if (el.pinLayer.hidden !== !visible) el.pinLayer.hidden = !visible;
+    if (!visible) return;
+    const draftNumber = editState
+      ? (numbers.get(editState.id) ?? (numbers.size + 1)) : (numbers.size + 1);
+    el.pinMarker.classList?.add?.('cover-pin-draft');
+    el.pinMarker.textContent = String(draftNumber);
+    el.pinMarker.setAttribute('aria-label',
+      `Draft note ${draftNumber} pin. Drag or use the arrow keys to move it.`);
+    if (!rect || !wrap) return;
+    const centre = pinPoint(rect, draft);
+    positionPinMarker(`${centre.left - wrap.left}px`, `${centre.top - wrap.top}px`);
+    return;
+  }
+  if (el.coverPins) {
+    el.coverPins.hidden = true;
+    el.coverPins.replaceChildren();
+  }
+  el.pinMarker.classList?.remove?.('cover-pin-draft');
+  if (el.pinMarker.textContent) el.pinMarker.textContent = '';
+  el.pinMarker.setAttribute('aria-label',
+    'Pinned spot. Drag or use the arrow keys to move it.');
+  const comment = editState?.comment ?? review?.comments.find((item) => item.id === selectedId);
+  const isDraft = pinMode() && (editState ? editState.pinTouched : !el.compose.hidden);
+  const pin = isDraft ? draft : (editState ? editState.pin : comment?.pin);
+  const visible = pin && !notesLocked() && !switchingVersion && !review?.media_changed && el.video.paused
+    && (isDraft || pinShown({...comment, pin}, fps, fps ? currentFrame() : null, displayedTime));
+  if (el.pinLayer.hidden !== !visible) el.pinLayer.hidden = !visible;
+  if (!visible) return;
+  const rect = activePictureRect();
+  const centre = pinPoint(rect, pin);
+  const wrap = pinWrapRect();
+  positionPinMarker(`${centre.left - wrap.left}px`, `${centre.top - wrap.top}px`);
+}
+
 function setDraftPin(pin) {
   if (!pinMode()) return;
-  el.video.pause();
+  if (!review?.cover) el.video.pause();
   if (editState) {
     editState.pin = pin;
     editState.pinTouched = true;
@@ -802,8 +893,17 @@ async function undoCaptionFix(id) {
 
 function placePin(event) {
   if (ignorePinClick) { ignorePinClick = false; return; }
+  if (review?.cover) {
+    if (replyNavigationBlocked(true) || activeWrites || cutBusy) return;
+    const rect = activePictureRect();
+    const pin = pinAt(rect, event.clientX, event.clientY);
+    if (!pin) return;
+    if (pinMode()) setDraftPin(pin);
+    else openCompose({pin});
+    return;
+  }
   if (!el.video.paused) { el.video.pause(); return; }
-  const rect = pictureRect(el.video.getBoundingClientRect(), el.video.videoWidth, el.video.videoHeight);
+  const rect = activePictureRect();
   const pin = pinAt(rect, event.clientX, event.clientY);
   const caption = currentCaption() && captionAt(captionsState, displayedTime, rect,
     event.clientX, event.clientY, fps ? currentFrame() : null);
@@ -816,7 +916,7 @@ function placePin(event) {
 
 function movePin(event) {
   if (pinDrag?.id !== event.pointerId || !pinMode()) return;
-  const rect = pictureRect(el.video.getBoundingClientRect(), el.video.videoWidth, el.video.videoHeight);
+  const rect = activePictureRect();
   const x = Math.max(rect.left, Math.min(rect.left + rect.width, event.clientX));
   const y = Math.max(rect.top, Math.min(rect.top + rect.height, event.clientY));
   if (event.clientX !== pinDrag.x || event.clientY !== pinDrag.y) pinDrag.moved = true;
@@ -926,6 +1026,7 @@ function fitVideo(video) {
 }
 
 function fitDesktopPlayer() {
+  if (review?.cover) return;
   if (window.innerWidth <= 960) {
     el.video.style.removeProperty('max-height');
     return;
@@ -942,12 +1043,17 @@ function renderHeader() {
   const media = review.media;
   const title = review.series?.project ? (review.series.title || projectTitle(media.name)) : media.name;
   el.name.textContent = title;
-  document.title = `${title} · Yap Studio review`;
+  if (el.reviewHeading) {
+    el.reviewHeading.hidden = !review.cover;
+    if (review.cover) el.reviewHeading.textContent = 'Review this cover';
+  }
+  document.title = review.cover
+    ? `Review this cover · ${title} · Yap Studio`
+    : `${title} · Yap Studio review`;
   const length = duration();
   const facts = [length === null ? 'Unknown length' : secondsText(length)];
   if (review.series?.project) facts.unshift(`Version ${selectedVersion}`);
-  el.facts.textContent = facts.join(' · ');
-  if (review.cover) el.facts.textContent = 'Cover';
+  el.facts.textContent = review.cover ? 'Cover' : facts.join(' · ');
   const note = review.series?.project ? seriesVersion(selectedVersion)?.note : null;
   if (el.versionNote) {
     el.versionNote.hidden = !note;
@@ -1993,6 +2099,7 @@ function renderDecision() {
   const decision = review?.decision;
   el.fileDecision.hidden = !decision;
   if (!decision) return;
+  const cover = Boolean(review.cover);
   const approved = Boolean(decision.approved);
   const scrapped = Boolean(decision.scrapped);
   el.fileDecision.classList.toggle('approved', approved);
@@ -2001,15 +2108,18 @@ function renderDecision() {
     || draftOpen();
   el.fileApprove.hidden = approved || scrapped;
   el.fileApprove.disabled = blocked;
-  if (review.cover) el.fileApprove.textContent = 'Approve this cover';
+  el.fileApprove.textContent = cover ? 'Approve this cover' : 'Approve this video';
   el.fileScrap.hidden = scrapped;
   el.fileScrap.disabled = blocked;
+  el.fileScrap.textContent = cover ? 'Scrap this cover' : 'Scrap';
   el.fileUndo.hidden = !approved;
   el.fileUndo.disabled = blocked;
+  el.fileUndo.textContent = cover ? 'Undo cover approval' : 'Undo approval';
   el.fileUnscrap.hidden = !scrapped;
   el.fileUnscrap.disabled = blocked;
+  el.fileUnscrap.textContent = cover ? 'Undo cover scrap' : 'Undo scrap';
   el.fileSend.disabled = blocked || unsentFixCount() === 0;
-  if (nextVideoTimer === null) el.fileDecisionStatus.textContent = fileDecisionText(decision);
+  if (nextVideoTimer === null) el.fileDecisionStatus.textContent = fileDecisionText(decision, cover);
 }
 
 function readListToken() {
@@ -2041,6 +2151,7 @@ function renderAllVideos() {
   if (!el.allVideos) return;
   const href = allVideosUrl();
   el.allVideos.hidden = !href;
+  el.allVideos.textContent = review?.cover ? 'Back to list' : 'All videos';
   if (href) el.allVideos.href = href;
   else el.allVideos.removeAttribute?.('href');
 }
@@ -2078,7 +2189,9 @@ function cancelNextVideo() {
   if (nextVideoTimer === null) return;
   clearTimeout(nextVideoTimer);
   nextVideoTimer = null;
-  if (review?.decision) el.fileDecisionStatus.textContent = fileDecisionText(review.decision);
+  if (review?.decision) {
+    el.fileDecisionStatus.textContent = fileDecisionText(review.decision, Boolean(review.cover));
+  }
 }
 
 async function openNextVideo() {
@@ -2097,12 +2210,13 @@ async function openNextVideo() {
   if (request !== nextVideoRequest || draftOpen()) return;
   const next = nextUndecided(listing.videos, current);
   const target = `../../${next ? next.url : listing.list}`;
-  const opening = next ? `Opening ${next.name}…` : 'Every video has a decision. Opening the list…';
-  el.fileDecisionStatus.textContent = `${fileDecisionText(review.decision)} ${opening}`;
+  const opening = next ? `Opening ${next.name}…` : `${allDecidedText(listing.videos)} Opening the list…`;
+  const cover = Boolean(review.cover);
+  el.fileDecisionStatus.textContent = `${fileDecisionText(review.decision, cover)} ${opening}`;
   nextVideoTimer = setTimeout(() => {
     nextVideoTimer = null;
     if (request !== nextVideoRequest || draftOpen()) {
-      el.fileDecisionStatus.textContent = fileDecisionText(review.decision);
+      el.fileDecisionStatus.textContent = fileDecisionText(review.decision, cover);
       return;
     }
     location.assign(target);
@@ -2376,21 +2490,26 @@ async function saveEdit() {
   try {
     const fields = {text: textarea.value, request: editedRequest(comment,
       spelling.wrong.value, spelling.right.value)};
-    const cut = comment.request?.type === 'cut';
-    const movedPoint = state.pinTouched && state.pin && !completeSelection() && !cut;
-    if (fps) Object.assign(fields, (cut ? null : completeSelection())
-      ?? {start_frame: movedPoint ? currentFrame() : comment.start_frame,
-        end_frame: cut ? comment.end_frame : null});
-    else Object.assign(fields, (cut ? null : completeSelection())
-      ?? {start_s: movedPoint ? displayedTime : comment.start_s, end_s: cut ? comment.end_s : null});
-    const pinFrame = state.pinTouched ? (fps ? currentFrame() : null) : state.pin?.frame;
-    const pinTime = state.pinTouched ? displayedTime : state.pin?.time_s;
-    if (state.pin && !pinInSpan(fields, fps, pinFrame, pinTime)) {
-      errorNode.textContent = 'Move to a frame inside the range, or remove the pin.';
-      return;
-    }
-    if (state.pinTouched) {
-      fields.pin = pinBody(state.pin, fps, fps ? currentFrame() : null, displayedTime);
+    if (review.cover) {
+      Object.assign(fields, fps ? {start_frame: 0, end_frame: null} : {start_s: 0, end_s: null});
+      if (state.pinTouched) fields.pin = pinBody(state.pin, fps, 0, 0);
+    } else {
+      const cut = comment.request?.type === 'cut';
+      const movedPoint = state.pinTouched && state.pin && !completeSelection() && !cut;
+      if (fps) Object.assign(fields, (cut ? null : completeSelection())
+        ?? {start_frame: movedPoint ? currentFrame() : comment.start_frame,
+          end_frame: cut ? comment.end_frame : null});
+      else Object.assign(fields, (cut ? null : completeSelection())
+        ?? {start_s: movedPoint ? displayedTime : comment.start_s, end_s: cut ? comment.end_s : null});
+      const pinFrame = state.pinTouched ? (fps ? currentFrame() : null) : state.pin?.frame;
+      const pinTime = state.pinTouched ? displayedTime : state.pin?.time_s;
+      if (state.pin && !pinInSpan(fields, fps, pinFrame, pinTime)) {
+        errorNode.textContent = 'Move to a frame inside the range, or remove the pin.';
+        return;
+      }
+      if (state.pinTouched) {
+        fields.pin = pinBody(state.pin, fps, fps ? currentFrame() : null, displayedTime);
+      }
     }
     state.busy = true;
     updateReplyEvidenceButtons();
@@ -2414,7 +2533,8 @@ function mountEdit(row, state) {
   row.querySelector('.comment-text').hidden = true;
   row.querySelector('.comment-actions').hidden = true;
   row.querySelector('.kind-button').disabled = true;
-  row.querySelector('.target-select').disabled = true;
+  const targetSelect = row.querySelector('.target-select');
+  if (targetSelect) targetSelect.disabled = true;
   const request = row.querySelector('.request-text');
   if (request) request.hidden = true;
   const box = document.createElement('div');
@@ -2433,7 +2553,7 @@ function openEdit(comment, row) {
   }
   if (editState) cancelEdit();
   if (!el.compose.hidden) closeCompose();
-  el.video.pause();
+  if (!review.cover) el.video.pause();
   const target = el.list.querySelector(`[data-comment-id="${comment.id}"]`) || row;
   const textarea = document.createElement('textarea');
   textarea.value = comment.text;
@@ -2478,11 +2598,11 @@ function openEdit(comment, row) {
   editState = {id: comment.id, comment, textarea, spelling, errorNode, busy: false,
     pin: comment.pin ?? null, pinTouched: false, pinRow, pinText: pinLine, pinRemove};
   selectedId = comment.id;
-  if (comment.pin) {
+  if (!review.cover && comment.pin) {
     if (fps) seekFrame(comment.pin.frame);
     else seekTime(comment.pin.time_s);
   }
-  selection = comment.request?.type === 'cut' ? null : fps
+  selection = review.cover || comment.request?.type === 'cut' ? null : fps
     ? (comment.end_frame === null ? null
       : {inFrame: comment.start_frame, outFrame: comment.end_frame - 1})
     : (comment.end_s === null ? null
@@ -2512,6 +2632,7 @@ function renderComments() {
   el.doneList.hidden = !showDone || doneCount === 0;
   el.list.replaceChildren();
   el.doneList.replaceChildren();
+  const coverPins = review.cover ? coverPinNumbers(review.comments) : null;
   for (const comment of comments) {
     const {done} = comment;
     const locked = ['sending', 'sent'].includes(comment.send?.state) || Boolean(done);
@@ -2520,13 +2641,25 @@ function renderComments() {
     row.dataset.commentId = comment.id;
     const top = document.createElement('div');
     top.className = 'comment-top';
-    const timestamp = makeButton(spanText(comment, fps), 'timestamp', () => seekComment(comment));
+    let lead;
+    if (review.cover) {
+      const number = coverPins.get(comment.id);
+      if (number !== undefined) {
+        lead = makeButton(String(number), 'cover-pin-badge', () => seekComment(comment));
+        lead.setAttribute('aria-label', `Note ${number} pin`);
+      } else {
+        lead = makeButton(comment.pin ? 'Pinned' : 'General', 'cover-pin-badge general',
+          () => seekComment(comment));
+      }
+    } else {
+      lead = makeButton(spanText(comment, fps), 'timestamp', () => seekComment(comment));
+    }
     const kind = makeButton(comment.kind === 'keep' ? 'Keep' : 'Fix',
       `kind-button ${comment.kind}`,
       () => changeComment(comment.id, {kind: comment.kind === 'keep' ? 'fix' : 'keep'}));
     kind.setAttribute('aria-label', `Switch ${comment.kind} to ${comment.kind === 'keep' ? 'fix' : 'keep'}`);
     kind.disabled = locked || comment.request?.type === 'caption_fix';
-    top.append(timestamp, kind);
+    top.append(lead, kind);
     const target = document.createElement('select');
     target.className = 'target-select';
     target.setAttribute('aria-label', `About for comment ${comment.id}`);
@@ -2545,7 +2678,7 @@ function renderComments() {
     content.textContent = comment.text;
     const actions = document.createElement('div');
     actions.className = 'comment-actions';
-    if (comment.end_frame !== null || comment.end_s !== null) {
+    if (!review.cover && (comment.end_frame !== null || comment.end_s !== null)) {
       const play = makeButton('Play range', '', () => playRange(comment));
       play.setAttribute('aria-label', 'Play this range');
       actions.append(play);
@@ -2592,9 +2725,17 @@ function renderComments() {
   renderDecision();
 }
 
+const videoOnlyControls = [
+  el.video, el.playPause, el.playbackSpeed, el.previousFrame, el.nextFrame,
+  el.markStart, el.markEnd, el.scrubber, el.readout, el.shortcutHint, el.composeTime,
+];
+
 function renderCover() {
-  document.body?.classList.add('cover-review');
-  el.video.hidden = true;
+  document.body?.classList?.add?.('cover-review');
+  for (const control of videoOnlyControls) if (control) control.hidden = true;
+  el.video.removeAttribute?.('src');
+  if (el.playerPanel) el.playerPanel.setAttribute('aria-label', 'Cover preview');
+  if (el.coverFrame) el.coverFrame.hidden = false;
   el.coverImage.hidden = false;
   el.coverImage.src = versionUrl('media', selectedVersion, token);
   el.coverImage.alt = `Cover: ${review.media.name}`;
@@ -2618,10 +2759,16 @@ function renderCover() {
 }
 
 function leaveCover() {
-  document.body?.classList.remove('cover-review');
-  el.video.hidden = false;
+  document.body?.classList?.remove?.('cover-review');
+  for (const control of videoOnlyControls) if (control) control.hidden = false;
+  if (el.playerPanel) el.playerPanel.setAttribute('aria-label', 'Video player');
+  if (el.coverFrame) el.coverFrame.hidden = true;
   el.coverImage.hidden = true;
   el.coverImage.removeAttribute('src');
+  if (el.coverPins) {
+    el.coverPins.hidden = true;
+    el.coverPins.replaceChildren();
+  }
   el.coverFeed.hidden = true;
   el.coverMockups.replaceChildren();
 }
@@ -2837,7 +2984,7 @@ function openCompose({pin = null, focus = true} = {}) {
     return;
   }
   if (editState) cancelEdit();
-  el.video.pause();
+  if (!review.cover) el.video.pause();
   composePin = pin;
   el.compose.hidden = false;
   renderDecision();
@@ -2916,7 +3063,8 @@ function renderOpenCount() {
   const count = openComments().length + pendingNotes.length;
   el.count.textContent = String(count);
   el.empty.hidden = count !== 0;
-  el.empty.textContent = count === 0 && review.comments.length ? 'All notes handled.' : emptyText;
+  el.empty.textContent = count === 0 && review.comments.length ? 'All notes handled.'
+    : (review.cover ? coverEmptyText : emptyText);
 }
 
 function renderPendingNotes() {
@@ -2937,7 +3085,10 @@ function renderPendingNotes() {
     const kind = document.createElement('span');
     kind.className = `kind-button ${comment.kind === 'keep' ? 'keep' : 'fix'}`;
     kind.textContent = comment.kind === 'keep' ? 'Keep' : 'Fix';
-    top.append(makeButton(spanText(comment, fps), 'timestamp', () => seekComment(comment)), kind);
+    const lead = review.cover
+      ? makeButton(comment.pin ? 'Pinned' : 'General', 'cover-pin-badge general', () => seekComment(comment))
+      : makeButton(spanText(comment, fps), 'timestamp', () => seekComment(comment));
+    top.append(lead, kind);
     const state = document.createElement('p');
     state.className = `send-state ${item.error ? 'failed' : 'pending'}`;
     state.textContent = item.error ? `Not saved: ${item.error}`
@@ -3003,11 +3154,15 @@ async function submitCompose() {
   else if (fps) Object.assign(fields, marked ?? {start_frame: currentFrame()});
   else Object.assign(fields, marked ?? {start_s: displayedTime});
   if (composePin) {
-    if (!pinInSpan(fields, fps, fps ? currentFrame() : null, displayedTime)) {
-      el.composeError.textContent = 'Move to a frame inside the range, or remove the pin.';
-      return;
+    if (review.cover) {
+      fields.pin = pinBody(composePin, fps, 0, 0);
+    } else {
+      if (!pinInSpan(fields, fps, fps ? currentFrame() : null, displayedTime)) {
+        el.composeError.textContent = 'Move to a frame inside the range, or remove the pin.';
+        return;
+      }
+      fields.pin = pinBody(composePin, fps, fps ? currentFrame() : null, displayedTime);
     }
-    fields.pin = pinBody(composePin, fps, fps ? currentFrame() : null, displayedTime);
   }
   composeBusy = true;
   updateComposeSubmit();
@@ -3265,6 +3420,9 @@ function wireEvents() {
     el.video.requestVideoFrameCallback(framePresented);
   }
   el.video.addEventListener('click', placePin);
+  el.coverImage?.addEventListener('click', placePin);
+  el.coverImage?.addEventListener('pointerdown', () => { ignorePinClick = false; });
+  el.coverImage?.addEventListener('load', renderPin);
   el.fixCaption?.addEventListener('click', () => openCaptionFix());
   el.captionCancel?.addEventListener('click', () => closeCaptionFix());
   el.captionSave?.addEventListener('click', saveCaptionFix);
@@ -3308,6 +3466,8 @@ function wireEvents() {
     const observer = new ResizeObserver(() => { fitDesktopPlayer(); renderPin(); });
     observer.observe(document.querySelector('.shell'));
     observer.observe(el.video);
+    if (el.coverImage) observer.observe(el.coverImage);
+    if (el.coverFrame) observer.observe(el.coverFrame);
   } else window.addEventListener('resize', renderPin);
   window.addEventListener('resize', fitDesktopPlayer);
   el.video.addEventListener('emptied', () => { el.pinLayer.hidden = true; });

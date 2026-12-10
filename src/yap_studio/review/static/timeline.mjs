@@ -593,22 +593,45 @@ export function storyCutStep(series, selected, home) {
       : 'This is an earlier story cut. Pick the newest version to go on.'};
 }
 
+/** Number open pinned cover notes 1..N in comments-list order. */
+export function coverPinNumbers(comments) {
+  const numbers = new Map();
+  let next = 1;
+  for (const comment of sortComments((comments ?? []).filter((item) => !item.done))) {
+    if (comment.pin) numbers.set(comment.id, next++);
+  }
+  return numbers;
+}
+
 /** One line about a file review's decision for this exact file. */
-export function fileDecisionText(decision) {
+export function fileDecisionText(decision, cover = false) {
   if (!decision) return '';
   if (decision.scrapped) {
     const by = decision.scrapped.reviewer ? ` by ${decision.scrapped.reviewer}` : '';
-    return `Scrapped${by}. It won't be posted.`;
+    return cover ? `Cover scrapped${by}. It won't be posted.` : `Scrapped${by}. It won't be posted.`;
   }
   if (decision.approved) {
     const by = decision.approved.reviewer ? ` by ${decision.approved.reviewer}` : '';
-    return `Approved${by}.`;
+    return cover ? `Cover approved${by}.` : `Approved${by}.`;
   }
   const fixes = decision.notes_sent?.fixes ?? 0;
   const sent = fixes ? `Notes sent (${fixes} ${fixes === 1 ? 'fix' : 'fixes'}).` : '';
   const earlier = decision.previous_approved
-    ? 'An earlier version of this file was approved. This version is not approved yet.' : '';
+    ? (cover
+      ? 'An earlier version of this cover was approved. This cover is not approved yet.'
+      : 'An earlier version of this file was approved. This version is not approved yet.')
+    : '';
   return [sent, earlier].filter(Boolean).join(' ');
+}
+
+/** Kind-accurate summary when every item in a review list has a decision. */
+export function allDecidedText(items) {
+  const list = items ?? [];
+  const hasCovers = list.some((item) => Boolean(item.cover));
+  const hasVideos = list.some((item) => !item.cover);
+  if (hasCovers && hasVideos) return 'Every video and cover has a decision.';
+  if (hasCovers) return 'Every cover has a decision.';
+  return 'Every video has a decision.';
 }
 
 /** The list token handed over in the link fragment, or null. */

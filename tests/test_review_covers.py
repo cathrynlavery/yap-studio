@@ -1,10 +1,104 @@
 """Cover discovery boundaries, folder labels and still-image page behavior."""
 
+import base64
+import re
+import shutil
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from yap_studio import ffmpeg
+from yap_studio.cli import _prepare_review, _review_media_paths
+from yap_studio.errors import InputError
 from yap_studio.review.covers_view import cover_group_name, cover_mockups
+from yap_studio.taste.covers import is_cover
+
+# Minimal valid lossless VP8L WebP fallback when neither ffmpeg nor cwebp can encode WebP.
+_MINIMAL_WEBP = base64.b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=")
+
+
+def _make_cover_image(path: Path, color: str) -> None:
+    if path.suffix.lower() == ".webp":
+        encoders = ffmpeg.run(["ffmpeg", "-encoders"], timeout_s=10).stdout
+        encoder = next(
+            (
+                name
+                for name in ("libwebp", "webp", "libwebp_anim")
+                if re.search(rf"^\s*V\S*\s+{name}\s", encoders, re.MULTILINE)
+            ),
+            None,
+        )
+        if encoder:
+            ffmpeg.run(
+                [
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=108x192",
+                    "-frames:v", "1", "-c:v", encoder, str(path),
+                ],
+                timeout_s=30,
+            )
+            return
+        if shutil.which("cwebp") is not None:
+            temp_png = path.with_suffix(".tmp.png")
+            ffmpeg.run(
+                [
+                    "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=108x192",
+                    "-frames:v", "1", str(temp_png),
+                ],
+                timeout_s=30,
+            )
+            subprocess.run(
+                ["cwebp", "-quiet", str(temp_png), "-o", str(path)],
+                stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=30,
+            )
+            temp_png.unlink()
+            return
+        path.write_bytes(_MINIMAL_WEBP)
+        return
+    ffmpeg.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=c={color}:s=108x192",
+            "-frames:v", "1", str(path),
+        ],
+        timeout_s=30,
+    )
+
+
+def test_review_cli_accepts_all_cover_image_formats_and_keeps_dir_expansion_video_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+    covers = []
+    for name, color in (
+        ("one.png", "red"), ("two.jpg", "green"), ("three.jpeg", "blue"), ("four.webp", "yellow"),
+    ):
+        target = tmp_path / name
+        _make_cover_image(target, color)
+        covers.append(target)
+
+    args = SimpleNamespace(
+        allow_host=[], public_base=None, versions=False,
+        media=[str(path) for path in covers], reviewer=None,
+    )
+    _, videos, _ = _prepare_review(args)
+    assert [video.media.name for video in videos] == [path.name for path in covers]
+    assert all(is_cover(video.media.path) for video in videos)
+    assert all(video.media.width and video.media.height for video in videos)
+
+    # Directory expansion stays video-only so feed mockups beside covers never become review items.
+    with pytest.raises(InputError, match="no video files"):
+        _review_media_paths([str(tmp_path)])
+    clip = tmp_path / "clip.mp4"
+    ffmpeg.run(
+        [
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.1",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(clip),
+        ],
+        timeout_s=30,
+    )
+    assert _review_media_paths([str(tmp_path)]) == [clip.resolve()]
 
 
 def test_mockups_follow_view_directory_and_extension_order(tmp_path):

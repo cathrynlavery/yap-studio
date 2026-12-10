@@ -288,4 +288,13 @@ test('list marks and scrolls to the #from row and clears the fragment', () => {
   assert.deepEqual(noFrom.replaced, []);
   assert.equal(untouched.classes.has('review-here'), false);
   assert.deepEqual(untouched.scrolls, []);
+
+  // A cover group wrapper li inside .review-list is skipped so the individual cover li is highlighted.
+  const groupWrapper = makeListRow(`v/2/?t=c#list=${LIST_TOKEN}`);
+  groupWrapper.classes.add('review-cover-group');
+  const coverRow = makeListRow(`v/2/?t=c#list=${LIST_TOKEN}`);
+  runListPage(`http://review.test/?t=${LIST_TOKEN}#from=2`, [groupWrapper, coverRow]);
+  assert.equal(groupWrapper.classes.has('review-here'), false);
+  assert.equal(coverRow.classes.has('review-here'), true);
+  assert.equal(coverRow.attrs['aria-current'], 'true');
 });

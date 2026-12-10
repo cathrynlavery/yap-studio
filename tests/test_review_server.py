@@ -3132,23 +3132,24 @@ def test_cover_list_groups_all_cover_states_and_starts_with_video(
     class ListParser(HTMLParser):
         def __init__(self):
             super().__init__()
-            self.current = None
-            self.lists = []
-            self.start = None
+            self.stack: list[tuple[str | None, list[str]]] = []
+            self.lists: list[tuple[str | None, list[str]]] = []
+            self.start: str | None = None
 
         def handle_starttag(self, tag, attrs):
             attrs = dict(attrs)
             if tag == "ul":
-                self.current = (attrs.get("class"), [])
-                self.lists.append(self.current)
+                entry = (attrs.get("class"), [])
+                self.stack.append(entry)
+                self.lists.append(entry)
             if tag == "a" and attrs.get("id") == "start-reviewing":
                 self.start = attrs["href"]
-            elif tag == "a" and self.current:
-                self.current[1].append(attrs["href"])
+            elif tag == "a" and self.stack:
+                self.stack[-1][1].append(attrs["href"])
 
         def handle_endtag(self, tag):
-            if tag == "ul":
-                self.current = None
+            if tag == "ul" and self.stack:
+                self.stack.pop()
 
     cover = cover_server.videos[0]
     videos = [cover]
@@ -3180,6 +3181,8 @@ def test_cover_list_groups_all_cover_states_and_starts_with_video(
         return parser, page
 
     parser, page = listing()
+    assert b"<h1>Choose a video or cover</h1>" in page
+    assert b'aria-label="Videos and covers to review"' in page
     assert page.count(b'<section class="cover-group">') == 2
     assert b"Covers: episode" in page and b"Covers: other" in page
     grids = [links for name, links in parser.lists if name == "cover-grid"]
@@ -3194,3 +3197,165 @@ def test_cover_list_groups_all_cover_states_and_starts_with_video(
     assert listing()[0].start.startswith("v/1/")
     data = json.loads(_in_process_request(cover_server, "GET", "/api/list", token="list-token")[2])
     assert [item["cover"] for item in data["videos"]] == [True] * 5 + [False]
+
+
+def test_list_page_wording_and_argument_order_for_covers_videos_and_mixed(
+    cover_server: ReviewServer,
+) -> None:
+    base_dir = cover_server.media.path.parent
+    root_dir = base_dir.parent
+
+    def make_item(
+        name: str, content: bytes, directory: Path = base_dir,
+    ) -> server_module.ReviewVideo:
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / name
+        path.write_bytes(content)
+        return server_module.ReviewVideo(
+            replace(cover_server.media, path=path, name=name), receipt.sha256_file(path),
+        )
+
+    cover_a = make_item("cover-a.png", b"a")
+    cover_b = make_item("cover-b.jpg", b"b")
+    cover_c = make_item("cover-c.webp", b"c", root_dir / "second" / "covers")
+    video_1 = make_item("clip-1.mp4", VIDEO + b"1", root_dir)
+    video_2 = make_item("clip-2.mp4", VIDEO + b"2", root_dir)
+    cover_server.list_token = "list-token"
+
+    # Covers-only list: cover wording, no kind labels, cover all-decided text.
+    cover_server.videos = (cover_a, cover_b)
+    status, _, body = _in_process_request(cover_server, "GET", "/", token="list-token")
+    assert status == 200
+    html = body.decode()
+    assert "<h1>Choose a cover</h1>" in html
+    assert "Open a cover to leave notes, approve, or scrap it." in html
+    assert 'aria-label="Covers to review"' in html
+    assert 'class="review-kind"' not in html
+    assert "<h2>Covers: episode</h2>" in html
+    cover_server.store.approve_media(cover_a.sha256)
+    cover_server.store.scrap_media(cover_b.sha256)
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert "Every cover has a decision." in html
+    assert 'class="review-approved"' not in html and 'class="review-scrapped"' not in html
+    cover_server.store.clear_media_approval(cover_a.sha256)
+    cover_server.store.clear_media_scrap(cover_b.sha256)
+
+    # Videos-only list: unchanged video wording and approved/scrapped aria labels.
+    cover_server.videos = (video_1, video_2)
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert "<h1>Choose a video</h1>" in html
+    assert 'aria-label="Videos to review"' in html
+    assert 'class="review-kind"' not in html
+    cover_server.store.approve_media(video_1.sha256)
+    cover_server.store.scrap_media(video_2.sha256)
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert 'aria-label="Approved videos"' in html
+    assert 'aria-label="Scrapped videos"' in html
+    assert "Every video has a decision." in html
+    cover_server.store.clear_media_approval(video_1.sha256)
+    cover_server.store.clear_media_scrap(video_2.sha256)
+
+    # Mixed list: argument order with covers directly after their video, kind labels on every row.
+    cover_server.videos = (video_1, cover_a, cover_b, video_2, cover_c)
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert "<h1>Choose a video or cover</h1>" in html
+    assert 'aria-label="Videos and covers to review"' in html
+    assert html.count('<span class="review-kind">Video</span>') == 2
+    assert html.count('<span class="review-kind">Cover</span>') == 3
+    assert "<h2>Covers for clip-1.mp4</h2>" in html
+    assert "<h2>Covers for clip-2.mp4</h2>" in html
+    # Argument order is preserved in DOM: clip-1, its covers, clip-2, its cover.
+    positions = [
+        html.index("clip-1.mp4"),
+        html.index("<h2>Covers for clip-1.mp4</h2>"),
+        html.index("cover-a.png"),
+        html.index("cover-b.jpg"),
+        html.index("clip-2.mp4"),
+        html.index("<h2>Covers for clip-2.mp4</h2>"),
+        html.index("cover-c.webp"),
+    ]
+    assert positions == sorted(positions)
+
+    # Approved/scrapped videos in a mixed list use mixed aria labels; covers stay in main list.
+    cover_server.store.approve_media(video_1.sha256)
+    cover_server.store.scrap_media(video_2.sha256)
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert 'aria-label="Approved videos and covers"' in html
+    assert 'aria-label="Scrapped videos and covers"' in html
+    assert "<h2>Covers for clip-1.mp4</h2>" in html
+    assert "<h2>Covers for clip-2.mp4</h2>" in html
+    assert html.count('<span class="review-kind">Video</span>') == 2
+    assert html.count('<span class="review-kind">Cover</span>') == 3
+
+    # When every video and cover has a decision, mixed summary text is used.
+    for item in (cover_a, cover_b, cover_c):
+        cover_server.store.approve_media(item.sha256)
+    html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
+    assert "Every video and cover has a decision." in html
+
+
+@pytest.mark.parametrize("cfr", [True, False])
+def test_cover_pin_comment_round_trips_and_exports_percents_without_timestamps(
+    cover_server: ReviewServer, cfr: bool,
+) -> None:
+    if not cfr:
+        cover_server.media = replace(cover_server.media, cfr=False, fps=None)
+        cover_server.videos = (replace(cover_server.videos[0], media=cover_server.media),)
+    timing = {"start_frame": 0} if cfr else {"start_s": 0}
+    pin_payload = {"x": 0.4, "y": 0.3, "frame": 0} if cfr else {"x": 0.4, "y": 0.3, "time_s": 0}
+    status, _, body = _in_process_request(cover_server, "POST", "/api/comments", {
+        "kind": "fix", "text": "Bigger title", **timing, "pin": pin_payload,
+    })
+    assert status == 201
+    created = json.loads(body)
+    expected_pin = {"x": 0.4, "y": 0.3, "frame": 0 if cfr else None, "time_s": 0.0}
+    assert created["pin"] == expected_pin
+
+    status, _, _ = _in_process_request(cover_server, "POST", "/api/comments", {
+        "kind": "keep", "text": "Nice framing", **timing,
+    })
+    assert status == 201
+
+    status, _, review_body = _in_process_request(cover_server, "GET", "/api/review")
+    assert status == 200
+    reloaded = json.loads(review_body)
+    assert reloaded["comments"][0]["pin"] == expected_pin
+    assert "pin" not in reloaded["comments"][1]
+
+    export_status, _, export_body = _in_process_request(cover_server, "GET", "/api/export.txt")
+    assert export_status == 200
+    export_text = export_body.decode()
+    assert export_text == reloaded["text"]
+    assert export_text.splitlines()[0] == "Feedback on option.png (cover)"
+    assert "[Fix] (40%, 30%) Bigger title" in export_text
+    assert "[Keep] Nice framing" in export_text
+    assert "0:00.0" not in export_text
+    assert "fps" not in export_text
+
+
+def test_cover_approve_undo_scrap_and_undo_scrap_status_and_decision_json(
+    cover_server: ReviewServer,
+) -> None:
+    status, _, body = _in_process_request(cover_server, "POST", "/api/approve", {})
+    assert status == 200
+    decision = json.loads(body)["decision"]
+    assert decision["approved"] is not None
+    assert decision["scrapped"] is None
+
+    status, _, body = _in_process_request(cover_server, "DELETE", "/api/approve")
+    assert status == 200
+    decision = json.loads(body)["decision"]
+    assert decision["approved"] is None
+    assert decision["scrapped"] is None
+
+    status, _, body = _in_process_request(cover_server, "POST", "/api/scrap", {})
+    assert status == 200
+    decision = json.loads(body)["decision"]
+    assert decision["scrapped"] is not None
+    assert decision["approved"] is None
+
+    status, _, body = _in_process_request(cover_server, "DELETE", "/api/scrap")
+    assert status == 200
+    decision = json.loads(body)["decision"]
+    assert decision["scrapped"] is None
+    assert decision["approved"] is None

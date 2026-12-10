@@ -1,0 +1,2 @@
+- Cover reviews say cover instead of video, show the cover large in a phone frame, and let you tap the cover to pin numbered notes. Copied cover notes list each pin as (x%, y%) with no timestamps.
+- The review list keeps covers right after the video they belong to and labels each item Video or Cover when both are listed.

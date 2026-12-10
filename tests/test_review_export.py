@@ -641,3 +641,44 @@ def test_empty_review_plural_rules_no_reviewer_and_utc_conversion() -> None:
 def test_export_filename_uses_video_stem() -> None:
     assert export_filename("final-v3.mp4", "txt") == "final-v3-feedback.txt"
     assert export_filename("folder/final-v3.mp4", ".json") == "final-v3-feedback.json"
+
+
+@pytest.mark.parametrize(
+    "name", ["option.png", "option.jpg", "option.jpeg", "option.webp", "HERO.PNG"],
+)
+def test_cover_text_export_omits_timestamps_and_formats_pin_percents(name: str) -> None:
+    facts = MediaFacts(name, "c" * 64, 0.04, Fraction(25, 1), True)
+    pinned = Comment(
+        "c1", "fix", None, "Bigger title\nTwo lines max.", 0, None, 0.0, None,
+        "2026-12-10T10:00:00Z", "2026-12-10T10:00:00Z",
+        pin={"x": 0.4, "y": 0.3, "frame": 0, "time_s": 0.0},
+    )
+    rounded = Comment(
+        "c2", "keep", None, "Sharp eye contact", 0, None, 0.0, None,
+        "2026-12-10T10:01:00Z", "2026-12-10T10:01:00Z",
+        pin={"x": 0.425, "y": 0.125, "frame": 0, "time_s": 0.0},
+    )
+    general = Comment(
+        "c3", "fix", None, "Brighter background", 0, None, 0.0, None,
+        "2026-12-10T10:02:00Z", "2026-12-10T10:02:00Z",
+    )
+    done = Comment(
+        "c4", "fix", None, "Already handled", 0, None, 0.0, None,
+        "2026-12-10T10:03:00Z", "2026-12-10T10:03:00Z",
+        done={"at": "2026-12-10T10:04:00Z", "by": "Alex", "note": None},
+    )
+    exported = format_text(
+        facts, [general, done, pinned, rounded], "Alex Reviewer", date(2026, 12, 10),
+    )
+    assert exported == (
+        f"Feedback on {name} (cover)\n"
+        "From Alex Reviewer, 2026-12-10\n"
+        "3 comments: 2 fixes, 1 keep (1 done, not listed)\n"
+        "\n"
+        "[Fix] (40%, 30%) Bigger title\n"
+        "  Two lines max.\n"
+        "[Keep] (43%, 13%) Sharp eye contact\n"
+        "[Fix] Brighter background\n"
+    )
+    assert "0:00.0" not in exported
+    assert "fps" not in exported

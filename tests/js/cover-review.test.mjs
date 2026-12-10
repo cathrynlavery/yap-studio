@@ -63,3 +63,324 @@ test('renderReview leaves cover mode when selecting the video version, and can r
     assert.equal(get('cover-mockups').children.length, 0);
   }
 });
+
+test('cover mode hides player controls, uses cover wording, opens compose on tap with pin, and renders numbered markers', async () => {
+  const staticRoot = new URL('../../src/yap_studio/review/static/', import.meta.url);
+  const html = readFileSync(new URL('index.html', staticRoot), 'utf8');
+  const css = readFileSync(new URL('app.css', staticRoot), 'utf8');
+  const appSource = readFileSync(new URL('app.mjs', staticRoot), 'utf8');
+
+  class Node {
+    constructor(tag = 'div', attributes = '') {
+      this.tagName = tag.toUpperCase();
+      this.hidden = /\bhidden\b/u.test(attributes);
+      this.disabled = /\bdisabled\b/u.test(attributes);
+      this.value = '';
+      this.textContent = '';
+      this.dataset = {};
+      this.options = [];
+      this.children = [];
+      this.listeners = {};
+      this.style = {
+        values: {},
+        setProperty(key, value) { this.values[key] = value; },
+        removeProperty(key) { delete this.values[key]; },
+      };
+      const classes = new Set();
+      this.classList = {
+        add: (name) => classes.add(name),
+        remove: (name) => classes.delete(name),
+        toggle: (name, force) => (force === undefined
+          ? (classes.has(name) ? classes.delete(name) : classes.add(name))
+          : (force ? classes.add(name) : classes.delete(name))),
+        contains: (name) => classes.has(name),
+      };
+    }
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+    async emit(type, event = {}) {
+      for (const fn of this.listeners[type] ?? []) {
+        await fn({target: this, preventDefault() {}, stopPropagation() {}, ...event});
+      }
+    }
+    setAttribute(name, value) { this[name] = value; }
+    getAttribute(name) { return name in this ? this[name] : null; }
+    removeAttribute(name) { delete this[name]; }
+    append(...nodes) {
+      this.children.push(...nodes);
+      for (const node of nodes) node.parent = this;
+    }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    insertBefore(node, before) {
+      const index = this.children.indexOf(before);
+      if (index < 0) this.append(node);
+      else { this.children.splice(index, 0, node); node.parent = this; }
+    }
+    matches(selector) {
+      return selector.startsWith('.') ? this.className?.split(/\s+/).includes(selector.slice(1))
+        : selector.startsWith('[data-comment-id="')
+          ? `[data-comment-id="${this.dataset.commentId}"]` === selector
+          : this.tagName === selector.toUpperCase();
+    }
+    closest(selector) {
+      if (selector.split(',').some((part) => this.matches(part.trim()))) return this;
+      return this.parent?.closest(selector) ?? null;
+    }
+    querySelectorAll(selector) {
+      return this.children.flatMap((child) => [
+        ...(selector.split(',').some((part) => child.matches(part.trim())) ? [child] : []),
+        ...child.querySelectorAll(selector),
+      ]);
+    }
+    querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
+    getBoundingClientRect() { return this.rect ?? {left: 0, top: 0, width: 300, height: 40}; }
+    focus() { this.focused = true; }
+    scrollIntoView() { this.scrolled = true; }
+    setSelectionRange() {}
+  }
+
+  const elements = new Map([...html.matchAll(/<([a-z0-9-]+)([^>]*\bid="([^"]+)"[^>]*)>/giu)]
+    .map(([, tag, attrs, id]) => [id, new Node(tag, attrs)]));
+  const get = (id) => {
+    if (!elements.has(id)) elements.set(id, new Node());
+    return elements.get(id);
+  };
+  const wrap = new Node('div');
+  wrap.className = 'video-wrap';
+  wrap.rect = {left: 20, top: 100, width: 400, height: 600};
+  wrap.append(get('video'), get('cover-frame'), get('cover-pins'), get('pin-layer'));
+  get('cover-frame').append(get('cover-image'));
+  get('pin-layer').append(get('pin-marker'));
+  // Letterboxed image inside a 400x600 frame: 1080x1920 image draws at 337.5x600 centered (left 51.25).
+  Object.assign(get('cover-image'), {
+    rect: {left: 20, top: 100, width: 400, height: 600},
+    naturalWidth: 1080,
+    naturalHeight: 1920,
+  });
+
+  const body = new Node('body');
+  const posted = [];
+  const state = {
+    comments: [
+      {id: 'c1', kind: 'fix', target: null, text: 'Bigger title', start_frame: 0, end_frame: null,
+        start_s: 0, end_s: null, pin: {x: 0.4, y: 0.3, frame: 0, time_s: 0}},
+      {id: 'c2', kind: 'keep', target: null, text: 'General note', start_frame: 0, end_frame: null,
+        start_s: 0, end_s: null},
+      {id: 'c3', kind: 'fix', target: null, text: 'Handled note', start_frame: 0, end_frame: null,
+        start_s: 0, end_s: null, pin: {x: 0.5, y: 0.5, frame: 0, time_s: 0},
+        done: {at: '2026-12-10T10:00:00Z', by: 'Editor', note: null}},
+      {id: 'c4', kind: 'fix', target: null, text: 'Move badge left', start_frame: 0, end_frame: null,
+        start_s: 0, end_s: null, pin: {x: 0.8, y: 0.2, frame: 0, time_s: 0}},
+    ],
+    decision: {approved: null, scrapped: null, notes_sent: null, previous_approved: false},
+    listItems: [
+      {number: 1, name: 'option.png', cover: true, status: {state: 'approved'}},
+      {number: 2, name: 'option-2.png', cover: true, status: {state: 'approved'}},
+    ],
+  };
+
+  const doc = {
+    title: '',
+    body,
+    getElementById: get,
+    createElement: (tag) => new Node(tag),
+    addEventListener() {},
+    querySelector: () => new Node(),
+    querySelectorAll: () => [],
+  };
+  const context = vm.createContext({
+    ...timeline,
+    URL,
+    URLSearchParams,
+    Element: Node,
+    location: new URL('http://review.test/v/1/?t=cover-token#list=abcdefghijklmnopqrstuvwxyz_-12'),
+    history: {replaceState() {}},
+    document: doc,
+    window: {addEventListener() {}},
+    setInterval() {},
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    fetch: async (route, options = {}) => {
+      if (route === '../../api/list') {
+        return {ok: true, status: 200, json: async () => ({videos: state.listItems, list: '?t=list'})};
+      }
+      if (options.method === 'POST' && route.startsWith('api/comments')) {
+        const bodyData = JSON.parse(options.body);
+        posted.push(bodyData);
+        const created = {
+          id: `c${state.comments.length + 1}`,
+          kind: bodyData.kind,
+          target: bodyData.target ?? null,
+          text: bodyData.text,
+          start_frame: bodyData.start_frame ?? null,
+          end_frame: null,
+          start_s: bodyData.start_s ?? 0,
+          end_s: null,
+          ...(bodyData.pin ? {pin: {...bodyData.pin, time_s: 0}} : {}),
+        };
+        state.comments.push(created);
+        return {ok: true, status: 201, json: async () => created};
+      }
+      if (options.method === 'POST' && route === 'api/approve') {
+        state.decision = {...state.decision, approved: {reviewer: 'Cat'}};
+        return {ok: true, status: 200, json: async () => ({decision: state.decision})};
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          cover: {mockups: [{label: 'Feed 1', url: 'api/cover-mockup?view=feed-1'}]},
+          media: {name: 'option.png', sha256: 'cover-sha', duration_s: 0.04, cfr: true, fps: '25/1'},
+          comments: state.comments,
+          previous: null,
+          text: 'Feedback on option.png (cover)\n',
+          decision: state.decision,
+        }),
+      };
+    },
+  });
+  const runnable = appSource
+    .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
+    .replace(/start\(\);\s*$/u, 'globalThis.page = {start, submitCompose, openNextVideo};');
+  vm.runInContext(runnable, context);
+  await context.page.start();
+
+  // Phone frame + no video/speed/frame controls visible state.
+  assert.equal(body.classList.contains('cover-review'), true);
+  assert.equal(get('cover-frame').hidden, false);
+  assert.equal(get('cover-image').hidden, false);
+  assert.equal(get('cover-image').alt, 'Cover: option.png');
+  for (const id of [
+    'video', 'play-pause', 'playback-speed', 'previous-frame', 'next-frame',
+    'mark-start', 'mark-end', 'scrubber', 'time-readout', 'shortcut-hint', 'compose-time',
+  ]) {
+    assert.equal(get(id).hidden, true, `${id} should be hidden in cover mode`);
+  }
+
+  // Cover wording everywhere.
+  assert.equal(get('review-heading').hidden, false);
+  assert.equal(get('review-heading').textContent, 'Review this cover');
+  assert.match(doc.title, /Review this cover/);
+  assert.match(doc.title, /option\.png/);
+  assert.equal(get('media-name').textContent, 'option.png');
+  assert.equal(get('media-facts').textContent, 'Cover');
+  assert.equal(get('file-approve').textContent, 'Approve this cover');
+  assert.equal(get('file-scrap').textContent, 'Scrap this cover');
+  assert.equal(get('file-undo').textContent, 'Undo cover approval');
+  assert.equal(get('file-unscrap').textContent, 'Undo cover scrap');
+  assert.equal(get('all-videos').textContent, 'Back to list');
+  assert.equal(get('compose-pin-text').textContent, 'Tap the cover to pin a spot (optional).');
+  assert.match(css, /\.cover-frame\s*\{[^}]*aspect-ratio:\s*9\s*\/\s*16/u);
+  assert.doesNotMatch(css, /\.cover-review\s+\.compose-pin/u);
+
+  // Numbered markers render for open pinned notes only (1 and 2; done c3 and general c2 skipped).
+  const markers = get('cover-pins').children;
+  assert.equal(get('cover-pins').hidden, false);
+  assert.equal(markers.length, 2);
+  assert.deepEqual(markers.map((node) => node.textContent), ['1', '2']);
+  assert.deepEqual(markers.map((node) => node['aria-label']), ['Note 1 pin', 'Note 2 pin']);
+  assert.equal(markers[0].dataset.commentId, 'c1');
+  assert.equal(markers[1].dataset.commentId, 'c4');
+  // Marker 1 sits at x=0.4, y=0.3 inside pictureRect (left=51.25, top=100, w=337.5, h=600) relative to wrap (20, 100).
+  assert.equal(markers[0].style.values['--pin-left'], `${(51.25 + 0.4 * 337.5) - 20}px`);
+  assert.equal(markers[0].style.values['--pin-top'], `${(100 + 0.3 * 600) - 100}px`);
+
+  // Comment rows show matching pin numbers or General, and never 0:00.0.
+  const rows = get('comment-list').children;
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map((row) => row.children[0].children[0].textContent), ['1', 'General', '2']);
+  assert.equal(rows.some((row) => row.children[0].children[0].textContent.includes('0:00.0')), false);
+
+  // Clicking marker 2 selects its comment row.
+  await markers[1].emit('click');
+  assert.equal(get('comment-list').children[2].className.includes('selected'), true);
+  assert.equal(get('cover-pins').children[1]['aria-pressed'], 'true');
+
+  // Tapping outside the picture rect (in pillarbox bar at clientX=25) does not open compose.
+  await get('cover-image').emit('click', {clientX: 25, clientY: 300});
+  assert.equal(get('compose').hidden, true);
+
+  // Tapping inside the cover image opens compose with a pin at that spot and draft number 3.
+  const tapX = 51.25 + 0.4 * 337.5;
+  const tapY = 100 + 0.3 * 600;
+  await get('cover-image').emit('click', {clientX: tapX, clientY: tapY});
+  assert.equal(get('compose').hidden, false);
+  assert.equal(get('compose-pin-text').textContent, 'Pinned 40% across, 30% down');
+  assert.equal(get('compose-pin-remove').hidden, false);
+  assert.equal(get('pin-layer').hidden, false);
+  assert.equal(get('pin-marker').textContent, '3');
+  assert.equal(get('pin-marker').classList.contains('cover-pin-draft'), true);
+
+  // Remove pin clears the draft pin and restores the cover hint.
+  await get('compose-pin-remove').emit('click');
+  assert.equal(get('compose-pin-remove').hidden, true);
+  assert.equal(get('compose-pin-text').textContent, 'Tap the cover to pin a spot (optional).');
+  assert.equal(get('pin-layer').hidden, true);
+
+  // Tapping the cover again places a new draft pin and saving sends frame 0 pin body.
+  await get('cover-image').emit('click', {clientX: tapX, clientY: tapY});
+  get('compose-text').value = 'Tighter crop';
+  await context.page.submitCompose();
+  assert.equal(posted.length, 1);
+  assert.deepEqual(posted[0], {
+    kind: 'fix',
+    target: null,
+    text: 'Tighter crop',
+    start_frame: 0,
+    pin: {x: 0.4, y: 0.3, frame: 0},
+  });
+  assert.equal(get('cover-pins').children.length, 3);
+  assert.deepEqual(get('cover-pins').children.map((node) => node.textContent), ['1', '2', '3']);
+
+  // Pressing Comment and saving without a pin stores a general note with no pin field.
+  await get('new-comment').emit('click');
+  assert.equal(get('compose').hidden, false);
+  assert.equal(get('pin-layer').hidden, true);
+  get('compose-text').value = 'Overall brighter';
+  await context.page.submitCompose();
+  assert.equal(posted.length, 2);
+  assert.deepEqual(posted[1], {
+    kind: 'fix',
+    target: null,
+    text: 'Overall brighter',
+    start_frame: 0,
+  });
+  assert.equal(get('cover-pins').children.length, 3);
+
+  // Image load repositions markers from the updated image bounding box.
+  get('cover-image').rect = {left: 20, top: 100, width: 400, height: 800};
+  await get('cover-image').emit('load');
+  const resized = timeline.pictureRect(get('cover-image').rect, 1080, 1920);
+  assert.equal(get('cover-pins').children[0].style.values['--pin-top'],
+    `${resized.top + 0.3 * resized.height - 100}px`);
+
+  // Cover decision and next-item text use cover-accurate wording.
+  await get('file-approve').emit('click');
+  assert.equal(get('file-decision-status').textContent,
+    'Cover approved by Cat. Every cover has a decision. Opening the list…');
+  state.listItems = [
+    {number: 1, name: 'clip.mp4', cover: false, status: {state: 'approved'}},
+    {number: 2, name: 'option.png', cover: true, status: {state: 'approved'}},
+  ];
+  await context.page.openNextVideo();
+  assert.equal(get('file-decision-status').textContent,
+    'Cover approved by Cat. Every video and cover has a decision. Opening the list…');
+});
+
+test('coverPinNumbers, fileDecisionText and allDecidedText helpers handle covers, videos and mixed lists', () => {
+  const numbered = timeline.coverPinNumbers([
+    {id: 'c2', start_frame: 0, end_frame: null, pin: {x: 0.2, y: 0.3}},
+    {id: 'c1', start_frame: 0, end_frame: null, pin: {x: 0.1, y: 0.1}},
+    {id: 'c3', start_frame: 0, end_frame: null},
+    {id: 'c4', start_frame: 0, end_frame: null, pin: {x: 0.8, y: 0.8}, done: {by: 'Alex'}},
+  ]);
+  assert.deepEqual([...numbered.entries()], [['c1', 1], ['c2', 2]]);
+  assert.equal(timeline.fileDecisionText({approved: {reviewer: 'Cat'}}, true), 'Cover approved by Cat.');
+  assert.equal(timeline.fileDecisionText({scrapped: {reviewer: null}}, true),
+    "Cover scrapped. It won't be posted.");
+  assert.equal(timeline.fileDecisionText({previous_approved: true}, true),
+    'An earlier version of this cover was approved. This cover is not approved yet.');
+  assert.equal(timeline.allDecidedText([{cover: true}]), 'Every cover has a decision.');
+  assert.equal(timeline.allDecidedText([{cover: false}]), 'Every video has a decision.');
+  assert.equal(timeline.allDecidedText([{cover: false}, {cover: true}]),
+    'Every video and cover has a decision.');
+});

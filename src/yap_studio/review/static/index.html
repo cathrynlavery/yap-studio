@@ -21,6 +21,7 @@
   <div class="shell">
     <header class="header">
       <div class="heading">
+        <p id="review-heading" class="eyebrow" hidden>Review this cover</p>
         <h1 id="media-name">Loading review…</h1>
         <p id="media-facts" class="muted"></p>
         <p id="version-note" class="version-note" hidden></p>
@@ -64,10 +65,13 @@
 
     <main class="workspace">
       <div id="players" class="players">
-      <section class="player-panel" aria-label="Video player">
+      <section id="player-panel" class="player-panel" aria-label="Video player">
         <div class="video-wrap">
           <video id="video" playsinline preload="auto" aria-label="Review video"></video>
-          <img id="cover-image" alt="Cover under review" hidden>
+          <div id="cover-frame" class="cover-frame" hidden>
+            <img id="cover-image" alt="Cover under review" hidden>
+          </div>
+          <div id="cover-pins" class="cover-pins" hidden></div>
           <div id="pin-layer" class="pin-layer" hidden>
             <button id="pin-marker" class="pin-marker" type="button" aria-label="Pinned spot. Drag or use the arrow keys to move it."></button>
           </div>

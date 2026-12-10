@@ -8,13 +8,18 @@ function fromVideoNumber(hash) {
   return value && /^[1-9][0-9]*$/.test(value) ? Number(value) : null;
 }
 
+function listItems() {
+  return [...document.querySelectorAll('.review-list li, .cover-grid li')]
+    .filter((item) => !item.classList?.contains('review-cover-group'));
+}
+
 function highlightReturnedRow() {
   const number = fromVideoNumber(location.hash);
   if (number === null) return null;
   // Keep the return marker out of a link copied from the address bar.
   try { history.replaceState(null, '', location.pathname + location.search); } catch { /* Best effort. */ }
   const prefix = `v/${number}/`;
-  const row = [...document.querySelectorAll('.review-list li, .cover-grid li')].find((item) => {
+  const row = listItems().find((item) => {
     const link = item.querySelector('a');
     const href = link?.getAttribute ? (link.getAttribute('href') ?? '') : (link?.href ?? '');
     return href.startsWith(prefix);
@@ -52,7 +57,7 @@ async function getJson(url, token) {
 }
 
 function rows() {
-  return [...document.querySelectorAll('.review-list li, .cover-grid li')].map((row) => {
+  return listItems().map((row) => {
     let label = row.querySelector('.offline-state');
     if (!label) {
       label = document.createElement('span');
