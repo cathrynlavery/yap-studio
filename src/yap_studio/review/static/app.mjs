@@ -80,6 +80,8 @@ const el = {
   matchMoment: $('match-moment'), matchReverse: $('match-reverse'),
   mapStatus: $('map-status'), mapCandidates: $('map-candidates'),
   earlierThreads: $('earlier-threads'), threadList: $('thread-list'),
+  threadDoneToggle: $('thread-done-toggle'), threadDoneList: $('thread-done-list'),
+  threadEmpty: $('thread-empty'),
   sendBar: $('send-bar'), draftCount: $('draft-count'), sendNotes: $('send-notes'),
   roundList: $('round-list'), homeLink: $('home-link'), sendNext: $('send-next'),
   versionNote: $('version-note'),
@@ -184,6 +186,7 @@ let openingReplyEvidence = false;
 let replyEvidenceTime = null;
 const showDoneKey = `yap-review-show-done:${location.pathname}`;
 let showDone = false;
+let showHandledThreads = false;
 const emptyText = el.empty.textContent;
 const openComments = () => (review?.comments ?? []).filter((item) => !item.done);
 const mediaChangedMessage = () => `This video changed after the page opened. Ask ${agentName()} to open the review again to see the new one.`;
@@ -1273,7 +1276,8 @@ function replyNavigationBlocked(queueable = false) {
 function updateReplyEvidenceButtons() {
   if (!review?.series?.threads?.length) return;
   const disabled = replyNavigationBlocked();
-  for (const button of el.threadList.querySelectorAll('.reply-evidence')) {
+  for (const button of [...el.threadList.querySelectorAll('.reply-evidence'),
+    ...el.threadDoneList.querySelectorAll('.reply-evidence')]) {
     button.disabled = disabled;
   }
 }
@@ -1335,12 +1339,22 @@ async function openReplyEvidence(thread) {
 
 function renderThreads() {
   const threads = review.series?.threads ?? [];
+  const active = threads.filter((thread) => !thread.done);
+  const handled = threads.filter((thread) => thread.done);
   el.earlierThreads.hidden = threads.length === 0;
+  el.threadEmpty.hidden = threads.length === 0 || active.length > 0;
+  el.threadEmpty.textContent = 'All earlier notes handled.';
+  el.threadDoneToggle.hidden = handled.length === 0;
+  el.threadDoneToggle.textContent = `${showHandledThreads ? 'Hide' : 'Show'} ${handled.length} handled`;
+  el.threadDoneToggle.setAttribute('aria-expanded', String(showHandledThreads));
+  el.threadDoneList.hidden = !showHandledThreads || handled.length === 0;
   el.threadList.replaceChildren();
-  for (const thread of threads) {
+  el.threadDoneList.replaceChildren();
+  for (const thread of [...active, ...handled]) {
     const facts = seriesVersion(thread.version);
     const rate = facts.cfr ? parseFps(facts.fps) : null;
     const row = document.createElement('li');
+    if (thread.done) row.className = 'done';
     const button = makeButton('', 'thread-row', () => openThread(thread));
     const fields = [
       ['timestamp', `v${thread.version} · ${spanText(thread, rate)}`],
@@ -1385,7 +1399,13 @@ function renderThreads() {
       row.append(block);
     }
     appendQuestions(row, thread.version, thread.id);
-    el.threadList.append(row);
+    if (thread.done) {
+      const done = document.createElement('p');
+      done.className = 'send-state done';
+      done.textContent = doneText(thread.done);
+      row.append(done);
+    }
+    (thread.done ? el.threadDoneList : el.threadList).append(row);
   }
 }
 
@@ -3154,6 +3174,10 @@ function wireEvents() {
     try { sessionStorage.setItem(showDoneKey, showDone ? '1' : '0'); } catch { /* Kept for this view. */ }
     renderComments();
     renderMarkers();
+  });
+  el.threadDoneToggle.addEventListener('click', () => {
+    showHandledThreads = !showHandledThreads;
+    renderThreads();
   });
   el.videoMap.setAttribute('data-expanded', 'false');
   el.videoMapToggle.setAttribute('aria-expanded', 'false');

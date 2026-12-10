@@ -553,7 +553,7 @@ test('change text summarizes all measured differences and omits absent changes',
 });
 
 async function replyPage({initial = 3, variable = false, oldVariable = false,
-  questions = [], comments = []} = {}) {
+  questions = [], comments = [], threads = null} = {}) {
   const scrolls = [];
   class Node {
     constructor(tag = 'div') {
@@ -633,7 +633,7 @@ async function replyPage({initial = 3, variable = false, oldVariable = false,
       return {ok: true, status: 200, json: async () => ({
         media: {...facts, name: `sample-v${number}.mp4`, sha256: `hash${number}`},
         comments, previous: null, text: '', series: {current: number, newest: 3,
-          current_version: 3, versions, threads: [thread,
+          current_version: 3, versions, threads: threads ?? [thread,
             {...thread, id: 'c2', reply: {...thread.reply, evidence: {frames: [4, 8]}}},
             {...thread, id: 'c3', state: 'open', reply: null}], rounds: [], questions},
       })};
@@ -642,10 +642,64 @@ async function replyPage({initial = 3, variable = false, oldVariable = false,
   const source = readFileSync(new URL('../../src/yap_studio/review/static/app.mjs', import.meta.url), 'utf8');
   vm.runInContext(source.replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/, '')
     .replace(/start\(\);\s*$/,
-      'globalThis.page = {start, openReplyEvidence, renderThreads, setOffline, saveTasteDecision};'), context);
+      'globalThis.page = {start, loadReview, openReplyEvidence, renderThreads, setOffline, saveTasteDecision};'), context);
   await context.page.start();
   return {page: context.page, context, element, thread, requests, main, timers, scrolls};
 }
+
+test('page folds handled earlier notes while keeping open and clarification notes visible', async () => {
+  const base = {version: 1, kind: 'fix', target: 'caption',
+    start_frame: 60, end_frame: null, start_s: 2, end_s: null};
+  const threads = [
+    {...base, id: 'c1', text: 'Handled note', state: 'changed', reply: evidenceReply(),
+      done: {at: '2026-12-10T10:00:00Z', by: 'editor', note: 'fixed in v2'}},
+    {...base, id: 'c2', text: 'Open note', state: 'open', reply: null},
+    {...base, id: 'c3', text: 'Clarification note', state: 'needs_clarification',
+      reply: {...evidenceReply(), status: 'needs_clarification'}},
+  ];
+  const {page, context, element} = await replyPage({threads});
+  const toggle = element('thread-done-toggle');
+  const handled = element('thread-done-list');
+  assert.deepEqual(element('thread-list').querySelectorAll('.thread-text')
+    .map((node) => node.textContent), ['Open note', 'Clarification note']);
+  assert.equal(element('thread-empty').hidden, true);
+  assert.equal(element('earlier-threads').hidden, false);
+  assert.equal(toggle.hidden, false);
+  assert.equal(toggle.textContent, 'Show 1 handled');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'false');
+  assert.equal(handled.hidden, true);
+
+  await toggle.emit('click');
+  assert.equal(handled.hidden, false);
+  assert.equal(handled.children[0].className, 'done');
+  assert.equal(handled.querySelector('.thread-text').textContent, 'Handled note');
+  assert.equal(handled.querySelector('.send-state').textContent, 'Done by editor: fixed in v2');
+  assert.equal(toggle.textContent, 'Hide 1 handled');
+  assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+  await toggle.emit('click');
+  assert.equal(handled.hidden, true);
+  assert.equal(toggle.textContent, 'Show 1 handled');
+
+  // Evidence controls in both lists follow the page's navigation lock.
+  vm.runInContext('switchingVersion = true; updateReplyEvidenceButtons();', context);
+  assert.equal(handled.querySelector('.reply-evidence').disabled, true);
+  assert.equal(element('thread-list').querySelector('.reply-evidence').disabled, true);
+  vm.runInContext('switchingVersion = false; updateReplyEvidenceButtons();', context);
+  assert.equal(handled.querySelector('.reply-evidence').disabled, false);
+  assert.equal(element('thread-list').querySelector('.reply-evidence').disabled, false);
+
+  threads.splice(1);
+  await page.loadReview();
+  assert.equal(element('thread-list').children.length, 0);
+  assert.equal(element('thread-empty').hidden, false);
+  assert.equal(element('thread-empty').textContent, 'All earlier notes handled.');
+  assert.equal(element('earlier-threads').hidden, false);
+  threads.length = 0;
+  await page.loadReview();
+  assert.equal(element('earlier-threads').hidden, true);
+  assert.equal(toggle.hidden, true);
+  assert.equal(handled.hidden, true);
+});
 
 test('reply blocks are siblings of comment buttons and evidence taps seek both own timelines', async () => {
   const {element, requests, thread, main, timers, scrolls} = await replyPage();

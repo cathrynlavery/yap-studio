@@ -220,6 +220,28 @@ def test_threads_done_notes_keep_only_resolved_history(tmp_path: Path) -> None:
     ]
 
 
+def test_thread_dict_preserves_done_metadata_only_for_handled_notes(tmp_path: Path) -> None:
+    store = ReviewStore(tmp_path, now=lambda: NOW)
+    series = store.open_series(ENTRIES)
+    changed = _comment(store, 1)
+    unanswered = _comment(store, 1, frame=2)
+    clarification = _comment(store, 1, frame=8)
+    _reply(store, comment_id=changed.id)
+    _reply(store, comment_id=clarification.id, status="needs_clarification", text="Which card?")
+    store.set_comment_done(ENTRIES[0].sha256, changed.id,
+                           {"by": "editor", "note": "fixed in v2"})
+
+    threads = store.threads(series.id, 3)
+    assert [(item.comment.id, item.state) for item in threads] == [
+        (changed.id, "changed"), (unanswered.id, "open"),
+        (clarification.id, "needs_clarification"),
+    ]
+    assert thread_to_dict(threads[0])["done"] == {
+        "at": "2026-10-05T22:00:00Z", "by": "editor", "note": "fixed in v2",
+    }
+    assert all("done" not in thread_to_dict(thread) for thread in threads[1:])
+
+
 @pytest.mark.parametrize("state", ["open", *REPLY_STATUSES])
 def test_resolution_states(state: str) -> None:
     assert is_resolved(state) == (state in ("changed", "kept", "declined"))
