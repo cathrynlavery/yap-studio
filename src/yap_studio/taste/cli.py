@@ -164,7 +164,11 @@ def _run(args: argparse.Namespace) -> int:
                 f"{sum(r['status'] == 'approved' for r in rules)} approved, "
                 f"{sum(p['status'] == 'proposed' for p in pending)} proposed"
             )
-            lines = [summary, *(_line(item, show_status=True) for item in (*rules, *pending))]
+            # A scoped view is what an agent reads before a job, so it includes each context.
+            lines = [summary, *(
+                _line(item, show_status=True)
+                + (f"\n    {item['context']}" if args.scope and item["context"] else "")
+                for item in (*rules, *pending))]
             if args.all:
                 for entry in taste.history:
                     line = (

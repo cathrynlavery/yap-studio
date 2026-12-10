@@ -27,12 +27,12 @@ async function getJson(url, token) {
 }
 
 function rows() {
-  return [...document.querySelectorAll('.review-list li')].map((row) => {
+  return [...document.querySelectorAll('.review-list li, .cover-grid li')].map((row) => {
     let label = row.querySelector('.offline-state');
     if (!label) {
       label = document.createElement('span');
       label.className = 'offline-state muted';
-      row.querySelector('.review-details')?.append(label);
+      (row.querySelector('.review-details') ?? row.querySelector('a'))?.append(label);
     }
     return {page: row.querySelector('a').href.split('#')[0],
       show: (text) => { label.textContent = text; }};

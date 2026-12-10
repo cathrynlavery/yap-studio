@@ -25,6 +25,22 @@ tap the one-line Video map summary to open or close the lanes.
 Uncertain joins appear under Flagged by the checks as “Listen to this join”; tap Listen to hear about 1.5 seconds on each side.
 Joins whose source edges no longer meet in the reviewed version are left out.
 
+## Reviewing covers
+
+Open cover images with `yap-studio review option.png` (PNG, JPG, JPEG or WebP).
+You can pass covers alongside edits. The list groups covers by folder in a portrait grid;
+Start reviewing opens an undecided video first, then an undecided cover.
+
+For `option.png`, name feed mockups `option-feed-1.png`, `option-feed-2.png`,
+`option-feed-3.png` and `option-grid.png`. PNG, JPG and JPEG mockups work. Put them in
+`feed-mockups/` beside the cover, or directly beside it; `feed-mockups/` takes priority.
+The **In your feed** strip opens each mockup full size in a new tab.
+
+Approve, scrap or send notes just as you would for an edit. Cover notes have no time range.
+These decisions become pending covers taste proposals. Review them with
+`yap-studio taste show --scope covers`, accept a rule with `yap-studio taste approve ID`,
+then check future options with `yap-studio taste check-covers IMAGE...`.
+
 ## Several videos
 
 Pass several files or a directory to review them on one server:

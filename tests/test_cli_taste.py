@@ -696,6 +696,7 @@ def test_show_covers_scope_filters_rules_and_proposals(capsys, json_output) -> N
         assert "(cover check: no_coral_text)" in captured.out
         assert "(From what you said on 2026-12-09)" in captured.out
         assert "(From your review: scrapped)" in captured.out
+        assert "\n    Scrapped in review. File: cover.png" in captured.out
 
 
 @pytest.mark.parametrize("json_output", [False, True])

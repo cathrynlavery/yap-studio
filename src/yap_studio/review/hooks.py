@@ -24,6 +24,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.paths import atomic_write_text
 from yap_studio.review.store import ReviewStore, data_dir
+from yap_studio.taste.covers import is_cover
 
 _FILE = re.compile(r"([0-9a-f]{64})\.json")
 _BACKOFF = (15, 30, 60, 120)
@@ -218,6 +219,7 @@ class _Watcher:
                     "schema": "yap-studio/decision-event@1", "id": f"{sha}:{kind}:{at}",
                     "sha": sha, "title": Path(name).stem if name else sha[:12], "decision": kind,
                     "path": name, "at": at, "reviewer": decision.get("reviewer"),
+                    "media": "cover" if name and is_cover(name) else "video",
                     "fixes": sum(ref["kind"] == "fix" for ref in decision["comments"])
                     if kind == "notes" else None,
                 })

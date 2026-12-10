@@ -66,11 +66,17 @@
       <section class="player-panel" aria-label="Video player">
         <div class="video-wrap">
           <video id="video" playsinline preload="auto" aria-label="Review video"></video>
+          <img id="cover-image" alt="Cover under review" hidden>
           <div id="pin-layer" class="pin-layer" hidden>
             <button id="pin-marker" class="pin-marker" type="button" aria-label="Pinned spot. Drag or use the arrow keys to move it."></button>
           </div>
           <div id="codec-error" class="codec-error" role="status" aria-live="polite" hidden><span id="player-message"></span> <button id="player-retry" type="button">Retry</button></div>
         </div>
+
+        <section id="cover-feed" class="cover-feed" aria-labelledby="cover-feed-heading" hidden>
+          <h2 id="cover-feed-heading">In your feed</h2>
+          <div id="cover-mockups" class="cover-mockups"></div>
+        </section>
 
         <div class="review-axis">
         <div id="scrubber" class="scrubber" role="slider" tabindex="0" aria-label="Video position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
