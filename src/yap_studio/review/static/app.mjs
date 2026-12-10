@@ -33,6 +33,7 @@ const el = {
   textHook: $('text-hook-panel'),
   name: $('media-name'), facts: $('media-facts'), status: $('status'),
   video: $('video'), codecError: $('codec-error'), scrubber: $('scrubber'),
+  coverImage: $('cover-image'), coverFeed: $('cover-feed'), coverMockups: $('cover-mockups'),
   playerMessage: $('player-message'), playerRetry: $('player-retry'),
   offlinePlayer: $('offline-player'), offlinePlayerMessage: $('offline-player-message'),
   offlinePlayerRetry: $('offline-player-retry'),
@@ -317,6 +318,7 @@ function retryPlayer(automatic = false) {
 }
 
 async function recoverPlayer(reason) {
+  if (review?.cover) return;
   if (approvedVersion !== null || playerRecoveryPending) return;
   playerRecoveryPending = true;
   if (reason === 'error') clearPlayerDeadlines();
@@ -443,7 +445,7 @@ function clearSelection() {
 }
 
 function markSelection(edge) {
-  if (!review || cutBusy) return;
+  if (!review || review.cover || cutBusy) return;
   cutError = '';
   canonicalizeSelection();
   selection ||= {};
@@ -619,13 +621,14 @@ function seekTime(time) {
 
 function seekComment(comment) {
   selectedId = comment.id;
+  if (review?.cover) { renderComments(); return; }
   if (fps && comment.start_frame !== null) seekFrame(comment.pin?.frame ?? comment.start_frame);
   else seekTime(comment.pin?.time_s ?? comment.start_s);
   renderComments();
 }
 
 function pinMode() {
-  return Boolean(review && !replyNavigationBlocked(true) && !activeWrites && !cutBusy
+  return Boolean(review && !review.cover && !replyNavigationBlocked(true) && !activeWrites && !cutBusy
     && (editState || !el.compose.hidden));
 }
 
@@ -858,6 +861,7 @@ function checkRangeStop(time) {
 }
 
 function stepFrame(direction) {
+  if (review?.cover) return;
   if (!el.video.paused) {
     el.video.pause();
   }
@@ -866,6 +870,7 @@ function stepFrame(direction) {
 }
 
 function togglePlayback() {
+  if (review?.cover) return;
   rangePlayback = null;
   if (el.video.paused) {
     el.video.play().catch((error) => showStatus(errorMessage(error)));
@@ -941,6 +946,7 @@ function renderHeader() {
   const facts = [length === null ? 'Unknown length' : secondsText(length)];
   if (review.series?.project) facts.unshift(`Version ${selectedVersion}`);
   el.facts.textContent = facts.join(' · ');
+  if (review.cover) el.facts.textContent = 'Cover';
   const note = review.series?.project ? seriesVersion(selectedVersion)?.note : null;
   if (el.versionNote) {
     el.versionNote.hidden = !note;
@@ -1993,6 +1999,7 @@ function renderDecision() {
     || draftOpen();
   el.fileApprove.hidden = approved || scrapped;
   el.fileApprove.disabled = blocked;
+  if (review.cover) el.fileApprove.textContent = 'Approve this cover';
   el.fileScrap.hidden = scrapped;
   el.fileScrap.disabled = blocked;
   el.fileUndo.hidden = !approved;
@@ -2541,6 +2548,40 @@ function renderComments() {
   renderDecision();
 }
 
+function renderCover() {
+  document.body?.classList.add('cover-review');
+  el.video.hidden = true;
+  el.coverImage.hidden = false;
+  el.coverImage.src = versionUrl('media', selectedVersion, token);
+  el.coverImage.alt = `Cover: ${review.media.name}`;
+  el.coverFeed.hidden = review.cover.mockups.length === 0;
+  el.coverMockups.replaceChildren();
+  for (const mockup of review.cover.mockups) {
+    const link = document.createElement('a');
+    link.href = versionUrl(mockup.url, selectedVersion, token);
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.setAttribute('aria-label', `${mockup.label}, open full size`);
+    const image = document.createElement('img');
+    image.src = link.href;
+    image.alt = mockup.label;
+    image.loading = 'lazy';
+    const label = document.createElement('span');
+    label.textContent = mockup.label;
+    link.append(image, label);
+    el.coverMockups.append(link);
+  }
+}
+
+function leaveCover() {
+  document.body?.classList.remove('cover-review');
+  el.video.hidden = false;
+  el.coverImage.hidden = true;
+  el.coverImage.removeAttribute('src');
+  el.coverFeed.hidden = true;
+  el.coverMockups.replaceChildren();
+}
+
 function renderReview(fresh, preserveStatus = false) {
   const freshFps = fresh.media.cfr ? parseFps(fresh.media.fps) : null;
   if (fresh.media.cfr && !freshFps) throw new Error('The video frame rate could not be read.');
@@ -2573,8 +2614,14 @@ function renderReview(fresh, preserveStatus = false) {
     el.compose.hidden = true;
     el.composeText.value = '';
     displayedTime = 0;
-    beginPlayerLoad();
-    el.video.src = versionUrl('media', selectedVersion, token);
+    if (fresh.cover) {
+      clearPlayerDeadlines();
+      renderCover();
+    } else {
+      leaveCover();
+      beginPlayerLoad();
+      el.video.src = versionUrl('media', selectedVersion, token);
+    }
   }
   if (!preserveStatus || fresh.media_changed) showStatus('');
   renderHeader();
@@ -2908,7 +2955,8 @@ async function submitCompose() {
     return;
   }
   const marked = completeSelection();
-  if (fps) Object.assign(fields, marked ?? {start_frame: currentFrame()});
+  if (review.cover) Object.assign(fields, fps ? {start_frame: 0} : {start_s: 0});
+  else if (fps) Object.assign(fields, marked ?? {start_frame: currentFrame()});
   else Object.assign(fields, marked ?? {start_s: displayedTime});
   if (composePin) {
     if (!pinInSpan(fields, fps, fps ? currentFrame() : null, displayedTime)) {

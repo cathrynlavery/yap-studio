@@ -46,6 +46,9 @@ export function offlineUrls(prefix, token, review) {
       data.push(versionUrl(`${prefix}api/${name}`, current));
     }
   }
+  for (const mockup of review.cover?.mockups ?? []) {
+    data.push(versionUrl(prefix + mockup.url, current, token));
+  }
   return {data, media: versionUrl(`${prefix}media`, current, token)};
 }
 

@@ -110,7 +110,7 @@ def test_cli_delivers_full_approval_once_and_shows_counts(tmp_path, command, cap
         "event": {
             "schema": "yap-studio/decision-event@1", "id": f"{SHA}:approved:{APPROVED}",
             "sha": SHA, "title": "Newest Cut é", "decision": "approved", "path": newest,
-            "at": APPROVED, "reviewer": "Lee", "fixes": None,
+            "at": APPROVED, "reviewer": "Lee", "fixes": None, "media": "video",
         },
         "env": {"YAP_DECISION": "approved", "YAP_SHA": SHA, "YAP_TITLE": "Newest Cut é",
                 "YAP_PATH": newest, "HOOK_TEST_PARENT": "inherited"},
@@ -128,6 +128,22 @@ def test_cli_delivers_full_approval_once_and_shows_counts(tmp_path, command, cap
     assert f"DELIVERED command approved {SHA[:12]} Newest Cut é" in output.err
 
 
+@pytest.mark.parametrize("suffix", [".png", ".JPG", ".jpeg", ".webp", ".mp4"])
+def test_cover_decision_event_media(tmp_path, command, suffix):
+    hooks.watch(tmp_path, once=True)
+    name = str(tmp_path / f"option{suffix}")
+    _write(tmp_path / "media-index.json", {
+        "schema": "yap-studio/media-index@1",
+        "entries": {name: {"sha256": SHA, "mtime_ns": 1}},
+    })
+    _decision(tmp_path, approved=APPROVED, notes=True)
+    hooks.watch(tmp_path, once=True)
+    calls = _calls(tmp_path)
+    assert len(calls) == 2
+    assert all(call["event"]["media"] == ("video" if suffix == ".mp4" else "cover")
+               for call in calls)
+
+
 def test_notes_count_fixes_and_use_fallback_title(tmp_path, command):
     hooks.watch(tmp_path, once=True)
     _decision(tmp_path, notes=True)
@@ -136,7 +152,7 @@ def test_notes_count_fixes_and_use_fallback_title(tmp_path, command):
     assert call["event"] == {
         "schema": "yap-studio/decision-event@1", "id": f"{SHA}:notes:{LATER}",
         "sha": SHA, "title": SHA[:12], "decision": "notes", "path": None, "at": LATER,
-        "reviewer": None, "fixes": 2,
+        "reviewer": None, "fixes": 2, "media": "video",
     }
     assert call["env"]["YAP_PATH"] == ""
 

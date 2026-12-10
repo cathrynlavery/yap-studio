@@ -2943,3 +2943,254 @@ def test_handle_error_hides_disconnects_only(
     except RuntimeError:
         server._http.handle_error(None, ("127.0.0.1", 0))
     assert "RuntimeError: unexpected failure" in capsys.readouterr().err
+
+
+@pytest.fixture
+def cover_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ReviewServer:
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+    monkeypatch.setattr(server_module, "_QuietThreadingHTTPServer",
+                        lambda *_args: SimpleNamespace(server_port=0, server_close=lambda: None))
+    cover = tmp_path / "episode" / "covers" / "option.png"
+    cover.parent.mkdir(parents=True)
+    ffmpeg.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=108x192",
+                "-frames:v", "1", str(cover)], timeout_s=30)
+    media = media_module.probe_media(cover)
+    return ReviewServer(media, receipt.sha256_file(cover), None, ReviewStore(tmp_path / "data"),
+                        token="test-token")
+
+
+@pytest.mark.parametrize(("route", "decision"), [("approve", "approved"), ("scrap", "scrapped")])
+def test_cover_decision_records_taste_and_undo_does_not(
+    cover_server: ReviewServer, route: str, decision: str,
+) -> None:
+    from yap_studio.taste.store import proposals_path
+
+    status, _, payload = _in_process_request(cover_server, "POST", f"/api/{route}", {})
+    assert status == 200
+    assert json.loads(payload)["decision"][decision] is not None
+    proposals = json.loads(proposals_path().read_text())["proposals"]
+    assert len(proposals) == 1
+    proposal = proposals[0]
+    assert proposal["scope"] == "covers" and proposal["status"] == "proposed"
+    assert proposal["sentence"].startswith(f"{decision.capitalize()} cover:")
+    assert f"option.png ({cover_server.sha256[:12]})." in proposal["sentence"]
+    assert proposal["sources"] == [{"type": "decision", "decision": decision,
+                                     "media_sha256": cover_server.sha256,
+                                     "media_name": "option.png"}]
+    before = proposals_path().read_bytes()
+    assert _in_process_request(cover_server, "DELETE", f"/api/{route}")[0] == 200
+    assert proposals_path().read_bytes() == before
+
+
+def test_cover_notes_record_each_open_note(cover_server: ReviewServer) -> None:
+    from yap_studio.taste.store import proposals_path
+
+    timing = {"start_frame": 0} if cover_server.media.cfr else {"start_s": 0}
+    for text, kind in (("Larger title", "fix"), ("Keep the crop", "keep"), ("Old note", "fix")):
+        assert _in_process_request(cover_server, "POST", "/api/comments",
+                                   {"text": text, "kind": kind, **timing})[0] == 201
+    assert _in_process_request(cover_server, "PATCH", "/api/comments/c3",
+                               {"done": {"by": "editor"}})[0] == 200
+    assert _in_process_request(cover_server, "POST", "/api/rounds", {})[0] == 200
+    proposals = json.loads(proposals_path().read_text())["proposals"]
+    assert [item["sentence"] for item in proposals] == [
+        "Cover note: Larger title", "Cover note: Keep the crop",
+    ]
+    assert all(item["scope"] == "covers" for item in proposals)
+    assert [item["sources"][0]["comment_id"] for item in proposals] == ["c1", "c2"]
+
+
+def test_video_approval_records_no_cover_taste(cover_server: ReviewServer) -> None:
+    from yap_studio.taste.store import proposals_path
+
+    video = cover_server.media.path.with_suffix(".mp4")
+    video.write_bytes(VIDEO)
+    server = ReviewServer(replace(cover_server.media, path=video, name=video.name),
+                          receipt.sha256_file(video), None, cover_server.store, token="test-token")
+    assert _in_process_request(server, "POST", "/api/approve", {})[0] == 200
+    assert server.store.decision(server.sha256)["approved"] is not None
+    assert not proposals_path().exists()
+    assert json.loads(_in_process_request(server, "GET", "/api/review")[2])["cover"] is None
+    assert _in_process_request(server, "GET", "/api/cover-mockup?view=feed-1")[0] == 404
+
+
+@pytest.mark.parametrize("route", ["approve", "scrap", "rounds"])
+def test_cover_taste_failure_preserves_decision(
+    cover_server: ReviewServer, route: str, monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    def fail(**_kwargs):
+        raise RuntimeError("taste unavailable\ntry later")
+
+    monkeypatch.setattr(server_module, "record_cover_decision", fail)
+    if route == "rounds":
+        timing = {"start_frame": 0} if cover_server.media.cfr else {"start_s": 0}
+        assert _in_process_request(cover_server, "POST", "/api/comments",
+                                   {"text": "Bigger title", **timing})[0] == 201
+    assert _in_process_request(cover_server, "POST", f"/api/{route}", {})[0] == 200
+    key = {"approve": "approved", "scrap": "scrapped", "rounds": "notes_sent"}[route]
+    assert cover_server.store.decision(cover_server.sha256)[key] is not None
+    assert capsys.readouterr().err.splitlines() == [
+        "Could not record cover taste: taste unavailable try later",
+    ]
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_cover_mockups_are_private_and_recomputed(
+    cover_server: ReviewServer, multiple: bool,
+) -> None:
+    cover = cover_server.media.path
+    mockups = cover.parent / "feed-mockups"
+    mockups.mkdir()
+    feed = mockups / "option-feed-1.png"
+    feed.write_bytes(cover.read_bytes())
+    grid = cover.parent / "option-grid.jpg"
+    ffmpeg.run(["ffmpeg", "-v", "error", "-i", str(cover), "-frames:v", "1", str(grid)],
+               timeout_s=30)
+    prefix = ""
+    if multiple:
+        other = cover.parent / "other.png"
+        other.write_bytes(b"other")
+        cover_server.videos += (server_module.ReviewVideo(
+            replace(cover_server.media, path=other), receipt.sha256_file(other),
+            token="other-token",
+        ),)
+        prefix = "/v/1"
+    data = json.loads(_in_process_request(cover_server, "GET", prefix + "/api/review")[2])
+    assert data["cover"] == {"mockups": [
+        {"label": "Feed 1", "url": "api/cover-mockup?view=feed-1"},
+        {"label": "Profile grid", "url": "api/cover-mockup?view=grid"},
+    ]}
+    for view, path, content_type in (("feed-1", feed, "image/png"), ("grid", grid, "image/jpeg")):
+        route = f"{prefix}/api/cover-mockup?view={view}"
+        for token in (None, "wrong", "other-token"):
+            assert _in_process_request(cover_server, "GET", route, token=token)[0] == 403
+        status, headers, payload = _in_process_request(
+            cover_server, "GET", route + "&t=test-token", token=None,
+        )
+        assert status == 200 and headers["Content-Type"] == content_type
+        assert payload == path.read_bytes()
+    for query in ("view=unknown", "view=feed-2", "view=feed-3", "view=", "", "i=0",
+                  "view=feed-1&view=grid", "view=grid&view=grid", "view=grid&view="):
+        status, _, payload = _in_process_request(
+            cover_server, "GET", prefix + "/api/cover-mockup?" + query,
+        )
+        assert status == 404 and json.loads(payload)["error"]["code"] == "not_found"
+    feed.unlink()
+    assert json.loads(_in_process_request(cover_server, "GET", prefix + "/api/review")[2])[
+        "cover"]["mockups"] == [{"label": "Profile grid", "url": "api/cover-mockup?view=grid"}]
+    assert _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=feed-1",
+    )[0] == 404
+    # Removing an earlier view must not change what an existing grid link serves.
+    assert _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=grid",
+    )[2] == grid.read_bytes()
+    # A local link can keep an image extension even when its target has none.
+    local = cover.parent / "local-image"
+    local.write_bytes(cover.read_bytes())
+    feed.symlink_to(local)
+    status, headers, payload = _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=feed-1",
+    )
+    assert status == 200 and headers["Content-Type"] == "image/png"
+    assert payload == local.read_bytes()
+    feed.unlink()
+    with grid.open("wb") as stream:
+        stream.truncate(20 * 1024 * 1024 + 1)
+    assert _in_process_request(
+        cover_server, "GET", prefix + "/api/cover-mockup?view=grid",
+    )[0] == 404
+
+
+def test_cover_media_and_portrait_thumbnail(cover_server: ReviewServer, monkeypatch) -> None:
+    run = ffmpeg.run
+    commands = []
+
+    def capture(args, **kwargs):
+        commands.append(args)
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(ffmpeg, "run", capture)
+    status, headers, payload = _in_process_request(cover_server, "GET", "/api/thumbnail")
+    assert status == 200 and headers["Content-Type"] == "image/jpeg"
+    assert payload.startswith(b"\xff\xd8")
+    command, = commands
+    assert "-ss" not in command  # A seek on a still JPEG yields no frame at all.
+    assert command[command.index("-vf") + 1] == (
+        "scale=180:320:force_original_aspect_ratio=decrease"
+    )
+    status, headers, payload = _in_process_request(cover_server, "GET", "/media")
+    assert status == 200 and headers["Content-Type"] == "image/png"
+    assert payload == cover_server.media.path.read_bytes()
+
+
+def test_cover_list_groups_all_cover_states_and_starts_with_video(
+    cover_server: ReviewServer,
+) -> None:
+    from html.parser import HTMLParser
+
+    class ListParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.current = None
+            self.lists = []
+            self.start = None
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if tag == "ul":
+                self.current = (attrs.get("class"), [])
+                self.lists.append(self.current)
+            if tag == "a" and attrs.get("id") == "start-reviewing":
+                self.start = attrs["href"]
+            elif tag == "a" and self.current:
+                self.current[1].append(attrs["href"])
+
+        def handle_endtag(self, tag):
+            if tag == "ul":
+                self.current = None
+
+    cover = cover_server.videos[0]
+    videos = [cover]
+    for index in range(1, 5):
+        parent = cover.media.path.parent if index != 4 else cover.media.path.parent.parent / "other"
+        parent.mkdir(exist_ok=True)
+        file = parent / f"option-{index}.png"
+        file.write_bytes(str(index).encode())
+        videos.append(server_module.ReviewVideo(replace(cover.media, path=file, name=file.name),
+                                                receipt.sha256_file(file)))
+    movie = cover.media.path.parent.parent / "edit.mp4"
+    movie.write_bytes(VIDEO)
+    videos.append(server_module.ReviewVideo(replace(cover.media, path=movie, name=movie.name),
+                                            receipt.sha256_file(movie)))
+    cover_server.videos = tuple(videos)
+    cover_server.list_token = "list-token"
+    cover_server.store.approve_media(videos[1].sha256)
+    cover_server.store.scrap_media(videos[2].sha256)
+    facts = videos[3].media.facts(videos[3].sha256)
+    timing = {"start_frame": 0} if facts.cfr else {"start_s": 0}
+    cover_server.store.add_comment(videos[3].sha256, facts, {"text": "Fix title", **timing})
+    cover_server.store.send_media_notes(videos[3].sha256)
+
+    def listing():
+        status, _, page = _in_process_request(cover_server, "GET", "/", token="list-token")
+        assert status == 200
+        parser = ListParser()
+        parser.feed(page.decode())
+        return parser, page
+
+    parser, page = listing()
+    assert page.count(b'<section class="cover-group">') == 2
+    assert b"Covers: episode" in page and b"Covers: other" in page
+    grids = [links for name, links in parser.lists if name == "cover-grid"]
+    assert list(map(len, grids)) == [4, 1]
+    assert [links for name, links in parser.lists if name == "review-list"] == [[
+        f"v/6/?t={videos[5].token}#list=list-token",
+    ]]
+    for state in ("approved", "scrapped", "sent", "open"):
+        assert f'class="review-status {state}"'.encode() in page
+    assert parser.start.startswith("v/6/")
+    cover_server.store.approve_media(videos[5].sha256)
+    assert listing()[0].start.startswith("v/1/")
+    data = json.loads(_in_process_request(cover_server, "GET", "/api/list", token="list-token")[2])
+    assert [item["cover"] for item in data["videos"]] == [True] * 5 + [False]

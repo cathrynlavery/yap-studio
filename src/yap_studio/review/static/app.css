@@ -176,6 +176,18 @@ h1 { margin: 0; font-size: clamp(1.4rem, 2vw, 1.85rem); font-weight: 680; letter
 .player-panel { padding: 18px; }
 .video-wrap { border-radius: 10px; position: relative; display: grid; place-items: center; }
 video { display: block; width: auto; max-width: 100%; height: min(72vh, 860px); aspect-ratio: 9 / 16; object-fit: contain; background: var(--player); border-radius: 10px; }
+#cover-image { display: block; max-width: 100%; width: auto; height: auto; max-height: 70vh; object-fit: contain; border-radius: 10px; }
+.cover-feed { margin-top: 16px; }
+.cover-feed h2 { font-size: 1rem; }
+.cover-mockups { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+.cover-mockups a { flex: 0 0 auto; }
+.cover-mockups img { display: block; height: 96px; width: auto; border-radius: 6px; }
+.cover-mockups span { display: block; font-size: 0.8rem; margin-top: 4px; }
+.cover-review .review-axis, .cover-review .readouts,
+.cover-review .playback-controls > :not(#new-comment), .cover-review #shortcut-hint,
+.cover-review .compose-pin, .cover-review #compose-time, .cover-review .compose-hint,
+.cover-review .timestamp, .cover-review #compose-targets,
+.cover-review #compose-target-label { display: none !important; }
 .players.compare-open video { height: min(64vh, 760px); }
 .pin-layer { position: absolute; inset: 0; pointer-events: none; }
 .pin-marker { position: absolute; left: var(--pin-left); top: var(--pin-top); transform: translate(-50%, -50%); width: 44px; height: 44px; min-width: 44px; padding: 0; border: 0; border-radius: 50%; background: transparent; pointer-events: auto; touch-action: none; }
@@ -356,9 +368,17 @@ dialog p { color: var(--ink-2); }
 .review-thumbnail { width: clamp(96px, 24vw, 160px); height: auto; aspect-ratio: 16 / 9; flex-shrink: 0; object-fit: contain; background: var(--player); border-radius: 8px; }
 .review-details { min-width: 0; }
 .review-list .muted { display: block; margin: 6px 0 10px; font-weight: 400; font-variant-numeric: tabular-nums; }
-.review-list .review-status { display: inline-block; padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; font-size: 13px; font-weight: 400; color: var(--ink-2); }
-.review-list .review-status.approved { color: var(--done-ink); border-color: var(--done-line); background: var(--done-bg); }
-.review-list .review-status.sent { color: var(--turn-ink); border-color: var(--turn-line); background: var(--turn-bg); }
+.review-list .review-status, .cover-grid .review-status { display: inline-block; padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; font-size: 13px; font-weight: 400; color: var(--ink-2); }
+.review-list .review-status.approved, .cover-grid .review-status.approved { color: var(--done-ink); border-color: var(--done-line); background: var(--done-bg); }
+.review-list .review-status.sent, .cover-grid .review-status.sent { color: var(--turn-ink); border-color: var(--turn-line); background: var(--turn-bg); }
+.cover-group { margin-top: 24px; }
+.cover-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; list-style: none; padding: 0; }
+.cover-grid a { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; color: var(--ink); text-decoration: none; }
+.cover-thumbnail { display: block; width: 100%; height: auto; aspect-ratio: 9 / 16; object-fit: contain; background: var(--player); border-radius: 8px; }
+.cover-grid small, .cover-grid .review-status { max-width: 100%; overflow-wrap: anywhere; }
+@media (min-width: 760px) {
+  .cover-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+}
 .review-list-shell .button-link.primary { display: inline-flex; align-items: center; min-height: 44px; padding: 0 20px; background: var(--ink); border-color: var(--ink); color: #fff; font-weight: 600; text-decoration: none; }
 
 /* File reviews: approve or send notes, then the next video opens. */

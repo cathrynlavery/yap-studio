@@ -664,3 +664,99 @@ def test_learn_explicit_base_and_outside_style_text(
     assert "hook.duration_s: outside_style: measured 9.4 s, above the style's 8 s limit" in text
     style = json.loads((out / "proposed-style.json").read_text())
     assert style["captions"]["font"] == resolve("preset:electric").data["captions"]["font"]
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_show_covers_scope_filters_rules_and_proposals(capsys, json_output) -> None:
+    from test_taste_covers import approved_cover, cover_body
+
+    from yap_studio.taste.covers import record_cover_decision
+
+    cover = approved_cover()
+    pending = add_proposals(cover_body("no_repeated_shot"))[0].id
+    caption = add_proposals(_body())[0].id
+    approve(caption)
+    other = add_proposals(_body(5))[0].id
+    decision = record_cover_decision(media_path="cover.png", media_sha256="a" * 64,
+                                     decision="scrapped")[0]["id"]
+    args = ["taste", "show", "--scope", "covers", *(["--json"] if json_output else [])]
+    assert cli.main(args) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if json_output:
+        data = json.loads(captured.out)
+        assert data["scope"] == "covers"
+        assert [r["id"] for r in data["rules"]] == [cover["id"]]
+        assert {p["id"] for p in data["proposals"]} == {pending, decision}
+        assert cli.main(["taste", "show", "--json"]) == 0
+        assert "scope" not in json.loads(capsys.readouterr().out)
+    else:
+        assert caption not in captured.out and other not in captured.out
+        assert "1 approved, 2 proposed" in captured.out
+        assert "(cover check: no_coral_text)" in captured.out
+        assert "(From what you said on 2026-12-09)" in captured.out
+        assert "(From your review: scrapped)" in captured.out
+        assert ("Scrapped cover: cover.png (aaaaaaaaaaaa). Avoid covers like this one."
+                in captured.out)
+        assert "\n    Scrapped in review. File: cover.png" in captured.out
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+@pytest.mark.parametrize("outcome", ["no_rules", "pass", "fail", "error"])
+def test_check_covers_cli(tmp_path, capsys, outcome, json_output) -> None:
+    import numpy as np
+    from test_taste_covers import approved_cover, write_image
+
+    path = tmp_path / "cover.png"
+    if outcome != "error":
+        color = [232, 69, 44] if outcome in ("fail", "no_rules") else [255, 255, 255]
+        write_image(path, np.full((32, 32, 3), color))
+    if outcome not in ("no_rules", "error"):
+        approved_cover()
+    code = cli.main(["taste", "check-covers", str(path), *(["--json"] if json_output else [])])
+    assert code == (2 if outcome == "error" else 1 if outcome == "fail" else 0)
+    captured = capsys.readouterr()
+    if outcome == "error":
+        assert captured.out == ""
+        if json_output:
+            assert json.loads(captured.err)["error"]["type"] == "input_error"
+        else:
+            assert captured.err.startswith("error: ")
+    elif json_output:
+        assert captured.err == ""
+        assert json.loads(captured.out)["status"] == outcome
+    else:
+        assert f"Cover checks: {outcome.replace('_', ' ')}" in captured.out
+        if outcome == "fail":
+            assert "no_coral_text:" in captured.out and "cover.png" in captured.out
+
+
+@pytest.mark.parametrize("json_output", [False, True])
+def test_check_covers_reports_conditional_rules_as_skipped(tmp_path, capsys, json_output) -> None:
+    import numpy as np
+    from test_taste_covers import cover_body, write_image
+
+    image = write_image(tmp_path / "coral.png", np.full((32, 32, 3), [232, 69, 44]))
+    identities = []
+    for check in ("no_coral_text", "no_repeated_shot"):
+        identity = add_proposals({**cover_body(check), "condition": {
+            "text": "When the headline is small", "tags": [],
+        }})[0].id
+        approve(identity)
+        identities.append((identity, check))
+    assert cli.main(["taste", "check-covers", str(image),
+                     *(["--json"] if json_output else [])]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if json_output:
+        result = json.loads(captured.out)
+        assert result["status"] == "no_rules" and result["rules"] == []
+        assert result["skipped"] == [
+            {"rule_id": identity, "reason": "condition_needs_judgement"}
+            for identity, _ in identities
+        ]
+    else:
+        for identity, check in identities:
+            assert (f"{identity} {check}: skipped, it has a condition "
+                    "(When the headline is small)") in captured.out
+        assert "Cover checks: no rules" in captured.out

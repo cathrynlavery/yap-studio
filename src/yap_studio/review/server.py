@@ -50,6 +50,7 @@ from yap_studio.project.lock import project_lock, write_json_cas
 from yap_studio.project.model import CutWord, CutWords, TextHook, load_words, parse_document
 from yap_studio.project.word_fixes import change_word_fix
 from yap_studio.review.captions import caption_phrases
+from yap_studio.review.covers_view import cover_group_name, cover_mockups
 from yap_studio.review.export import (
     comment_to_dict,
     earlier_threads,
@@ -83,6 +84,7 @@ from yap_studio.review.store import (
 from yap_studio.review.video_map import video_map
 from yap_studio.review.voice_fixes import clip_bytes, review_fixes
 from yap_studio.taste import TasteRefusal, UnknownProposalError, decide, inbox_view
+from yap_studio.taste.covers import is_cover, record_cover_decision
 from yap_studio.voice.model import VoiceError
 
 _STATIC = Path(__file__).parent / "static"
@@ -108,6 +110,10 @@ _STATIC_TYPES = {
     ".svg": "image/svg+xml",
 }
 _MEDIA_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
     ".mp4": "video/mp4",
     ".m4v": "video/mp4",
     ".mov": "video/quicktime",
@@ -611,6 +617,10 @@ class ReviewServer:
                     if self._video.series is not None and self._video.series.project_dir is not None
                     else "claude-code",
                     "media_changed": self._selected._media_changed(),
+                    "cover": {"mockups": [
+                        {"label": label, "url": f"api/cover-mockup?view={key}"}
+                        for key, label, _ in cover_mockups(self._selected.media.path)
+                    ]} if is_cover(self._selected.media.path) else None,
                     "text_hook": self._text_hook(),
                     "phone": phone,
                     "home": for_path(self._video.series.project_dir
@@ -657,6 +667,20 @@ class ReviewServer:
                         previous and review.store.decision(previous)["approved"]),
                 }
 
+            def _record_cover(self, decision: str) -> None:
+                if not is_cover(self._selected.media.path):
+                    return
+                try:
+                    record_cover_decision(
+                        media_path=self._selected.media.path, media_sha256=self._selected.sha256,
+                        decision=decision,
+                        comments=(review.store.comments(self._selected.sha256)
+                                  if decision == "notes" else ()),
+                    )
+                except Exception as exc:
+                    detail = " ".join(str(exc).splitlines())
+                    print(f"Could not record cover taste: {detail}", file=sys.stderr)
+
             def _file_approve(self) -> None:
                 if self.command == "DELETE":
                     review.store.clear_media_approval(self._selected.sha256)
@@ -664,6 +688,7 @@ class ReviewServer:
                     if self.headers.get("Content-Length") is not None and self._body():
                         raise ValidationError("body", "must be an empty JSON object")
                     review.store.approve_media(self._selected.sha256)
+                    self._record_cover("approved")
                 self._json(200, {"decision": self._decision_json()})
 
             def _file_scrap(self) -> None:
@@ -673,12 +698,14 @@ class ReviewServer:
                     if self.headers.get("Content-Length") is not None and self._body():
                         raise ValidationError("body", "must be an empty JSON object")
                     review.store.scrap_media(self._selected.sha256)
+                    self._record_cover("scrapped")
                 self._json(200, {"decision": self._decision_json()})
 
             def _file_send(self) -> None:
                 if self.headers.get("Content-Length") is not None and self._body():
                     raise ValidationError("body", "must be an empty JSON object")
                 review.store.send_media_notes(self._selected.sha256)
+                self._record_cover("notes")
                 self._json(200, {"decision": self._decision_json()})
 
             def _text_hook(self) -> dict | None:
@@ -1169,15 +1196,38 @@ class ReviewServer:
                 else:
                     self._media(disposition)
 
+            def _cover_mockup(self, query: dict[str, list[str]]) -> None:
+                try:
+                    views = query.get("view", [])
+                    if (not is_cover(self._selected.media.path) or len(views) != 1
+                            or views[0] not in {"feed-1", "feed-2", "feed-3", "grid"}):
+                        raise ValueError
+                    image = next(image for key, _, image in cover_mockups(self._selected.media.path)
+                                 if key == views[0])
+                    with image.open("rb") as stream:
+                        if os.fstat(stream.fileno()).st_size > 20 * 1024 * 1024:
+                            raise ValueError
+                        payload = stream.read(20 * 1024 * 1024 + 1)
+                    if len(payload) > 20 * 1024 * 1024:
+                        raise ValueError
+                except (StopIteration, ValueError, OSError):
+                    self._error(404, "not_found", "cover mockup not found")
+                    return
+                self._bytes(200, payload, _MEDIA_TYPES[image.suffix.lower()])
+
             def _thumbnail(self) -> None:
                 video = self._selected
                 with review._thumbnail_lock:
                     if video.sha256 not in review._thumbnails:
-                        when = min(1.0, (video.media.duration_s or 0) * 0.1)
+                        cover = is_cover(video.media.path)
+                        # Seeking a still image, even to 0, leaves ffmpeg with no frame.
+                        seek = [] if cover else [
+                            "-ss", str(min(1.0, (video.media.duration_s or 0) * 0.1))]
+                        size = "180:320" if cover else "320:180"
                         result = ffmpeg.run([
-                            "ffmpeg", "-v", "error", "-ss", str(when),
+                            "ffmpeg", "-v", "error", *seek,
                             "-i", str(video.media.path), "-frames:v", "1", "-vf",
-                            "scale=320:180:force_original_aspect_ratio=decrease",
+                            f"scale={size}:force_original_aspect_ratio=decrease",
                             "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-",
                         ], timeout_s=30, binary=True)
                         if video._media_changed():
@@ -1366,6 +1416,7 @@ class ReviewServer:
                         "number": number, "name": video.media.name, "sha256": video.sha256,
                         "url": f"v/{number}/?t={video.token}#list={review.list_token}",
                         "decision": decision, "status": decision_status(decision),
+                        "cover": is_cover(video.media.path),
                     })
                 return {"videos": videos, "list": f"?t={review.list_token}"}
 
@@ -1373,6 +1424,7 @@ class ReviewServer:
                 items: list[str] = []
                 approved: list[str] = []
                 scrapped: list[str] = []
+                covers: dict[Path, list[str]] = {}
                 listing = self._list_json()
                 for number, (video, item) in enumerate(
                     zip(review.videos, listing["videos"], strict=True), 1
@@ -1391,6 +1443,14 @@ class ReviewServer:
                         f'data-video="{escape(str(number), quote=True)}" '
                         f'data-token="{escape(video.token, quote=True)}">Undo scrap</button>'
                     ) if state == "scrapped" else ""
+                    if item["cover"]:
+                        covers.setdefault(video.media.path.parent, []).append(
+                            f'<li><a href="{link}"><img class="cover-thumbnail" '
+                            f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
+                            'alt="" loading="lazy" width="180" height="320">'
+                            f'{label}<small>{escape(video.media.name)}</small></a></li>'
+                        )
+                        continue
                     bucket = (scrapped if state == "scrapped" else
                               approved if state == "approved" else items)
                     bucket.append(
@@ -1400,7 +1460,8 @@ class ReviewServer:
                         f'<span class="review-details"><span>{escape(video.media.name)}</span>'
                         f'<span class="muted">{length}</span>{label}</span></a>{undo}</li>'
                     )
-                start = next((item for item in listing["videos"]
+                ordered = sorted(listing["videos"], key=lambda item: item["cover"])
+                start = next((item for item in ordered
                               if item["status"] and item["status"]["state"] == "open"), None)
                 if start is not None:
                     action = (f'<a id="start-reviewing" class="button-link primary" '
@@ -1422,9 +1483,16 @@ class ReviewServer:
                     + "\n".join(scrapped) + '</ul></details>'
                 ) if scrapped else ""
                 page = (_STATIC / "list.html").read_text(encoding="utf-8")
+                cover_sections = "\n".join(
+                    '<section class="cover-group">'
+                    f'<h2>Covers: {escape(cover_group_name(parent))}</h2>'
+                    '<ul class="cover-grid">' + "\n".join(rows) + '</ul></section>'
+                    for parent, rows in covers.items()
+                )
                 payload = self._with_manifest(page.replace("<!-- videos -->", "\n".join(items))
                                               .replace("<!-- approved -->", approved_section)
                                               .replace("<!-- scrapped -->", scrapped_section)
+                                              .replace("<!-- covers -->", cover_sections)
                                               .replace("<!-- start -->", action))
                 self._bytes(200, payload, "text/html; charset=utf-8")
 
@@ -1509,6 +1577,7 @@ class ReviewServer:
                     "/",
                     "/api/review",
                     "/api/thumbnail",
+                    "/api/cover-mockup",
                     "/api/export.txt",
                     "/api/export.json",
                     "/api/map",
@@ -1546,7 +1615,8 @@ class ReviewServer:
                 guarded = (path in {"/media", "/voice-fix-audio", "/api/voice-fixes",
                                     "/api/comments", "/api/rounds",
                                     "/api/questions/answer", "/api/restore", "/api/cut",
-                                    "/api/captions", "/api/caption-fixes", "/api/thumbnail"}
+                                    "/api/captions", "/api/caption-fixes", "/api/thumbnail",
+                                    "/api/cover-mockup"}
                            or (file_review and path in {"/api/approve", "/api/scrap"})
                            or match is not None or retry is not None)
                 if guarded and self._selected._media_changed():
@@ -1558,6 +1628,8 @@ class ReviewServer:
                     self._manifest(query)
                 elif path == "/api/thumbnail":
                     self._thumbnail()
+                elif path == "/api/cover-mockup":
+                    self._cover_mockup(query)
                 elif path == "/media":
                     self._media()
                 elif path == "/voice-fix-audio":

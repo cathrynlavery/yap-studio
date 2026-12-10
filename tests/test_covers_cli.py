@@ -45,10 +45,18 @@ def test_foreign_png_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("shape", ["vertical", "horizontal"])
+@pytest.mark.parametrize("taste_state", ["approved", "none"])
 def test_receipt_fields_and_owned_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-    shape: str,
+    shape: str, taste_state: str,
 ) -> None:
+    from test_taste_covers import approved_cover
+
+    from yap_studio.taste import render_style
+
+    taste_ids = []
+    if taste_state == "approved":
+        taste_ids.append(approved_cover("no_repeated_shot")["id"])
     (tmp_path / "project.json").write_text(json.dumps({"name": "sample", "shape": shape}))
     (tmp_path / "final").mkdir()
     (tmp_path / "cut").mkdir()
@@ -62,7 +70,7 @@ def test_receipt_fields_and_owned_replacement(
                          {"kind": "insert", "start_frame": 30, "end_frame": 40}]},
     }))
     context = SimpleNamespace(project=SimpleNamespace(name="sample"),
-                              render_style=lambda: resolve("preset:editorial_serif"),
+                              render_style=lambda: render_style("preset:editorial_serif").style,
                               resolved_timeline=lambda: (_ for _ in ()).throw(
                                   AssertionError("live timeline must not be read")))
     monkeypatch.setattr(command, "ProjectContext", lambda _path: context)
@@ -85,7 +93,9 @@ def test_receipt_fields_and_owned_replacement(
                                          if shape == 'horizontal' else ())
         return CoverAssets(cut, face_box=(450, 350, 300, 390))
     monkeypatch.setattr(command, "prepare_assets", prepared)
+    rendered_calls = []
     def rendered(work: Path, *_args) -> RenderedCover:
+        rendered_calls.append(work)
         png = work / "cover.png"
         png.write_bytes(b"synthetic png")
         return RenderedCover(png, {"geometry": {"passed": True},
@@ -97,6 +107,7 @@ def test_receipt_fields_and_owned_replacement(
     assert result["look"] == "photo" and result["frame"] == 3
     assert result["pick"]["candidates"][0]["score"] == 1
     assert result["style"]["sha256"] and result["renderer_version"] == "test-pin"
+    assert result["taste_rules"] == taste_ids
     assert result["face_box"] == {"source": "faces" if selected else "matte",
                                   "box": [450, 350, 300, 390]}
     assert result["hashes"]["cut"] and result["hashes"]["final"]
@@ -104,6 +115,15 @@ def test_receipt_fields_and_owned_replacement(
     check_owned_output(png, png.with_suffix(".json"))
     assert cli.main(["cover", str(tmp_path), "--headline", "A better night"]) == 0
     capsys.readouterr()
+    if taste_state == "approved":
+        blocked = approved_cover()["id"]
+        style = resolve("preset:editorial_serif")
+        style.data["brand"] = {"accent_color": "#E8452C"}
+        context.render_style = lambda: style
+        before = png.read_bytes()
+        assert cli.main(["cover", str(tmp_path), "--headline", "A *better* night"]) == 2
+        assert blocked in capsys.readouterr().err
+        assert len(rendered_calls) == 2 and png.read_bytes() == before
     png.write_bytes(b"foreign replacement")
     assert cli.main(["cover", str(tmp_path), "--headline", "A better night"]) == 3
     assert "differs from its cover receipt" in capsys.readouterr().err
@@ -192,3 +212,51 @@ def test_pending_cover_receipt_does_not_own_unlisted_hash(tmp_path: Path) -> Non
     }))
     with pytest.raises(OutputPathError, match="differs"):
         check_owned_output(png, document)
+
+
+@pytest.mark.parametrize("field", ["color", "accent_color"])
+def test_cover_taste_gate_blocks_planned_coral_text(field) -> None:
+    from test_taste_covers import approved_cover
+
+    rule = approved_cover()
+    with pytest.raises(ValidationError, match=f"coral text is blocked.*{rule['id']}") as exc:
+        command.check_cover_taste([{field: "#E8452C"}])
+    assert exc.value.parameter == "accent"
+    assert "non-coral brand accent on the style page" in exc.value.suggested_action
+    assert command.check_cover_taste([{field: "#FFFFFF"}]) == [rule["id"]]
+    assert command.check_cover_taste([{field: "#E8452C"}], rules=[]) == []
+    assert command.check_cover_taste([{field: "#E8452C"}],
+                                    rules=[{**rule, "status": "revoked"}]) == []
+
+
+def test_cover_taste_gate_ignores_other_checks_and_includes_prose_rules() -> None:
+    from test_taste_covers import approved_cover, cover_body
+
+    from yap_studio.taste import store
+
+    repeated = approved_cover("no_repeated_shot")["id"]
+    prose = store.add_proposals({**cover_body(), "machine": None})[0].id
+    store.approve(prose)
+    assert set(command.check_cover_taste([{"color": "#E8452C"}])) == {repeated, prose}
+
+
+def test_cover_taste_gate_tolerates_missing_and_unreadable_taste() -> None:
+    from yap_studio.taste.store import taste_path
+
+    assert command.check_cover_taste([{"color": "#E8452C"}]) == []
+    target = taste_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("broken json")
+    assert command.check_cover_taste([{"color": "#E8452C"}]) == []
+
+
+def test_conditional_cover_taste_does_not_block_planned_coral_text() -> None:
+    from test_taste_covers import cover_body
+
+    from yap_studio.taste import store
+
+    identity = store.add_proposals({**cover_body(), "condition": {
+        "text": "When the headline is small", "tags": [],
+    }})[0].id
+    store.approve(identity)
+    assert command.check_cover_taste([{"color": "#E8452C"}]) == [identity]

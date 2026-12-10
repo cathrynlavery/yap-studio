@@ -16,6 +16,7 @@ class Element {
   }
   addEventListener() {}
   setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
   replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
   append(...nodes) {
     this.children.push(...nodes);
