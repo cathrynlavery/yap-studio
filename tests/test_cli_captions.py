@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from fractions import Fraction
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 import pytest
@@ -21,7 +22,7 @@ from yap_studio import cli, ffmpeg, paths, receipt, text_rules, transcript
 from yap_studio.brand_words import set_words
 from yap_studio.captions import CaptionWord, build_phrases
 from yap_studio.errors import InputError, ProcessingError, RendererBlockedError, YapError
-from yap_studio.render import hyperframes
+from yap_studio.render import alpha, hyperframes
 from yap_studio.sfx import bleep
 from yap_studio.stages import captions
 from yap_studio.stages.assemble_audio import decode
@@ -66,6 +67,8 @@ def fake_layers(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         install: hyperframes.RendererInstall | None = None,
         workers: int | str = hyperframes.RENDER_WORKERS,
         browser_gpu: bool = True,
+        span: tuple[int, int] | None = None,
+        base: Path | None = None,
     ) -> hyperframes.LayerResult:
         source = (composition_dir / "index.html").read_text()
         _validate_variables(source, variables)
@@ -74,52 +77,79 @@ def fake_layers(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         assert parser.root is not None
         width = int(re.search(r'data-width="(\d+)"', parser.root)[1])
         height = int(re.search(r'data-height="(\d+)"', parser.root)[1])
+        validated_span = hyperframes._validate_span(span, base, frames, fps)
         calls.append({"variables": dict(variables), "width": width, "height": height,
-                      "workers": workers, "browser_gpu": browser_gpu})
+                      "workers": workers, "browser_gpu": browser_gpu,
+                      "span": validated_span, "base": base})
+        offset_s = validated_span[0] / fps if validated_span is not None else 0.0
+        render_frames = (
+            validated_span[1] - validated_span[0] if validated_span is not None else frames
+        )
         if "phrases" in variables:
             phrases = json.loads(str(variables["phrases"]))
-            windows = "+".join(f"gte(T,{p['start']})*lt(T,{p['end']})" for p in phrases) or "0"
+            windows = "+".join(
+                f"gte(T,{p['start'] - offset_s})*lt(T,{p['end'] - offset_s})" for p in phrases
+            ) or "0"
         else:
             windows = "1"
-        with paths.atomic_output(out) as temporary:
-            ffmpeg.run(
-                [
-                    "ffmpeg",
-                    "-nostdin",
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    f"color=c=black:s={width}x{height}:r={fps},format=rgba",
-                    "-map",
-                    "0:v:0",
-                    "-vf",
-                    f"geq=r=230:g=90:b=40:a='if({windows},255,0)',"
-                    "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le,"
-                    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-                    "-frames:v",
-                    str(frames),
-                    "-an",
-                    "-c:v",
-                    "prores_ks",
-                    "-profile:v",
-                    "4444",
-                    "-pix_fmt",
-                    "yuva444p10le",
-                    "-colorspace",
-                    "bt709",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "bt709",
-                    "-color_range",
-                    "tv",
-                    "-threads",
-                    "1",
-                    str(temporary),
-                ],
-                timeout_s=120 + frames,
-            )
+        target = (
+            composition_dir / f".fake-span-{uuid4().hex}.mov"
+            if validated_span is not None else out
+        )
+        try:
+            with paths.atomic_output(target) as temporary:
+                ffmpeg.run(
+                    [
+                        "ffmpeg",
+                        "-nostdin",
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"color=c=black:s={width}x{height}:r={fps},format=rgba",
+                        "-map",
+                        "0:v:0",
+                        "-vf",
+                        f"geq=r=230:g=90:b=40:a='if({windows},255,0)',"
+                        "scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le,"
+                        "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                        "-frames:v",
+                        str(render_frames),
+                        "-an",
+                        "-c:v",
+                        "prores_ks",
+                        "-profile:v",
+                        "4444",
+                        "-pix_fmt",
+                        "yuva444p10le",
+                        "-colorspace",
+                        "bt709",
+                        "-color_primaries",
+                        "bt709",
+                        "-color_trc",
+                        "bt709",
+                        "-color_range",
+                        "tv",
+                        "-threads",
+                        "1",
+                        str(temporary),
+                    ],
+                    timeout_s=120 + render_frames,
+                )
+            if validated_span is not None:
+                assert base is not None
+                alpha.splice(
+                    base,
+                    target,
+                    out,
+                    start=validated_span[0],
+                    end=validated_span[1],
+                    frames=frames,
+                    work_dir=composition_dir,
+                )
+        finally:
+            if validated_span is not None:
+                target.unlink(missing_ok=True)
         return hyperframes.LayerResult(out, frames, width, height, frames / fps)
 
     monkeypatch.setattr(hyperframes, "render_layer", render)

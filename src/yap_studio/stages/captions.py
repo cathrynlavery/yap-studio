@@ -89,6 +89,7 @@ _TEMPLATES = Path(__file__).parents[1] / "templates"
 _HORIZONTAL_CAPTION_PATTERN = r"\b{}(?=\b|px)"
 _HOOK_TOP = {"headroom": 300, "top": 150, "center": 760}
 CAPTION_LINE_HEIGHT = 1.12
+CAPTION_SPAN_PAD_FRAMES = 15
 HALO_PATH = ".yap/caption-halo.json"
 HALO_SCHEMA = "yap-studio/caption-halo@1"
 
@@ -1164,15 +1165,21 @@ def prepare_layer_plan(
 
 def render_layer_plan(
     plan: LayerPlan, work_dir: Path, out: Path, *, assets: LayerAssets | None = None,
+    span: tuple[int, int] | None = None, base: Path | None = None,
 ) -> hyperframes.LayerResult:
     """Prepare local HTML and bundled fonts, then render a BT.709 alpha layer."""
     with paths.operation():
         composition = prepare_layer_plan(plan, work_dir, assets=assets)
-        options = ({"workers": hyperframes.CAPTION_WORKERS,
-                    "browser_gpu": hyperframes.CAPTION_BROWSER_GPU}
-                   if plan.template == "captions" else {})
+        options: dict[str, Any] = (
+            {"workers": hyperframes.CAPTION_WORKERS,
+             "browser_gpu": hyperframes.CAPTION_BROWSER_GPU}
+            if plan.template == "captions" else {}
+        )
         if plan.variables.get("look") == "kinetic":
             options["browser_gpu"] = hyperframes.KINETIC_BROWSER_GPU
+        if span is not None or base is not None:
+            options["span"] = span
+            options["base"] = base
         return hyperframes.render_layer(
             composition,
             out,
@@ -1181,6 +1188,124 @@ def render_layer_plan(
             fps=int(plan.variables["fps"]),
             **options,
         )
+
+
+def layer_identity(plan: LayerPlan, assets: LayerAssets) -> dict[str, Any]:
+    """Identify a caption layer's box, static variables, assets, and per-slot digests."""
+    slots = json.loads(plan.variables["phrases"])
+    static = projection_sha256({
+        "box": {
+            "x": plan.x,
+            "y": plan.y,
+            "width": plan.width,
+            "height": plan.height,
+            "start_frame": plan.start_frame,
+        },
+        "template": plan.template,
+        "shape": plan.shape,
+        "variables": {key: value for key, value in plan.variables.items() if key != "phrases"},
+        "fonts": assets.font_identity(),
+        "renderer": assets.template_identity(
+            workers=hyperframes.CAPTION_WORKERS,
+            browser_gpu=hyperframes.CAPTION_BROWSER_GPU,
+        ),
+    })
+    return {
+        "frames": plan.frames,
+        "static": static,
+        "slots": [[slot["start"], slot["end"], projection_sha256(slot)] for slot in slots],
+    }
+
+
+def _valid_layer_identity(value: Any) -> bool:
+    if (
+        not isinstance(value, Mapping)
+        or type(value.get("frames")) is not int
+        or value["frames"] < 1
+        or not isinstance(value.get("static"), str)
+        or not isinstance(value.get("slots"), list)
+    ):
+        return False
+    for slot in value["slots"]:
+        if (
+            not isinstance(slot, (list, tuple))
+            or len(slot) != 3
+            or type(slot[0]) not in (int, float)
+            or type(slot[1]) not in (int, float)
+            or not math.isfinite(slot[0])
+            or not math.isfinite(slot[1])
+            or not isinstance(slot[2], str)
+        ):
+            return False
+    return True
+
+
+def _previous_layer_ok(target: Path, previous: Mapping[str, Any] | None) -> bool:
+    if not isinstance(previous, Mapping) or previous.get("status") != "verified":
+        return False
+    outputs = previous.get("outputs")
+    if not isinstance(outputs, list):
+        return False
+    entry = next(
+        (item for item in outputs
+         if isinstance(item, Mapping) and item.get("path") == "captions/captions.mov"),
+        None,
+    )
+    if entry is None or not isinstance(entry.get("sha256"), str):
+        return False
+    if not target.is_file() or target.is_symlink():
+        return False
+    return receipt.sha256_file(target) == entry["sha256"]
+
+
+def caption_render_span(
+    previous: Mapping[str, Any] | None,
+    identity: Mapping[str, Any],
+    *,
+    layer_ok: bool,
+    fps: int = 30,
+) -> tuple[tuple[int, int] | None, dict[str, Any]]:
+    """Choose a whole-second partial render span or return a full-render reason."""
+    if fps <= 0:
+        raise ValueError("fps must be positive")
+    if (
+        not layer_ok
+        or not isinstance(previous, Mapping)
+        or previous.get("status") != "verified"
+        or not _valid_layer_identity(previous.get("layer_identity"))
+    ):
+        return None, {"mode": "full", "reason": "no_previous_layer"}
+    prev = previous["layer_identity"]
+    frames = identity["frames"]
+    if prev["frames"] != frames:
+        return None, {"mode": "full", "reason": "length_changed"}
+    if prev["static"] != identity["static"]:
+        return None, {"mode": "full", "reason": "layer_changed"}
+    prev_slots = prev["slots"]
+    curr_slots = identity["slots"]
+    if len(prev_slots) != len(curr_slots):
+        return None, {"mode": "full", "reason": "timing_changed"}
+    changed: list[Sequence[Any]] = []
+    for prev_slot, curr_slot in zip(prev_slots, curr_slots, strict=True):
+        if prev_slot[0] != curr_slot[0] or prev_slot[1] != curr_slot[1]:
+            return None, {"mode": "full", "reason": "timing_changed"}
+        if prev_slot[2] != curr_slot[2]:
+            changed.append(curr_slot)
+    if not changed:
+        return None, {"mode": "full", "reason": "no_phrase_changed"}
+    windows = [
+        caption_frame_window(slot[0], slot[1], fps=fps, layer_start=0)
+        for slot in changed
+    ]
+    min_start = min(start for start, _ in windows)
+    max_end = max(end for _, end in windows)
+    widened_start = max(0, min_start - CAPTION_SPAN_PAD_FRAMES)
+    widened_end = max_end + CAPTION_SPAN_PAD_FRAMES
+    span_start = (widened_start // fps) * fps
+    span_end = min(frames, ((widened_end + fps - 1) // fps) * fps)
+    if (span_start <= 0 and span_end >= frames) or span_start >= span_end:
+        return None, {"mode": "full", "reason": "span_whole_layer"}
+    return (span_start, span_end), {"mode": "partial", "frames": [span_start, span_end]}
 
 
 @dataclass(frozen=True)
@@ -1554,9 +1679,23 @@ def captions(project_dir: Path, *, force: bool = False,
             }
             layer = plan.placement("captions/captions.mov")
             result["layer"] = layer
+            identity = layer_identity(plan, snapshot.assets)
+            previous_layer = root / "captions/captions.mov"
+            if force:
+                span, render = None, {"mode": "full", "reason": "forced"}
+            else:
+                layer_ok = _previous_layer_ok(previous_layer, previous)
+                span, render = caption_render_span(
+                    previous, identity, layer_ok=layer_ok, fps=int(plan.variables["fps"]),
+                )
             run.progress("rendering captions", 0.1)
-            rendered = render_layer_plan(plan, work, work / "captions.mov",
-                                         assets=snapshot.assets)
+            rendered = render_layer_plan(
+                plan,
+                work,
+                work / "captions.mov",
+                assets=snapshot.assets,
+                **({"span": span, "base": previous_layer} if span is not None else {}),
+            )
             run.progress("checking captions", 0.9)
             layout = caption_layout(rendered.checks, plan)
             layout["caption_placement"] = context.creator_caption_placement
@@ -1608,6 +1747,8 @@ def captions(project_dir: Path, *, force: bool = False,
 
                 retire_outputs(root, run, previous, ("camera3d.mp4", "camera3d.json"))
             run.finish(extra={"layer": layer, "phrases": len(snapshot.phrases),
+                              "layer_identity": identity,
+                              "render": render,
                               "caption_spelling": result["caption_spelling"],
                               "layer_checks": rendered.checks,
                               "caption_shrink": caption_shrink(rendered.checks, plan),
@@ -1618,7 +1759,7 @@ def captions(project_dir: Path, *, force: bool = False,
                                                  "reason": layout["reason"],
                                                  "captions": len(layout["captions"])},
                               "taste": context.taste_application().pin()})
-        return {**result, "noop": False}
+        return {**result, "render": render, "noop": False}
 
 
 def _output_target(target: Path, *, force: bool, owners: Sequence[Path]) -> None:
