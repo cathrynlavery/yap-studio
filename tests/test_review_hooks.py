@@ -67,7 +67,8 @@ def command(tmp_path, monkeypatch):
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "root = Path(__file__).parent\n"
-        "keys = ('YAP_DECISION', 'YAP_SHA', 'YAP_TITLE', 'YAP_PATH', 'HOOK_TEST_PARENT')\n"
+        "keys = ('YAP_DECISION', 'YAP_SHA', 'YAP_TITLE', 'YAP_PATH',\n"
+        "        'YAP_STUDIO_DATA_DIR', 'HOOK_TEST_PARENT')\n"
         "call = {'event': json.load(sys.stdin), 'env': {key: os.environ[key] for key in keys},\n"
         "        'args': sys.argv[1:]}\n"
         "with (root / 'calls.jsonl').open('a') as stream:\n"
@@ -113,7 +114,8 @@ def test_cli_delivers_full_approval_once_and_shows_counts(tmp_path, command, cap
             "at": APPROVED, "reviewer": "Lee", "fixes": None, "media": "video",
         },
         "env": {"YAP_DECISION": "approved", "YAP_SHA": SHA, "YAP_TITLE": "Newest Cut é",
-                "YAP_PATH": newest, "HOOK_TEST_PARENT": "inherited"},
+                "YAP_PATH": newest, "YAP_STUDIO_DATA_DIR": str(tmp_path.resolve()),
+                "HOOK_TEST_PARENT": "inherited"},
         "args": ["argument with spaces; $HOME"],
     }]
     monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path))
@@ -381,6 +383,19 @@ def test_second_watcher_exits_73(tmp_path, command, capsys):
         assert main(["hooks", "watch", "--once", "--data-dir", str(tmp_path)]) == 73
     assert "another hooks watcher holds" in capsys.readouterr().err
     assert not (tmp_path / "hooks-state.json").exists()
+
+
+def test_command_receives_watcher_data_dir_overriding_parent_env(tmp_path, command, monkeypatch):
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "other-store"))
+    args = ["hooks", "watch", "--once", "--data-dir", str(tmp_path)]
+    assert main(args) == 0
+    _decision(tmp_path, approved=APPROVED)
+    assert main(args) == 0
+    _decision(tmp_path, approved=LATER)
+    assert hooks.watch(tmp_path, once=True) == 0
+    calls = _calls(tmp_path)
+    assert len(calls) == 2
+    assert all(call["env"]["YAP_STUDIO_DATA_DIR"] == str(tmp_path.resolve()) for call in calls)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue integration")

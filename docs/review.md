@@ -292,7 +292,9 @@ was approved and sends nothing if it changed. The upload session is saved before
 so a failed or timed out upload resumes on the next retry. Each file is uploaded once: the
 handler remembers uploaded files in `youtube-drafts.json` in the
 [review data folder](#where-reviews-are-stored), and approving the same file again prints
-the existing link. Exit codes: 0 done or skipped, 1 a network or YouTube error (retried),
+the existing link. Each watcher passes its review data folder to the command, and two
+uploads at once wait and retry instead of overwriting each other's records. Exit codes: 0
+done or skipped, 1 a network or YouTube error (retried),
 2 a setup problem such as missing credentials (nothing uploaded).
 
 The title comes from a saved version's project name or from `project.json` next to

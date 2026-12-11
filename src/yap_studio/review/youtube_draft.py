@@ -217,6 +217,28 @@ def _save_state(path: Path, state: dict) -> None:
     _write_private_json(path, state)
 
 
+@contextmanager
+def _upload_lock(lock_path: Path) -> Iterator[None]:
+    # Windows has no flock. Keep uploads usable there without a process lock.
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise _UploadError(
+                "another YouTube upload is running; this one will retry"
+            ) from exc
+        yield
+    finally:
+        os.close(fd)
+
+
 def _load_client_secrets(path: Path) -> tuple[str, str]:
     resolved = path.expanduser()
     try:
@@ -709,59 +731,63 @@ def run(vertical: list[str] | None = None, *, stdin: TextIO | None = None) -> in
         return 0
 
     state_path = data_dir() / "youtube-drafts.json"
-    state = _load_state(state_path)
-    entry = state.get(sha)
-    if isinstance(entry, dict):
-        existing_id = entry.get("video_id")
-        if isinstance(existing_id, str) and existing_id:
-            print(f"Already uploaded to YouTube: {_STUDIO_URL.format(existing_id)}")
-            return 0
-
-    # shortcut: reusing the open handle blocks rename swaps, not in-place overwrites during send;
-    # copy to a private file first if uploads need to guard against concurrent in-place edits.
-    with _open_approved(path, sha) as stream:
-        creds = _load_credentials(_credentials_path())
-        size = os.fstat(stream.fileno()).st_size
-        if size <= 0:
-            raise _UserError(f"video file is empty: {path}")
-
-        title, description = _metadata(path, sha, event)
-        token = _refresh_token(creds)
-
-        session_url: str | None = None
-        offset = 0
-        resuming = False
-        if (
-            isinstance(entry, dict)
-            and isinstance(entry.get("session"), str)
-            and entry["session"]
-            and type(entry.get("size")) is int
-            and entry["size"] == size
-        ):
-            status, value = _query_session(entry["session"], token, size)
-            if status == "done" and isinstance(value, str):
-                state[sha] = {"video_id": value}
-                _save_state(state_path, state)
-                print(
-                    f"Uploaded {title} to YouTube as a private draft: "
-                    f"{_STUDIO_URL.format(value)}"
-                )
+    with _upload_lock(state_path.with_name("youtube-drafts.lock")):
+        state = _load_state(state_path)
+        entry = state.get(sha)
+        if isinstance(entry, dict):
+            existing_id = entry.get("video_id")
+            if isinstance(existing_id, str) and existing_id:
+                print(f"Already uploaded to YouTube: {_STUDIO_URL.format(existing_id)}")
                 return 0
-            if status == "resume" and isinstance(value, int):
-                session_url = entry["session"]
-                offset = value
-                resuming = True
 
-        if session_url is None:
-            session_url = _create_session(token, title, description, size)
-            state[sha] = {"session": session_url, "size": size}
-            _save_state(state_path, state)
+        # shortcut: reusing the open handle blocks rename swaps, not in-place overwrites during
+        # send; copy to a private file first if uploads need to guard against concurrent in-place
+        # edits.
+        with _open_approved(path, sha) as stream:
+            creds = _load_credentials(_credentials_path())
+            size = os.fstat(stream.fileno()).st_size
+            if size <= 0:
+                raise _UserError(f"video file is empty: {path}")
 
-        video_id = _put_file(session_url, token, stream, size, offset=offset, resuming=resuming)
-    state[sha] = {"video_id": video_id}
-    _save_state(state_path, state)
-    print(f"Uploaded {title} to YouTube as a private draft: {_STUDIO_URL.format(video_id)}")
-    return 0
+            title, description = _metadata(path, sha, event)
+            token = _refresh_token(creds)
+
+            session_url: str | None = None
+            offset = 0
+            resuming = False
+            if (
+                isinstance(entry, dict)
+                and isinstance(entry.get("session"), str)
+                and entry["session"]
+                and type(entry.get("size")) is int
+                and entry["size"] == size
+            ):
+                status, value = _query_session(entry["session"], token, size)
+                if status == "done" and isinstance(value, str):
+                    state[sha] = {"video_id": value}
+                    _save_state(state_path, state)
+                    print(
+                        f"Uploaded {title} to YouTube as a private draft: "
+                        f"{_STUDIO_URL.format(value)}"
+                    )
+                    return 0
+                if status == "resume" and isinstance(value, int):
+                    session_url = entry["session"]
+                    offset = value
+                    resuming = True
+
+            if session_url is None:
+                session_url = _create_session(token, title, description, size)
+                state[sha] = {"session": session_url, "size": size}
+                _save_state(state_path, state)
+
+            video_id = _put_file(
+                session_url, token, stream, size, offset=offset, resuming=resuming
+            )
+        state[sha] = {"video_id": video_id}
+        _save_state(state_path, state)
+        print(f"Uploaded {title} to YouTube as a private draft: {_STUDIO_URL.format(video_id)}")
+        return 0
 
 
 def _command(args: argparse.Namespace) -> int:

@@ -117,15 +117,18 @@ class _NoRedirect(HTTPRedirectHandler):
         return None
 
 
-def _send(target: str, config: dict, event: dict) -> str | None:
+def _send(target: str, config: dict, event: dict, root: Path) -> str | None:
     payload = json.dumps(event)
     if target not in config:
         return "target is no longer configured"
     timeout = config.get("timeout_s", 120)
     try:
         if target == "command":
-            env = os.environ | {f"YAP_{key.upper()}": event[key] or ""
-                                for key in ("decision", "sha", "title", "path")}
+            env = os.environ | {
+                "YAP_STUDIO_DATA_DIR": str(root),
+                **{f"YAP_{key.upper()}": event[key] or ""
+                   for key in ("decision", "sha", "title", "path")},
+            }
             result = subprocess.run(config[target], input=payload, text=True, encoding="utf-8",
                                     errors="replace", timeout=timeout, capture_output=True, env=env)
             if result.returncode:
@@ -160,6 +163,7 @@ def _log(event: dict, target: str, outcome: str, at: float, detail: str = "") ->
 
 class _Watcher:
     def __init__(self, root: Path, config: dict, clock: Callable[[], float]) -> None:
+        self.root = root.expanduser().resolve()
         self.store = ReviewStore(root)
         self.directory = root / "decisions"
         self.state_path = root / "hooks-state.json"
@@ -260,7 +264,7 @@ class _Watcher:
                 item["attempts"] += 1
                 if first_attempt:
                     self.save()
-                error = _send(target, self.config, event)
+                error = _send(target, self.config, event, self.root)
                 now = self.clock()
             if error is None:
                 self.pending.remove(item)

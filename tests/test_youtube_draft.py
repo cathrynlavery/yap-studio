@@ -930,3 +930,37 @@ def test_upload_uses_checked_handle_after_rename_replacement(env, sample_videos,
     put_reqs = [r for r in env["fake"].requests if r["method"] == "PUT"]
     assert len(put_reqs) == 1
     assert put_reqs[0]["body"] == original_bytes
+
+
+@pytest.mark.skipif(os.name == "nt", reason="flock is POSIX only")
+def test_held_lock_exits_one_and_uploads_after_release(
+    env, sample_videos, monkeypatch, capsys,
+):
+    import fcntl
+
+    video = env["root"] / "locked.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    sha = _sha256(video)
+    _write_creds(env["config"])
+
+    env["data"].mkdir(parents=True, exist_ok=True)
+    state_file = env["data"] / "youtube-drafts.json"
+    initial_state = {"0" * 64: {"video_id": "existing123"}}
+    initial_text = json.dumps(initial_state)
+    state_file.write_text(initial_text, encoding="utf-8")
+
+    lock_file = env["data"] / "youtube-drafts.lock"
+    with lock_file.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert _invoke(monkeypatch, _event(video, title="Locked Clip")) == 1
+        err = capsys.readouterr().err
+        assert "another youtube upload" in err.lower()
+        assert env["fake"].requests == []
+        assert state_file.read_text(encoding="utf-8") == initial_text
+
+    assert _invoke(monkeypatch, _event(video, title="Locked Clip")) == 0
+    assert [r["method"] for r in env["fake"].requests] == ["POST", "POST", "PUT"]
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {
+        **initial_state,
+        sha: {"video_id": "vid123abc"},
+    }
