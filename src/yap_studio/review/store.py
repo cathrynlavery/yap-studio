@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -24,9 +25,13 @@ from yap_studio.project.lock import pid_alive
 from yap_studio.review.export import comment_from_dict, comment_to_dict
 from yap_studio.review.media import file_identity, stat_identity
 from yap_studio.review.model import (
+    ASK_CLIP_SUFFIXES,
     Comment,
     MediaFacts,
+    awaiting_answer,
     conform_comment,
+    normalize_answer,
+    normalize_ask_options,
     normalize_done,
     normalize_input,
     sorted_comments,
@@ -69,6 +74,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _COMMENT_ID = re.compile(r"c([1-9][0-9]*)\Z")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
 _CLIENT_IDS_SCHEMA = "yap-studio/review-client-ids@1"
+_MAX_ASK_CLIP_BYTES = 200 * 1024 * 1024
 _MISSING = object()
 _TRUST_FILE_METADATA = os.name == "posix"
 _HASH_READ_ERROR = (
@@ -412,6 +418,7 @@ class ReviewStore:
         sent = decision["notes_sent"]
         refs = {(ref["id"], ref["revision"]) for ref in (sent or {}).get("comments", ())}
         unsent = [item for item in comments if item.kind == "fix" and item.done is None
+                  and not awaiting_answer(item)
                   and (item.id, item.updated_at) not in refs]
         return {
             "approved": dict(decision["approved"]) if decision["approved"] else None,
@@ -485,7 +492,8 @@ class ReviewStore:
             decision["notes_sent"] = {
                 "sent_at": self._timestamp(),
                 "comments": [{"id": item.id, "revision": item.updated_at, "kind": item.kind}
-                             for item in sorted_comments(comments) if item.done is None],
+                             for item in sorted_comments(comments)
+                             if item.done is None and not awaiting_answer(item)],
             }
             self._write(self._decision_path(sha256), decision)
             return self._decision_view(decision, comments)
@@ -626,6 +634,128 @@ class ReviewStore:
                             {"schema": _CLIENT_IDS_SCHEMA, "ids": ids})
             return comment, True
 
+    def _next_updated_at(self, previous: str) -> str:
+        timestamp = self._timestamp()
+        if datetime.fromisoformat(timestamp) <= datetime.fromisoformat(previous):
+            return (datetime.fromisoformat(previous)
+                    + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return timestamp
+
+    def _store_ask_clip(
+        self, clip: str | os.PathLike[str] | None, parameter: str
+    ) -> dict | None:
+        if clip is None:
+            return None
+        if not isinstance(clip, (str, os.PathLike)):
+            raise ValidationError(parameter, "must be a clip path or null")
+        given = Path(os.fspath(clip))
+        suffix = given.suffix.lower()
+        if suffix not in ASK_CLIP_SUFFIXES:
+            raise ValidationError(parameter, "must end with .mp4, .mov, .m4v or .webm")
+        source = paths.validate_input(clip)
+        try:
+            if source.stat().st_size > _MAX_ASK_CLIP_BYTES:
+                raise ValidationError(parameter, "clip must be at most 200 MB")
+            digest = receipt.sha256_file(source)
+        except OSError as exc:
+            raise InputError(str(source), _HASH_READ_ERROR) from exc
+        clips_dir = self.root / "ask-clips"
+        target = clips_dir / f"{digest}{suffix}"
+        if not (target.is_file() and not target.is_symlink()):
+            tmp_path: Path | None = None
+            try:
+                clips_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path = clips_dir / f".ask_clip_{secrets.token_hex(12)}{suffix}"
+                shutil.copyfile(source, tmp_path)
+                os.replace(tmp_path, target)
+            except OSError as exc:
+                raise self._storage_error(exc) from exc
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+        return {"name": given.name, "sha256": digest}
+
+    def add_ask(
+        self,
+        sha256: str,
+        facts: MediaFacts,
+        data: dict,
+        *,
+        options: Sequence[str],
+        before: str | os.PathLike[str] | None = None,
+        after: str | os.PathLike[str] | None = None,
+    ) -> Comment:
+        """Save an agent question with one-tap options and optional content-addressed clips."""
+        clean_options = normalize_ask_options(options)
+        fields = normalize_input(data, facts)
+        if fields["kind"] != "fix" or fields["target"] is not None or fields["request"] is not None:
+            raise ValidationError("ask", "must be a fix with no target or request")
+        with self._write_lock():
+            review = self._review(sha256)
+            before_ref = self._store_ask_clip(before, "before")
+            after_ref = self._store_ask_clip(after, "after")
+            timestamp = self._timestamp()
+            ask = {
+                "options": clean_options,
+                "before": before_ref,
+                "after": after_ref,
+                "answer": None,
+            }
+            comment = Comment(
+                f"c{review['next_id']}",
+                **fields,
+                created_at=timestamp,
+                updated_at=timestamp,
+                ask=ask,
+            )
+            review["next_id"] += 1
+            review["media"] = self._media(facts)
+            review["comments"].append(comment_to_dict(comment))
+            self._write(self._review_path(sha256), review)
+            return comment
+
+    def answer_ask(self, sha256: str, comment_id: str, answer: dict | None) -> Comment:
+        """Save or clear a reviewer's answer to an agent ask, advancing updated_at."""
+        with self._write_lock():
+            review = self._review(sha256)
+            for position, item in enumerate(review["comments"]):
+                if item["id"] == comment_id:
+                    current = comment_from_dict(item)
+                    if current.ask is None:
+                        raise ValidationError(
+                            "answer", "only a question from the agent takes an answer"
+                        )
+                    self._check_comment_lock(sha256, comment_id)
+                    clean = normalize_answer(answer, current.ask["options"], at=self._timestamp())
+                    updated = replace(
+                        current,
+                        updated_at=self._next_updated_at(current.updated_at),
+                        ask={**current.ask, "answer": clean},
+                    )
+                    review["comments"][position] = comment_to_dict(updated)
+                    self._write(self._review_path(sha256), review)
+                    return updated
+            raise UnknownCommentError(comment_id)
+
+    def ask_clip(self, sha256: str, comment_id: str, side: str) -> Path:
+        """Return the content-addressed clip path for one side of an agent ask."""
+        if side not in ("before", "after"):
+            raise ValidationError("side", "must be 'before' or 'after'")
+        with self._lock:
+            review = self._review(sha256)
+            for item in review["comments"]:
+                if item["id"] == comment_id:
+                    comment = comment_from_dict(item)
+                    if comment.ask is None or comment.ask[side] is None:
+                        raise FileNotFoundError(f"no {side} clip for {comment_id}")
+                    clip = comment.ask[side]
+                    suffix = Path(clip["name"]).suffix.lower()
+                    path = self.root / "ask-clips" / f"{clip['sha256']}{suffix}"
+                    if not path.is_file() or path.is_symlink():
+                        raise FileNotFoundError(str(path))
+                    return path
+            raise UnknownCommentError(comment_id)
+
     def update_comment(
         self, sha256: str, facts: MediaFacts, comment_id: str, data: dict
     ) -> Comment:
@@ -634,14 +764,13 @@ class ReviewStore:
             review = self._review(sha256)
             for position, item in enumerate(review["comments"]):
                 if item["id"] == comment_id:
+                    current = comment_from_dict(item)
+                    if current.ask is not None:
+                        raise ValidationError("ask", "answer the question instead of editing it")
                     self._check_comment_lock(sha256, comment_id)
-                    current = conform_comment(comment_from_dict(item), facts)
+                    current = conform_comment(current, facts)
                     fields = normalize_input(data, facts, partial=True, current=current)
-                    timestamp = self._timestamp()
-                    if (datetime.fromisoformat(timestamp)
-                            <= datetime.fromisoformat(current.updated_at)):
-                        timestamp = (datetime.fromisoformat(current.updated_at)
-                                     + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    timestamp = self._next_updated_at(current.updated_at)
                     updated = Comment(
                         comment_id,
                         **fields,
@@ -932,6 +1061,8 @@ class ReviewStore:
                 ids.add(comment.id)
                 if comment.id not in saved:
                     raise UnknownCommentError(comment.id)
+                if awaiting_answer(comment):
+                    raise ValidationError("comments", "cannot send an unanswered ask")
                 self._check_comment_lock(sha256, comment.id)
                 if comment_to_dict(comment) != saved[comment.id]:
                     raise RoundConflictError(

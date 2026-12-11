@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import platform
 import re
 import signal
@@ -582,6 +583,108 @@ def _review_done(args: argparse.Namespace) -> int:
         print(f"Reopened {comment.id}.")
     else:
         print(f"Marked {comment.id} done by {comment.done['by']}.")
+    return 0
+
+
+def _parse_ask_seconds(value: str, parameter: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError as exc:
+        raise ValidationError(parameter, "must be a finite non-negative number") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValidationError(parameter, "must be a finite non-negative number")
+    return seconds
+
+
+def _parse_ask_pin(value: str) -> tuple[float, float]:
+    parts = value.split(",")
+    if len(parts) != 2:
+        raise ValidationError("pin", "must be X,Y fractions from 0 to 1")
+    try:
+        return float(parts[0].strip()), float(parts[1].strip())
+    except ValueError as exc:
+        raise ValidationError("pin", "must be X,Y fractions from 0 to 1") from exc
+
+
+def _review_ask(args: argparse.Namespace) -> int:
+    """Post a one-tap question from the agent on a reviewed video or cover."""
+    from yap_studio.checks.model import format_time
+    from yap_studio.feedback.versions import complete_pending_rollback, load_versions
+    from yap_studio.review.export import comment_to_dict
+    from yap_studio.review.media import probe_media
+    from yap_studio.review.model import frame_at, frame_time_text
+    from yap_studio.review.store import ReviewStore, data_dir
+    from yap_studio.taste.covers import is_cover
+
+    try:
+        media_path = Path(args.media)
+        if media_path.is_dir() and (media_path / "project.json").is_file():
+            complete_pending_rollback(media_path)
+            manifests = load_versions(media_path)
+            if not manifests:
+                error = InputError(str(media_path), "no saved project versions")
+                error.suggested_action = "Run yap-studio versions save first."
+                raise error
+            media_path = manifests[-1].media_path
+
+        cover = is_cover(media_path)
+        if cover:
+            if args.to is not None:
+                raise ValidationError("to", "cannot use --to on a cover image")
+            at_s = 0.0 if args.at is None else _parse_ask_seconds(args.at, "at")
+            to_s = None
+        else:
+            if args.at is None:
+                raise ValidationError("at", "is required for a video")
+            at_s = _parse_ask_seconds(args.at, "at")
+            to_s = None if args.to is None else _parse_ask_seconds(args.to, "to")
+            if to_s is not None and to_s <= at_s:
+                raise ValidationError("to", "must be greater than --at")
+        options = args.options.split(",")
+        pin_xy = None if args.pin is None else _parse_ask_pin(args.pin)
+
+        store = ReviewStore(data_dir())
+        sha256 = store.hash_media(media_path).sha256
+        facts = store.review_facts(sha256) or probe_media(media_path).facts(sha256)
+
+        data: dict[str, object] = {"text": args.question}
+        if facts.cfr:
+            if facts.fps is None or facts.fps <= 0:
+                raise ValidationError("fps", "must be positive for constant frame rate media")
+            start_frame = frame_at(at_s, facts.fps)
+            data["start_frame"] = start_frame
+            if to_s is not None:
+                data["end_frame"] = frame_at(to_s, facts.fps)
+            if pin_xy is not None:
+                data["pin"] = {"x": pin_xy[0], "y": pin_xy[1], "frame": start_frame}
+        else:
+            data["start_s"] = at_s
+            if to_s is not None:
+                data["end_s"] = to_s
+            if pin_xy is not None:
+                data["pin"] = {"x": pin_xy[0], "y": pin_xy[1], "time_s": at_s}
+
+        comment = store.add_ask(
+            sha256,
+            facts,
+            data,
+            options=options,
+            before=args.before,
+            after=args.after,
+        )
+    except YapError as exc:
+        _review_error(exc, json_output=args.json)
+        return 2
+
+    if args.json:
+        print(json.dumps(comment_to_dict(comment)))
+    else:
+        moment = (
+            frame_time_text(comment.start_frame, facts.fps)
+            if facts.cfr and facts.fps is not None and comment.start_frame is not None
+            else format_time(comment.start_s)
+        )
+        print(f"Asked {comment.id} at {moment}.")
     return 0
 
 
@@ -2057,6 +2160,28 @@ def _argument_parser(arguments: list[str]) -> tuple[argparse.ArgumentParser, lis
         parser.add_argument("--json", action="store_true")
         parser.set_defaults(func=_review_done)
         arguments = arguments[2:]
+    elif arguments[:2] == ["review", "ask"]:
+        parser = argparse.ArgumentParser(
+            prog="yap-studio review ask",
+            description="post a one-tap question on a reviewed video or cover")
+        parser.add_argument("media", metavar="MEDIA")
+        parser.add_argument("--question", required=True, metavar="TEXT",
+                            help="question to show on the review page")
+        parser.add_argument(
+            "--at", metavar="SECONDS",
+            help="moment in seconds (required for videos; defaults to 0 for covers)",
+        )
+        parser.add_argument("--to", metavar="SECONDS",
+                            help="optional end time in seconds for a range on a video")
+        parser.add_argument("--options", default="Yes,No", metavar="A,B",
+                            help="2 to 4 comma-separated one-tap answer choices (default: Yes,No)")
+        parser.add_argument("--before", metavar="CLIP", help="optional before clip")
+        parser.add_argument("--after", metavar="CLIP", help="optional after clip")
+        parser.add_argument("--pin", metavar="X,Y",
+                            help="optional spot on the frame as fractions 0..1, e.g. 0.4,0.3")
+        parser.add_argument("--json", action="store_true")
+        parser.set_defaults(func=_review_ask)
+        arguments = arguments[2:]
     elif arguments[:2] == ["words", "fix"]:
         parser = argparse.ArgumentParser(prog="yap-studio words fix")
         parser.add_argument("directory", metavar="DIR")
@@ -2090,8 +2215,9 @@ def _argument_parser(arguments: list[str]) -> tuple[argparse.ArgumentParser, lis
 def _main(argv: Sequence[str] | None = None) -> int:
     """Run the command line interface."""
     tools.add_homebrew_path()
-    parser, arguments = _argument_parser(list(sys.argv[1:] if argv is None else argv))
-    if arguments[:1] in (["review"], ["voice"]) and "--json" in arguments:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    parser, arguments = _argument_parser(raw)
+    if raw[:1] in (["review"], ["voice"]) and "--json" in raw:
         captured = StringIO()
         parse_exit = None
         with redirect_stderr(captured):

@@ -5,9 +5,11 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from fractions import Fraction
+from pathlib import Path
 from typing import Literal
 
 from yap_studio.checks.model import format_time
@@ -16,6 +18,8 @@ from yap_studio.errors import ValidationError
 Kind = Literal["keep", "fix"]
 Target = Literal["story", "speech", "caption", "element", "video"]
 TARGETS: tuple[Target, ...] = ("story", "speech", "caption", "element", "video")
+ASK_CLIP_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".m4v", ".webm"})
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 def legacy_kind(label: str) -> Kind:
@@ -62,6 +66,7 @@ class Comment:
     request: dict | None = None
     pin: dict | None = None
     done: dict | None = None
+    ask: dict | None = None
 
 
 def _done_text(value: object, limit: int, parameter: str) -> str:
@@ -92,6 +97,115 @@ def validate_stored_done(value: object) -> dict:
         raise ValidationError("done", "must contain exactly at, by and note")
     datetime.fromisoformat(value["at"])
     return normalize_done({"by": value["by"], "note": value["note"]}, at=value["at"])
+
+
+def _one_line_text(value: object, limit: int, parameter: str) -> str:
+    if not isinstance(value, str):
+        raise ValidationError(parameter, "must be a string")
+    if any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in value):
+        raise ValidationError(parameter, f"must be 1 to {limit} characters on one line")
+    text = value.strip()
+    if not 1 <= len(text) <= limit:
+        raise ValidationError(parameter, f"must be 1 to {limit} characters on one line")
+    return text
+
+
+def _validate_utc_timestamp(value: object, parameter: str) -> str:
+    if not isinstance(value, str) or value != value.strip() or (
+        "T" not in value and "t" not in value and " " not in value
+    ):
+        raise ValidationError(parameter, "must be an ISO UTC timestamp")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValidationError(parameter, "must be an ISO UTC timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ValidationError(parameter, "must be an ISO UTC timestamp")
+    return value
+
+
+def normalize_ask_options(value: object) -> list[str]:
+    """Validate 2 to 4 unique one-line option strings for an agent ask."""
+    if not isinstance(value, (list, tuple)) or not 2 <= len(value) <= 4:
+        raise ValidationError("options", "must list 2 to 4 unique options")
+    options: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        option = _one_line_text(item, 40, "options")
+        if option in seen:
+            raise ValidationError("options", "options must be unique")
+        seen.add(option)
+        options.append(option)
+    return options
+
+
+def _validate_ask_clip(value: object, parameter: str) -> dict | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"name", "sha256"}:
+        raise ValidationError(parameter, "must be null or contain name and sha256")
+    name = value["name"]
+    if (
+        not isinstance(name, str)
+        or not 1 <= len(name) <= 255
+        or any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in name)
+        or "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or Path(name).name != name
+        or Path(name).suffix.lower() not in ASK_CLIP_SUFFIXES
+    ):
+        raise ValidationError(f"{parameter}.name", "must end with .mp4, .mov, .m4v or .webm")
+    sha256 = value["sha256"]
+    if not isinstance(sha256, str) or _SHA256.fullmatch(sha256) is None:
+        raise ValidationError(f"{parameter}.sha256", "must be a lowercase SHA-256 digest")
+    return {"name": name, "sha256": sha256}
+
+
+def normalize_answer(value: object, options: Sequence[str], *, at: str) -> dict | None:
+    """Validate a reviewer's answer to an agent ask; None clears it."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) != {"choice", "by"}:
+        raise ValidationError("answer", "must contain choice and by")
+    choice = value["choice"]
+    if not isinstance(choice, str) or choice not in options:
+        raise ValidationError("answer.choice", "must be one of the options")
+    by = _one_line_text(value["by"], 100, "answer.by")
+    timestamp = _validate_utc_timestamp(at, "answer.at")
+    return {"choice": choice, "by": by, "at": timestamp}
+
+
+def validate_stored_ask(value: object) -> dict:
+    """Validate the complete stored ask record."""
+    if not isinstance(value, dict) or set(value) != {"options", "before", "after", "answer"}:
+        raise ValidationError("ask", "must contain exactly options, before, after and answer")
+    if not isinstance(value["options"], list):
+        raise ValidationError("options", "must list 2 to 4 unique options")
+    options = normalize_ask_options(value["options"])
+    before = _validate_ask_clip(value["before"], "ask.before")
+    after = _validate_ask_clip(value["after"], "ask.after")
+    raw_answer = value["answer"]
+    if raw_answer is None:
+        answer = None
+    else:
+        if (
+            not isinstance(raw_answer, dict)
+            or set(raw_answer) != {"choice", "by", "at"}
+            or not isinstance(raw_answer["at"], str)
+        ):
+            raise ValidationError("answer", "must contain exactly choice, by and at")
+        answer = normalize_answer(
+            {"choice": raw_answer["choice"], "by": raw_answer["by"]},
+            options,
+            at=raw_answer["at"],
+        )
+    return {"options": options, "before": before, "after": after, "answer": answer}
+
+
+def awaiting_answer(comment: Comment) -> bool:
+    """Return whether a comment is an open agent ask still waiting for an answer."""
+    return comment.ask is not None and comment.done is None and comment.ask["answer"] is None
 
 
 _PIN_SPAN_ERROR = "must be on a frame inside the note; move or remove the pin"
