@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -8,9 +9,11 @@ import shutil
 import stat
 import sys
 import threading
+import webbrowser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 
@@ -88,6 +91,7 @@ class _FakeYouTube:
         self.put_failures = 0
         self.query_status = 308
         self.query_range: str | None = None
+        self.refresh_token: str | None = "rtok-login"
         self.server: HTTPServer | None = None
         self._thread: threading.Thread | None = None
 
@@ -108,7 +112,14 @@ class _FakeYouTube:
                 body = self.rfile.read(length)
                 self._record(body)
                 if self.path == "/token":
-                    payload = json.dumps({"access_token": "access-xyz"}).encode("utf-8")
+                    form = parse_qs(body.decode("utf-8"))
+                    data = {"access_token": "access-xyz"}
+                    if (
+                        form.get("grant_type") == ["authorization_code"]
+                        and state.refresh_token is not None
+                    ):
+                        data["refresh_token"] = state.refresh_token
+                    payload = json.dumps(data).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload)))
@@ -192,6 +203,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("no_proxy", "")
     fake = _FakeYouTube()
     fake.start()
+    monkeypatch.setattr(youtube_draft, "AUTH_URL", f"http://127.0.0.1:{fake.port}/auth")
     monkeypatch.setattr(youtube_draft, "TOKEN_URL", f"http://127.0.0.1:{fake.port}/token")
     monkeypatch.setattr(
         youtube_draft,
@@ -536,3 +548,241 @@ def test_title_and_chapters_from_saved_version_manifest(env, sample_videos, monk
     session_body = json.loads(env["fake"].requests[1]["body"].decode("utf-8"))
     assert session_body["snippet"]["title"] == "Saved Version Title"
     assert session_body["snippet"]["description"] == chapters
+
+
+def _write_client_secrets(path: Path, payload: dict | None = None) -> Path:
+    data = payload if payload is not None else {
+        "installed": {
+            "client_id": "cid-desktop",
+            "client_secret": "csec-desktop",
+        }
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def _get_local(url: str) -> tuple[int, str]:
+    try:
+        with youtube_draft._opener().open(url, timeout=5) as response:
+            return response.status, response.read().decode("utf-8")
+    except HTTPError as exc:
+        body = exc.read().decode("utf-8")
+        exc.close()
+        return exc.code, body
+
+
+class _UnreadableStdin:
+    def read(self, *args, **kwargs):
+        raise AssertionError("--login must not read stdin")
+
+
+def test_login_happy_path_then_upload(env, sample_videos, monkeypatch, capsys):
+    secrets_file = _write_client_secrets(env["root"] / "client_secrets.json")
+    opened: list[str] = []
+    callback_results: list[tuple[int, str]] = []
+    threads: list[threading.Thread] = []
+
+    def fake_open(url: str) -> bool:
+        opened.append(url)
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == youtube_draft.AUTH_URL
+        assert query["response_type"] == ["code"]
+        assert query["scope"] == ["https://www.googleapis.com/auth/youtube.upload"]
+        assert query["access_type"] == ["offline"]
+        assert query["prompt"] == ["consent"]
+        assert query["code_challenge_method"] == ["S256"]
+        assert query["client_id"] == ["cid-desktop"]
+        redirect_uri = query["redirect_uri"][0]
+        redirect_parts = urlsplit(redirect_uri)
+        assert redirect_parts.scheme == "http"
+        assert redirect_parts.hostname == "127.0.0.1"
+        assert redirect_parts.port and redirect_parts.port > 0
+        assert redirect_parts.path == "/"
+        state = query["state"][0]
+        assert len(state) >= 16
+
+        def send_callback() -> None:
+            # Browser favicon request must be ignored without completing sign-in.
+            favicon_status, _ = _get_local(f"{redirect_uri}favicon.ico")
+            assert favicon_status == 404
+            callback_url = f"{redirect_uri}?{urlencode({'code': 'abc', 'state': state})}"
+            callback_results.append(_get_local(callback_url))
+
+        thread = threading.Thread(target=send_callback)
+        threads.append(thread)
+        thread.start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", fake_open)
+    monkeypatch.setattr(sys, "stdin", _UnreadableStdin())
+
+    assert main(["hooks", "youtube-draft", "--login", str(secrets_file)]) == 0
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert len(opened) == 1
+    assert len(callback_results) == 1
+    status, html = callback_results[0]
+    assert status == 200
+    assert "Signed in. You can close this tab." in html
+
+    out = capsys.readouterr()
+    creds_path = env["config"] / "youtube-oauth.json"
+    assert opened[0] in out.out
+    assert str(creds_path) in out.out
+    assert "nothing was uploaded" in out.out.lower()
+
+    assert len(env["fake"].requests) == 1
+    token_req = env["fake"].requests[0]
+    assert token_req["method"] == "POST"
+    assert token_req["path"] == "/token"
+    token_form = parse_qs(token_req["body"].decode("utf-8"))
+    assert token_form["grant_type"] == ["authorization_code"]
+    assert token_form["code"] == ["abc"]
+    assert token_form["client_id"] == ["cid-desktop"]
+    assert token_form["client_secret"] == ["csec-desktop"]
+    auth_query = parse_qs(urlsplit(opened[0]).query)
+    assert token_form["redirect_uri"] == auth_query["redirect_uri"]
+    verifier = token_form["code_verifier"][0]
+    expected_challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
+        .rstrip(b"=")
+        .decode("ascii")
+    )
+    assert expected_challenge == auth_query["code_challenge"][0]
+
+    saved = json.loads(creds_path.read_text(encoding="utf-8"))
+    assert saved == {
+        "client_id": "cid-desktop",
+        "client_secret": "csec-desktop",
+        "refresh_token": "rtok-login",
+    }
+    if os.name != "nt":
+        assert stat.S_IMODE(creds_path.stat().st_mode) == 0o600
+
+    # A normal upload run works with the saved credentials file.
+    env["fake"].requests.clear()
+    video = env["root"] / "after-login.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    assert _invoke(monkeypatch, _event(video, title="After Login")) == 0
+    reqs = env["fake"].requests
+    assert [r["method"] for r in reqs] == ["POST", "POST", "PUT"]
+    refresh_form = parse_qs(reqs[0]["body"].decode("utf-8"))
+    assert refresh_form == {
+        "client_id": ["cid-desktop"],
+        "client_secret": ["csec-desktop"],
+        "refresh_token": ["rtok-login"],
+        "grant_type": ["refresh_token"],
+    }
+
+
+def test_login_wrong_state_fails_without_writing_or_token_request(env, monkeypatch, capsys):
+    secrets_file = _write_client_secrets(env["root"] / "client_secrets.json")
+    threads: list[threading.Thread] = []
+
+    def fake_open(url: str) -> bool:
+        redirect_uri = parse_qs(urlsplit(url).query)["redirect_uri"][0]
+
+        def send_callback() -> None:
+            status, _ = _get_local(f"{redirect_uri}?code=abc&state=wrong-state")
+            assert status == 400
+
+        thread = threading.Thread(target=send_callback)
+        threads.append(thread)
+        thread.start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", fake_open)
+
+    rc = main(["hooks", "youtube-draft", "--login", str(secrets_file)])
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert rc == 2
+    assert "state" in capsys.readouterr().err.lower()
+    assert not (env["config"] / "youtube-oauth.json").exists()
+    assert env["fake"].requests == []
+
+
+def test_login_missing_refresh_token_exits_two_without_writing(env, monkeypatch, capsys):
+    secrets_file = _write_client_secrets(env["root"] / "client_secrets.json")
+    env["fake"].refresh_token = None
+    threads: list[threading.Thread] = []
+
+    def fake_open(url: str) -> bool:
+        query = parse_qs(urlsplit(url).query)
+        callback_url = (
+            f"{query['redirect_uri'][0]}?"
+            f"{urlencode({'code': 'abc', 'state': query['state'][0]})}"
+        )
+        thread = threading.Thread(target=_get_local, args=(callback_url,))
+        threads.append(thread)
+        thread.start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", fake_open)
+
+    rc = main(["hooks", "youtube-draft", "--login", str(secrets_file)])
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert rc == 2
+    assert "refresh_token" in capsys.readouterr().err
+    assert not (env["config"] / "youtube-oauth.json").exists()
+
+
+def test_login_rejects_web_and_incomplete_client_secrets(env, monkeypatch, capsys):
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+
+    web_file = _write_client_secrets(
+        env["root"] / "web.json",
+        {"web": {"client_id": "cid-web", "client_secret": "csec-web"}},
+    )
+    assert main(["hooks", "youtube-draft", "--login", str(web_file)]) == 2
+    err = capsys.readouterr().err
+    assert "desktop app" in err.lower()
+    assert not (env["config"] / "youtube-oauth.json").exists()
+    assert opened == []
+    assert env["fake"].requests == []
+
+    missing_keys = _write_client_secrets(
+        env["root"] / "incomplete.json",
+        {"installed": {"client_id": "only-id"}},
+    )
+    assert main(["hooks", "youtube-draft", "--login", str(missing_keys)]) == 2
+    err = capsys.readouterr().err
+    assert "desktop app" in err.lower()
+    assert not (env["config"] / "youtube-oauth.json").exists()
+    assert opened == []
+    assert env["fake"].requests == []
+
+
+def test_login_callback_error_and_timeout(env, monkeypatch, capsys):
+    secrets_file = _write_client_secrets(env["root"] / "client_secrets.json")
+    threads: list[threading.Thread] = []
+
+    def fake_open_error(url: str) -> bool:
+        redirect_uri = parse_qs(urlsplit(url).query)["redirect_uri"][0]
+        thread = threading.Thread(
+            target=_get_local, args=(f"{redirect_uri}?error=access_denied",)
+        )
+        threads.append(thread)
+        thread.start()
+        return True
+
+    monkeypatch.setattr(webbrowser, "open", fake_open_error)
+    assert main(["hooks", "youtube-draft", "--login", str(secrets_file)]) == 2
+    for thread in threads:
+        thread.join(timeout=5)
+    assert "access_denied" in capsys.readouterr().err
+    assert not (env["config"] / "youtube-oauth.json").exists()
+    assert env["fake"].requests == []
+
+    monkeypatch.setattr(youtube_draft, "LOGIN_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(webbrowser, "open", lambda url: True)
+    assert main(["hooks", "youtube-draft", "--login", str(secrets_file)]) == 2
+    assert "timed out" in capsys.readouterr().err.lower()
+    assert not (env["config"] / "youtube-oauth.json").exists()
+    assert env["fake"].requests == []

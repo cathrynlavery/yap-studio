@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import os
 import re
@@ -10,11 +12,14 @@ import secrets
 import stat
 import subprocess
 import sys
+import threading
+import webbrowser
 from http.client import HTTPException
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import TextIO
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from yap_studio import ffmpeg
@@ -26,12 +31,23 @@ from yap_studio.style.library import config_root
 from yap_studio.taste.covers import is_cover
 from yap_studio.youtube_chapters import version_chapters
 
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+LOGIN_TIMEOUT_S = 300
 
+_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 _PRIVACY_STATUS = "private"
 _STUDIO_URL = "https://studio.youtube.com/video/{}/edit"
 _CREDENTIAL_KEYS = ("client_id", "client_secret", "refresh_token")
+_SIGNED_IN_HTML = (
+    "<!doctype html><title>Signed in</title>"
+    "<p>Signed in. You can close this tab.</p>\n"
+)
+_SIGN_IN_FAILED_HTML = (
+    "<!doctype html><title>Sign-in failed</title>"
+    "<p>Sign-in failed. You can close this tab.</p>\n"
+)
 _VERSION_DIR = re.compile(r"v[1-9][0-9]*")
 _RANGE_HEADER = re.compile(r"bytes=0-(\d+)", re.I)
 _NON_VIDEO_REASONS = frozenset({
@@ -76,6 +92,10 @@ def _load_event(stream: TextIO) -> tuple[dict, str]:
     if not isinstance(event, dict):
         raise _UserError("expected a decision event JSON object on stdin")
     return event, raw
+
+
+def _credentials_path() -> Path:
+    return config_root() / "youtube-oauth.json"
 
 
 def _missing_credentials_error(path: Path) -> _UserError:
@@ -129,12 +149,12 @@ def _load_state(path: Path) -> dict:
     return data
 
 
-def _save_state(path: Path, state: dict) -> None:
+def _write_private_json(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    payload = (json.dumps(state, indent=2) + "\n").encode("utf-8")
+    payload = (json.dumps(data, indent=2) + "\n").encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     while True:
-        temporary = path.parent / f".youtube-drafts.{secrets.token_hex(8)}.tmp"
+        temporary = path.parent / f".{path.name}.{secrets.token_hex(8)}.tmp"
         try:
             fd = os.open(temporary, flags, 0o600)
         except FileExistsError:
@@ -149,6 +169,211 @@ def _save_state(path: Path, state: dict) -> None:
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _save_state(path: Path, state: dict) -> None:
+    _write_private_json(path, state)
+
+
+def _load_client_secrets(path: Path) -> tuple[str, str]:
+    resolved = path.expanduser()
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise _UserError(f"cannot read client secrets {resolved}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise _UserError(
+            f"{resolved} is not a Google OAuth client secrets file; "
+            "create a Desktop app OAuth client in Google Cloud Console"
+        )
+    installed = data.get("installed")
+    if not isinstance(installed, dict):
+        if "web" in data:
+            raise _UserError(
+                f"{resolved} is a web OAuth client; "
+                "create a Desktop app OAuth client in Google Cloud Console instead"
+            )
+        raise _UserError(
+            f"{resolved} is missing an 'installed' section; "
+            "create a Desktop app OAuth client in Google Cloud Console"
+        )
+    client_id = installed.get("client_id")
+    client_secret = installed.get("client_secret")
+    if (
+        not isinstance(client_id, str)
+        or not client_id.strip()
+        or not isinstance(client_secret, str)
+        or not client_secret.strip()
+    ):
+        raise _UserError(
+            f"{resolved} is missing client_id or client_secret; "
+            "create a Desktop app OAuth client in Google Cloud Console"
+        )
+    return client_id, client_secret
+
+
+def _pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def _wait_for_callback(client_id: str, state: str, code_challenge: str) -> tuple[str, str]:
+    done = threading.Event()
+    result: dict[str, str] = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send_html(self, status: int, body: str) -> None:
+            payload = body.encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(payload)
+            self.wfile.flush()
+
+        def do_GET(self) -> None:
+            parsed = urlsplit(self.path)
+            if parsed.path != "/":
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if done.is_set():
+                self.send_response(410)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if "error" in query:
+                error = query["error"][0] or "unknown error"
+                description = query.get("error_description", [""])[0].strip()
+                detail = f"{error}: {description}" if description else error
+                result["error"] = f"Google sign-in failed: {detail}"
+                self._send_html(400, _SIGN_IN_FAILED_HTML)
+                done.set()
+                return
+            if "code" not in query and "state" not in query:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            received_state = query.get("state", [""])[0]
+            code = query.get("code", [""])[0]
+            if not secrets.compare_digest(received_state, state):
+                result["error"] = "OAuth state mismatch; try signing in again"
+                self._send_html(400, _SIGN_IN_FAILED_HTML)
+                done.set()
+                return
+            if not code:
+                result["error"] = "OAuth callback missing authorization code"
+                self._send_html(400, _SIGN_IN_FAILED_HTML)
+                done.set()
+                return
+            result["code"] = code
+            self._send_html(200, _SIGNED_IN_HTML)
+            done.set()
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    redirect_uri = f"http://127.0.0.1:{server.server_port}/"
+    query = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": _UPLOAD_SCOPE,
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+    })
+    separator = "&" if "?" in AUTH_URL else "?"
+    auth_url = f"{AUTH_URL}{separator}{query}"
+
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.05},
+        daemon=True,
+    )
+    thread.start()
+    try:
+        print(f"Open this URL to sign in:\n{auth_url}", flush=True)
+        try:
+            webbrowser.open(auth_url)
+        except (webbrowser.Error, OSError):
+            pass
+        if not done.wait(timeout=LOGIN_TIMEOUT_S):
+            raise _UserError(f"timed out waiting for sign-in after {LOGIN_TIMEOUT_S}s")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    if "error" in result:
+        raise _UserError(result["error"])
+    return result["code"], redirect_uri
+
+
+def _exchange_code(
+    client_id: str,
+    client_secret: str,
+    code: str,
+    code_verifier: str,
+    redirect_uri: str,
+) -> str:
+    body = urlencode({
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "code": code,
+        "code_verifier": code_verifier,
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }).encode("utf-8")
+    request = Request(
+        TOKEN_URL,
+        data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        method="POST",
+    )
+    try:
+        with _opener().open(request, timeout=_REQUEST_TIMEOUT_S) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise _UploadError(_http_error_message("token exchange failed", exc)) from exc
+    except (URLError, HTTPException, OSError, UnicodeDecodeError, ValueError) as exc:
+        raise _UploadError(f"token exchange failed: {exc}") from exc
+    refresh_token = payload.get("refresh_token") if isinstance(payload, dict) else None
+    if not isinstance(refresh_token, str) or not refresh_token.strip():
+        raise _UserError(
+            "Google did not return a refresh_token. "
+            "Revoke this app's access in your Google Account and run --login again."
+        )
+    return refresh_token
+
+
+def login(client_secrets: Path | str) -> int:
+    """Sign in with a Google Desktop app client secrets file and save credentials."""
+    client_id, client_secret = _load_client_secrets(Path(client_secrets))
+    state = secrets.token_urlsafe(32)
+    code_verifier, code_challenge = _pkce_pair()
+    code, redirect_uri = _wait_for_callback(client_id, state, code_challenge)
+    refresh_token = _exchange_code(client_id, client_secret, code, code_verifier, redirect_uri)
+    creds_path = _credentials_path()
+    _write_private_json(
+        creds_path,
+        {
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "refresh_token": refresh_token,
+        },
+    )
+    print(f"Saved YouTube credentials to {creds_path}. Nothing was uploaded.")
+    return 0
 
 
 def _matched_version(path: Path, sha: str) -> VersionManifest | None:
@@ -448,7 +673,7 @@ def run(vertical: list[str] | None = None, *, stdin: TextIO | None = None) -> in
             print(f"Already uploaded to YouTube: {_STUDIO_URL.format(existing_id)}")
             return 0
 
-    creds = _load_credentials(config_root() / "youtube-oauth.json")
+    creds = _load_credentials(_credentials_path())
     size = path.stat().st_size
     if size <= 0:
         raise _UserError(f"video file is empty: {path}")
@@ -491,6 +716,10 @@ def run(vertical: list[str] | None = None, *, stdin: TextIO | None = None) -> in
 
 def _command(args: argparse.Namespace) -> int:
     try:
+        if args.login is not None:
+            if args.vertical is not None:
+                raise _UserError("--login cannot be combined with --vertical")
+            return login(args.login)
         return run(vertical=args.vertical)
     except _UserError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -505,6 +734,12 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     parser = subparsers.add_parser(
         "youtube-draft",
         help="upload approved horizontal videos as private YouTube drafts",
+    )
+    parser.add_argument(
+        "--login",
+        type=Path,
+        metavar="CLIENT_SECRETS",
+        help="sign in with a Google Desktop app client secrets JSON and save credentials",
     )
     parser.add_argument(
         "--vertical",
