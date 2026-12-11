@@ -192,6 +192,49 @@ def _series_status(series: ReviewSeries, store: ReviewStore) -> dict[str, str]:
     return {"state": "open", "label": "Not reviewed"}
 
 
+def _project_folder(media_path: Path) -> Path | None:
+    """Find a project folder holding project.json one or two levels above media_path."""
+    try:
+        base = media_path.absolute()
+    except OSError:
+        return None
+    for candidate in (base.parent.parent, base.parent.parent.parent):
+        try:
+            if (candidate / "project.json").is_file():
+                return candidate.resolve()
+        except (OSError, RuntimeError):
+            continue
+    return None
+
+
+def _short_parent(media_path: Path) -> tuple[Path, str] | None:
+    """Return a short video's resolved parent project folder and display name, if any."""
+    folder = _project_folder(media_path)
+    if folder is None:
+        return None
+    short_path = folder / "short.json"
+    try:
+        if not short_path.is_file():
+            return None
+        data = json.loads(short_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    parent_ref = data.get("parent")
+    if not isinstance(parent_ref, str) or not parent_ref.strip():
+        return None
+    try:
+        parent_dir = (folder / parent_ref).resolve()
+        if parent_dir == folder or not parent_dir.is_dir():
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    raw_name = data.get("parent_name")
+    name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else parent_dir.name
+    return parent_dir, name or str(parent_dir)
+
+
 def _service_worker() -> bytes:
     """The offline worker, versioned by the static files so a new build replaces it."""
     names = sorted(path.name for path in _STATIC.iterdir()
@@ -1488,6 +1531,8 @@ class ReviewServer:
 
             def _list_page(self) -> None:
                 items: list[str] = []
+                parent_indices: dict[Path, int] = {}
+                open_shorts: dict[Path, tuple[str, list[str]]] = {}
                 approved: list[str] = []
                 scrapped: list[str] = []
                 listing = self._list_json()
@@ -1560,9 +1605,7 @@ class ReviewServer:
                         continue
                     flush_covers()
                     last_video = (number, video.media.name)
-                    bucket = (scrapped if state == "scrapped" else
-                              approved if state == "approved" else items)
-                    bucket.append(
+                    row = (
                         f'<li><a href="{link}"><img class="review-thumbnail" '
                         f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
                         'alt="" loading="lazy" width="160" height="90">'
@@ -1571,7 +1614,39 @@ class ReviewServer:
                         f'<span class="muted">{escape(length, quote=True)}</span>'
                         f'{tags}</span></a>{undo}</li>'
                     )
+                    if state == "scrapped":
+                        scrapped.append(row)
+                    elif state == "approved":
+                        approved.append(row)
+                    else:
+                        short = _short_parent(video.media.path)
+                        if short is not None:
+                            parent_dir, parent_name = short
+                            group = open_shorts.setdefault(parent_dir, (parent_name, []))
+                            group[1].append(row)
+                        else:
+                            folder = _project_folder(video.media.path)
+                            if folder is not None:
+                                parent_indices.setdefault(folder, len(items))
+                            items.append(row)
                 flush_covers()
+                for parent_dir, (parent_name, short_rows) in open_shorts.items():
+                    escaped_parent = escape(parent_name, quote=True)
+                    index = parent_indices.get(parent_dir)
+                    if index is not None:
+                        nested = (
+                            f'\n<ul class="review-list review-shorts" '
+                            f'aria-label="Shorts from {escaped_parent}">'
+                            + "\n".join(short_rows) + "</ul>"
+                        )
+                        items[index] = items[index].removesuffix("</li>") + f"{nested}</li>"
+                    else:
+                        items.append(
+                            '<li class="review-shorts-group"><section class="shorts-group">'
+                            f'<h2>Shorts: {escaped_parent}</h2>'
+                            '<ul class="review-list">' + "\n".join(short_rows) + "</ul>"
+                            "</section></li>"
+                        )
                 ordered = sorted(listing["videos"], key=lambda item: item["cover"])
                 start = next((item for item in ordered
                               if item["status"] and item["status"]["state"] == "open"), None)
