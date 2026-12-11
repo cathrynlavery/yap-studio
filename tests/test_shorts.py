@@ -1161,6 +1161,57 @@ def test_make_omits_removals_when_none_kept(tmp_path: Path) -> None:
     assert not (child / "removals.json").exists()
 
 
+def test_make_keeps_removed_false_start_before_first_kept_word(tmp_path: Path) -> None:
+    kept_specs = [
+        (["First", "line", "opens", "here."], 2.0, 11.0, None),
+        (["Second", "line", "keeps", "going!"], 11.5, 20.5, None),
+        (["Third", "line", "asks", "why?"], 21.0, 30.0, None),
+        (["Fourth", "line", "crosses", "thirty."], 30.5, 39.5, None),
+        (["Fifth", "line", "wraps", "up."], 40.0, 49.0, None),
+    ]
+    cut_words = [
+        {**word, "id": f"t1:{idx}"}
+        for idx, word in enumerate(_make_words(kept_specs), start=1)
+    ]
+    false_start = {"id": "t1:0", "text": "Um", "start": 0.4, "end": 0.9, "conf": 0.9}
+    source_words = {
+        "t1": [
+            false_start,
+            *({k: w[k] for k in ("id", "text", "start", "end", "conf")} for w in cut_words),
+        ],
+    }
+    false_start_removal = {
+        "id": "r-false-start",
+        "take": "t1",
+        "start": 0.35,
+        "end": 0.95,
+        "kind": "restart",
+        "words": ["t1:0"],
+        "status": "applied",
+    }
+    root = _build_full_parent(
+        tmp_path / "false_start",
+        shape="vertical",
+        cut_words=cut_words,
+        source_words=source_words,
+        segments=[
+            {"id": "seg1", "take": "t1", "from": {"time": 0.0}, "to": {"time": 50.0}},
+        ],
+        removals=[false_start_removal],
+    )
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="from-start", from_id="s1", to_id="s4")])
+    result = shorts.make(root)
+    child = Path(result["children"][0]["dir"])
+
+    child_edit = json.loads((child / "edit.json").read_text(encoding="utf-8"))
+    assert child_edit["segments"][0]["from"] == {"time": 0.0}
+
+    child_removals = json.loads((child / "removals.json").read_text(encoding="utf-8"))
+    assert [r["id"] for r in child_removals["removals"]] == ["r-false-start"]
+    assert child_removals["removals"][0] == false_start_removal
+
+
 def _synthetic_faces(
     frame_boxes: list[tuple[Box, ...]], *, width: int = 1920, height: int = 1080, fps: int = 1,
 ) -> FacesData:

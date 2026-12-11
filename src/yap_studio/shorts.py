@@ -24,14 +24,17 @@ from yap_studio.faces.model import Box, FacesData
 from yap_studio.faces.project import cut_faces
 from yap_studio.grade import resolve_grade
 from yap_studio.project import _slug
+from yap_studio.project.anchors import nominal_edge
 from yap_studio.project.lock import project_lock, write_json_cas
 from yap_studio.project.model import (
     CutWord,
     CutWords,
     Edit,
     ProjectFileError,
+    Segment,
     Words,
     load_project,
+    parse_anchor,
     parse_document,
 )
 from yap_studio.project.receipts import StageRun, read_receipt, receipt_output_paths
@@ -557,7 +560,7 @@ def _build_child_segments(
     parent_edit_segs: dict[str, dict[str, Any]],
     seg_first_word: dict[str, CutWord],
     seg_last_word: dict[str, CutWord],
-) -> tuple[list[dict[str, Any]], list[tuple[str, CutWord, CutWord]]]:
+) -> list[dict[str, Any]]:
     """Group moment words by consecutive parent segment and trim only internal edges."""
     groups: list[tuple[str, list[CutWord]]] = []
     for word in moment.words:
@@ -567,7 +570,6 @@ def _build_child_segments(
             groups.append((word.segment, [word]))
 
     segments: list[dict[str, Any]] = []
-    spans: list[tuple[str, CutWord, CutWord]] = []
     for seg_id, words in groups:
         raw_seg = parent_edit_segs[seg_id]
         from_anchor = (
@@ -586,25 +588,31 @@ def _build_child_segments(
             "from": from_anchor,
             "to": to_anchor,
         })
-        spans.append((raw_seg["take"], words[0], words[-1]))
-    return segments, spans
+    return segments
 
 
 def _filter_removals(
     parent_removals_raw: dict[str, Any] | None,
-    spans: Sequence[tuple[str, CutWord, CutWord]],
-    source_words_by_take: dict[str, dict[str, Any]],
+    child_segments: Sequence[dict[str, Any]],
+    source_words_by_take: dict[str, Words],
 ) -> list[dict[str, Any]]:
-    """Keep parent applied removals that sit inside a child segment's source range."""
+    """Keep parent applied removals that intersect a child segment's source range."""
     if parent_removals_raw is None:
         return []
-    ranges: dict[str, list[tuple[float, float]]] = {}
-    for take, first_word, last_word in spans:
-        take_words = source_words_by_take[take]
-        src_first = take_words.get(first_word.id)
-        src_last = take_words.get(last_word.id)
-        if src_first is not None and src_last is not None:
-            ranges.setdefault(take, []).append((src_first.start, src_last.end))
+    ranges: dict[str, list[tuple[Fraction, Fraction]]] = {}
+    for raw_seg in child_segments:
+        take = raw_seg["take"]
+        words = source_words_by_take[take]
+        segment = Segment(
+            id=raw_seg["id"],
+            take=take,
+            from_=parse_anchor(raw_seg["from"], edge="start"),
+            to=parse_anchor(raw_seg["to"], edge="end"),
+        )
+        lo = nominal_edge(segment, segment.from_, words, start=True)
+        hi = nominal_edge(segment, segment.to, words, start=False)
+        if hi > lo:
+            ranges.setdefault(take, []).append((lo, hi))
 
     kept: list[dict[str, Any]] = []
     for item in parent_removals_raw.get("removals", []):
@@ -613,7 +621,9 @@ def _filter_removals(
         take_ranges = ranges.get(item.get("take", ""))
         if not take_ranges:
             continue
-        if any(lo <= item["start"] and item["end"] <= hi for lo, hi in take_ranges):
+        start = Fraction(str(item["start"]))
+        end = Fraction(str(item["end"]))
+        if any(start < hi and end > lo for lo, hi in take_ranges):
             kept.append(copy.deepcopy(item))
     return kept
 
@@ -788,7 +798,7 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
         style_rel = ""
         resolved_grade_color: str | None = None
         parent_faces: FacesData | None = None
-        source_words_by_take: dict[str, dict[str, Any]] = {}
+        source_words_by_take: dict[str, Words] = {}
         probed_sizes: dict[str, tuple[int, int]] = {}
         parent_takes_by_id = {take.id: take for take in parent_project.takes}
 
@@ -870,7 +880,7 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
                         filename=words_rel,
                     ),
                 )
-                source_words_by_take[take_id] = {word.id: word for word in words_doc.words}
+                source_words_by_take[take_id] = words_doc
 
             manifest_path = root / "ingest/ingest.json"
             if manifest_path.is_file():
@@ -927,7 +937,7 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
                 })
                 continue
 
-            child_segments, seg_spans = _build_child_segments(
+            child_segments = _build_child_segments(
                 moment,
                 parent_edit_segs=parent_edit_segs,
                 seg_first_word=seg_first_word,
@@ -1011,7 +1021,7 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
             parse_document("project", child_project_doc, filename="project.json")
 
             kept_removals = _filter_removals(
-                parent_removals_raw, seg_spans, source_words_by_take
+                parent_removals_raw, child_segments, source_words_by_take
             )
             removals_doc = (
                 {"schema": "yap-studio/removals@1", "removals": kept_removals}
