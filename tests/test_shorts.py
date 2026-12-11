@@ -1468,6 +1468,38 @@ def test_make_cli_flag_conflicts_and_cleanup_on_failure(
     assert blocker.read_text(encoding="utf-8") == "not a dir"
 
 
+def test_make_overlapping_run_keeps_other_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _build_full_parent(tmp_path / "overlapping", shape="vertical")
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="racing-short", from_id="s1", to_id="s4")])
+
+    other_child = root / "shorts/racing-short"
+    marker = other_child / "project.json"
+    marker_text = '{"schema": "yap-studio/project@1", "name": "other-run"}\n'
+    real_build_segments = shorts._build_child_segments
+    created = False
+
+    def create_other_child(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal created
+        if not created:
+            created = True
+            other_child.mkdir(parents=True)
+            marker.write_text(marker_text, encoding="utf-8")
+        return real_build_segments(*args, **kwargs)
+
+    monkeypatch.setattr(shorts, "_build_child_segments", create_other_child)
+
+    with pytest.raises(YapError) as exc_info:
+        shorts.make(root)
+    assert exc_info.value.code == "shorts_child_exists"
+    assert "shorts/racing-short" in exc_info.value.message
+    assert "--make" in (exc_info.value.suggested_action or "")
+    assert other_child.is_dir()
+    assert marker.read_text(encoding="utf-8") == marker_text
+
+
 def _add_voice_fixes(
     root: Path,
     fixes: list[dict[str, Any]],

@@ -1139,8 +1139,22 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
 
             created_dir = False
             try:
-                paths.validate_output_dir(child_dir)
+                paths.validate_output_dir(root / "shorts")
+                try:
+                    child_dir.mkdir()
+                except FileExistsError as exc:
+                    paths.validate_output_dir(child_dir)
+                    raise _refusal(
+                        f"shorts/{moment.id} was created by another run while this one "
+                        "was working.",
+                        code="shorts_child_exists",
+                        suggested_action=(
+                            "Wait for the other run to finish, then run "
+                            f"yap-studio shorts {quoted} --make again."
+                        ),
+                    ) from exc
                 created_dir = True
+                paths.validate_output_dir(child_dir)
 
                 with project_lock(child_dir):
                     paths.atomic_write_text(child_dir / style_rel, _json_dumps(child_style_doc))
