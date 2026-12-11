@@ -221,6 +221,11 @@ test('the review page prefixes new notes and posts the displayed choice for appr
   context.failApproval(new Error('Approval failed'));
   await failed;
   assert.equal(context.frozen, false, 'an approval failure unlocks the mixer');
+  const disconnected = context.page.decideFile('approve');
+  vm.runInContext('offline = true;', context);
+  context.failApproval(new Error('Network failed'));
+  await disconnected;
+  assert.equal(context.frozen, true, 'an approval failure keeps the mixer frozen while offline');
 });
 
 
@@ -360,7 +365,7 @@ for (const available of [true, false]) {
   });
 }
 
-test('mixing restores flat covers and static mockups offline, reconnects, and disposes on leave', async () => {
+test('mixing preserves mounted choices offline, opens flat covers offline, reconnects, and disposes on leave', async (t) => {
   const {readFileSync} = await import('node:fs');
   const vm = await import('node:vm');
   const timeline = await import('../../src/yap_studio/review/static/timeline.mjs');
@@ -374,48 +379,96 @@ test('mixing restores flat covers and static mockups offline, reconnects, and di
     }
     return nodes.get(id);
   };
-  let disposed = false;
+  const previous = {document: globalThis.document, Image: globalThis.Image};
+  t.after(() => Object.assign(globalThis, previous));
+  globalThis.document = {getElementById: get, createElement: (tag) => new Node(tag), body: get('body')};
+  globalThis.Image = class { set src(value) { queueMicrotask(() => this.onload()); } };
+  t.mock.method(globalThis, 'fetch', async () => ({ok: true}));
+  let disposals = 0;
   let mounts = 0;
   const context = vm.createContext({
-    ...timeline, URL, URLSearchParams,
+    ...timeline, URL, URLSearchParams, coverPartsFixture: parts,
     location: new URL('https://review.test/?t=token'),
-    document: {getElementById: get, createElement: (tag) => new Node(tag), body: get('body')},
+    document: globalThis.document,
     window: {addEventListener() {}}, setInterval() {},
-    mountCoverParts: () => {
+    mountCoverParts: (options) => {
       mounts += 1;
-      get('cover-parts').hidden = false;
-      return {freeze() {}, dispose: () => { disposed = true; }};
+      const picker = mountCoverParts(options);
+      return {...picker, dispose: () => { disposals += 1; picker.dispose(); }};
     },
   });
   const source = readFileSync(new URL('../../src/yap_studio/review/static/app.mjs', import.meta.url), 'utf8')
     .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
     .replace(/start\(\);\s*$/u, 'globalThis.page = {renderCover, leaveCover, setOffline};');
   vm.runInContext(source, context);
-  vm.runInContext(`review = {media: {name: 'option.png'}, cover: {parts: {},
+  vm.runInContext(`review = {media: {name: 'option.png'}, cover: {parts: coverPartsFixture,
     mockups: [{label: 'Feed 1', url: 'api/cover-mockup?view=feed-1'}]}};
     renderPin = renderPlayerRecovery = updateComposeSubmit = renderVersions = renderThreads
       = renderSendBar = updateTasteControls = updateVoiceFixControls = updateAskControls
-      = schedulePoll = () => {};`, context);
+      = schedulePoll = renderDecision = () => {};`, context);
   context.page.renderCover();
+  await settle();
   assert.equal(get('cover-feed').hidden, true);
   assert.equal(get('cover-mockups').children.length, 0);
   assert.equal(mounts, 1);
+  const picker = vm.runInContext('coverMixer', context);
+  const root = get('cover-parts');
+  const looks = root.children[3].children;
+  const words = root.children[5].children;
+  const textarea = root.children[8].children[0];
+  const use = root.children[10];
+  looks[1].click();
+  words[0].click();
+  await settle();
+  const choice = picker.choice();
+  assert.deepEqual(choice, {look: 'b', words: 'w1'});
+  const preview = get('cover-image').src;
+  textarea.value = 'Unsaved\nheadline';
   context.page.setOffline(true);
-  assert.equal(disposed, true);
+  assert.equal(disposals, 0);
   assert.equal(mounts, 1, 'going offline must not mount another mixer');
+  assert.equal(vm.runInContext('coverMixer', context), picker);
+  assert.equal(root.children[8].children[0], textarea);
+  assert.equal(textarea.value, 'Unsaved\nheadline');
+  assert.equal(picker.choice(), choice);
+  assert.equal(get('cover-image').src, preview);
+  assert.equal(root.hidden, false);
+  assert.equal(get('cover-feed').hidden, true);
+  assert.equal(get('cover-mockups').children.length, 0);
+  for (const control of [...looks, ...words, textarea, use]) assert.equal(control.disabled, true);
+  context.page.setOffline(false);
+  assert.equal(mounts, 1, 'reconnecting must reuse the mounted mixer');
+  assert.equal(disposals, 0);
+  assert.equal(vm.runInContext('coverMixer', context), picker);
+  assert.equal(root.children[8].children[0], textarea);
+  assert.equal(textarea.value, 'Unsaved\nheadline');
+  assert.equal(picker.choice(), choice);
+  assert.equal(get('cover-image').src, preview);
+  for (const control of [...looks, ...words, textarea, use]) assert.equal(control.disabled, false);
+  context.page.leaveCover();
+  assert.equal(disposals, 1);
+  assert.equal(root.hidden, true);
+  assert.equal(vm.runInContext('coverMixer', context), null);
+
+  context.page.setOffline(true);
+  context.page.renderCover();
+  assert.equal(mounts, 1, 'a downloaded cover must not mount a mixer on load');
+  assert.equal(vm.runInContext('coverMixer', context), null);
   assert.equal(get('cover-parts').hidden, true);
   assert.equal(get('cover-image').src, 'media?t=token');
   assert.equal(get('cover-feed').hidden, false);
   assert.equal(get('cover-mockups').children.length, 1);
-  context.page.renderCover();
-  assert.equal(mounts, 1, 'a downloaded cover must not mount a mixer on load');
   context.page.setOffline(false);
+  await settle();
   assert.equal(mounts, 2);
   assert.equal(get('cover-parts').hidden, false);
   assert.equal(get('cover-feed').hidden, true);
-  disposed = false;
+  assert.equal(get('cover-mockups').children.length, 0);
+  assert.equal(get('cover-parts').children[8].children[0].disabled, false);
   context.page.leaveCover();
-  assert.equal(disposed, true);
+  assert.equal(disposals, 2);
+  assert.equal(get('cover-parts').hidden, true);
+  assert.equal(vm.runInContext('coverMixer', context), null);
   vm.runInContext('delete review.cover.parts;', context);
   context.page.renderCover();
   assert.equal(get('cover-feed').hidden, false);

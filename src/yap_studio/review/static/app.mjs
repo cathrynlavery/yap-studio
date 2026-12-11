@@ -292,7 +292,11 @@ function setOffline(value) {
   el.newComment.disabled = notesLocked() || !review || Boolean(review.media_changed);
   updateComposeSubmit();
   if (review) {
-    if (review.cover?.parts) renderCover();
+    // Keep a mounted mixer (and any typed headline) across a disconnect; just freeze it.
+    if (review.cover?.parts) {
+      if (coverMixer) coverMixer.freeze(offline || decisionBusy);
+      else if (!offline) renderCover();
+    }
     renderVersions();
     renderThreads();
     renderSendBar();
@@ -2379,7 +2383,7 @@ async function decideFile(action) {
     showStatus(errorMessage(error));
   } finally {
     decisionBusy = false;
-    coverMixer?.freeze(false);
+    coverMixer?.freeze(offline);
     renderDecision();
   }
   if (decided && !review.decision.approved?.cover_choice) await openNextVideo();
