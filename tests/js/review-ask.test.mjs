@@ -7,8 +7,8 @@ import {postNote, syncOutbox} from '../../src/yap_studio/review/static/offline.m
 
 const {awaitingAnswer, noteOpen, noteSendable, askAnswerText, draftNotesText, coverPinNumbers} = timeline;
 
-function makeAsk(id, {answer = null, rev = 0, done = null, send = undefined, options = ['Keep', 'Cut'],
-  before = null, after = null, pin = undefined, start_s = 1, end_s = null} = {}) {
+function makeAsk(id, {answer = null, rev = 0, request_id = null, done = null, send = undefined,
+  options = ['Keep', 'Cut'], before = null, after = null, pin = undefined, start_s = 1, end_s = null} = {}) {
   return {
     id, kind: 'fix', target: null, text: `Question ${id}?`,
     start_frame: null, end_frame: null, start_s, end_s, request: null,
@@ -16,7 +16,7 @@ function makeAsk(id, {answer = null, rev = 0, done = null, send = undefined, opt
     ...(pin ? {pin} : {}),
     ...(done ? {done} : {}),
     ...(send ? {send} : {}),
-    ask: {options, before, after, answer, rev},
+    ask: {options, before, after, answer, rev, request_id},
   };
 }
 
@@ -269,7 +269,7 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
 
   const context = vm.createContext({
     ...timeline, URLSearchParams, URL, AbortSignal, Element: Node, Date: vmDate, structuredClone,
-    directApiPatches,
+    crypto: globalThis.crypto, directApiPatches,
     document: {
       getElementById: element,
       createElement: (tag) => new Node(tag),
@@ -295,6 +295,9 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
           if (custom) return custom;
         }
         if (target && 'answer' in body) {
+          if (body.request_id && body.request_id === target.ask.request_id) {
+            return {ok: true, status: 200, json: async () => structuredClone(target)};
+          }
           const currentRev = target.ask.rev ?? 0;
           if ('base' in body && body.base !== currentRev) {
             const existingChoice = target.ask.answer?.choice ?? null;
@@ -312,6 +315,7 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
           }
           target.ask.answer = body.answer ? {...body.answer, at: '2026-12-10T10:10:00Z'} : null;
           target.ask.rev = currentRev + 1;
+          target.ask.request_id = body.request_id ?? null;
           target.updated_at = '2026-12-10T10:10:00Z';
         }
         return {ok: true, status: 200, json: async () => structuredClone(target ?? {})};
@@ -335,7 +339,7 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
         setOffline, setOutbox: (box, flush) => {
           outbox = box;
           flushOutbox = flush ?? null;
-          offlineKit = box ? {newClientId: () => 'cid-' + (nextId++), SEND_WAIT_MS: 15000,
+          offlineKit = box ? {newClientId: () => 'client-id-' + (nextId++), SEND_WAIT_MS: 15000,
             pendingComment: (item) => ({start_frame: null, end_frame: null, start_s: 0, end_s: null,
               ...item.body, id: item.id, pending: true, error: item.error ?? null})} : null;
         },
@@ -435,7 +439,9 @@ test('ask row renders agent, clips, markers, cover pins, send rules, and folds o
   page.context.page.openCompose();
   await optionButtons[0].listeners.click[0]({stopPropagation() {}});
   assert.equal(page.patches[0].path, 'http://review.test/api/comments/c2?version=1');
-  assert.deepEqual(page.patches[0].body, {answer: {choice: 'Keep', by: 'Cat'}, base: 0});
+  assert.deepEqual(page.patches[0].body, {
+    answer: {choice: 'Keep', by: 'Cat'}, base: 0, request_id: page.puts[0].id,
+  });
   assert.equal('seq' in page.patches[0].body, false);
   assert.equal(page.element('comment-count').textContent, '2');
   assert.equal(page.element('draft-count').textContent, '2 draft notes');
@@ -447,10 +453,12 @@ test('ask row renders agent, clips, markers, cover pins, send rules, and folds o
   const changeBtn = foldedAsk.findAll((node) => node.className === 'ask-change')[0];
   assert.ok(changeBtn);
 
-  // Change answer sends {answer: null, base} and restores the ask to open.
+  // Change answer sends {answer: null, base, request_id} and restores the ask to open.
   await changeBtn.listeners.click[0]({stopPropagation() {}});
   assert.equal(page.patches[1].path, 'http://review.test/api/comments/c2?version=1');
-  assert.deepEqual(page.patches[1].body, {answer: null, base: 1});
+  assert.deepEqual(page.patches[1].body, {
+    answer: null, base: 1, request_id: page.puts[1].id,
+  });
   assert.equal('seq' in page.patches[1].body, false);
   assert.equal(page.element('comment-count').textContent, '3');
 
@@ -489,7 +497,9 @@ test('offline answer stays in outbox as PATCH, shows on the ask row, and never s
   assert.equal(saved[0].method, 'PATCH');
   assert.equal(saved[0].url, 'http://review.test/api/comments/c1');
   assert.equal(saved[0].answer_for, 'c1');
-  assert.deepEqual(saved[0].body, {answer: {choice: 'Keep', by: 'Reviewer'}, base: 0});
+  assert.deepEqual(saved[0].body, {
+    answer: {choice: 'Keep', by: 'Reviewer'}, base: 0, request_id: saved[0].id,
+  });
   assert.equal('seq' in saved[0].body, false);
 
   const rows = page.element('comment-list').children;
@@ -541,10 +551,14 @@ test('answerAsk queues PATCH with loaded base and flushes via flushOutbox, never
   assert.ok(page.flushCalls >= 2, 'answerAsk must flush through flushOutbox');
   assert.equal(page.puts.length, 2);
   assert.equal(page.puts[0].method, 'PATCH');
-  assert.deepEqual(page.puts[0].body, {answer: {choice: 'Keep', by: 'Cat'}, base: 0});
+  assert.deepEqual(page.puts[0].body, {
+    answer: {choice: 'Keep', by: 'Cat'}, base: 0, request_id: page.puts[0].id,
+  });
   assert.equal('seq' in page.puts[0].body, false);
   assert.equal(page.puts[1].method, 'PATCH');
-  assert.deepEqual(page.puts[1].body, {answer: {choice: 'Yes', by: 'Cat'}, base: 3});
+  assert.deepEqual(page.puts[1].body, {
+    answer: {choice: 'Yes', by: 'Cat'}, base: 3, request_id: page.puts[1].id,
+  });
   assert.equal('seq' in page.puts[1].body, false);
 });
 
@@ -604,7 +618,9 @@ test('answerAsk chains base and keeps older waiting item when a second answer qu
   assert.equal(page.patches.length, 1, 'newer choice must wait for the in-flight sync instead of racing');
   assert.equal(page.store.has('old-queued-answer'), true, 'older waiting item must not be removed');
   assert.equal(page.puts.length, 1);
-  assert.deepEqual(page.puts[0].body, {answer: {choice: 'Keep', by: 'Cat'}, base: 1});
+  assert.deepEqual(page.puts[0].body, {
+    answer: {choice: 'Keep', by: 'Cat'}, base: 1, request_id: page.puts[0].id,
+  });
   assert.equal('seq' in page.puts[0].body, false);
 
   // Release the older PATCH; the follow-up flush must send the newer choice next with base 1.
@@ -614,7 +630,9 @@ test('answerAsk chains base and keeps older waiting item when a second answer qu
   assert.equal(page.directApiPatches.length, 0);
   assert.equal(page.patches.length, 2);
   assert.deepEqual(page.patches[0].body, {answer: {choice: 'Use the other take', by: 'Cat'}, base: 0});
-  assert.deepEqual(page.patches[1].body, {answer: {choice: 'Keep', by: 'Cat'}, base: 1});
+  assert.deepEqual(page.patches[1].body, {
+    answer: {choice: 'Keep', by: 'Cat'}, base: 1, request_id: page.puts[0].id,
+  });
   const foldedAsk = page.element('done-list').children.find((node) => node.dataset.commentId === 'c1');
   assert.ok(foldedAsk);
   assert.equal(foldedAsk.findAll((node) => node.className === 'ask-answer')[0].textContent,
@@ -640,8 +658,12 @@ test('offline answerAsk chains base across waiting items and surfaces conflict f
 
   const queued = [...page.store.values()].sort((a, b) => a.created - b.created);
   assert.equal(queued.length, 2, 'both offline answers stay queued in order');
-  assert.deepEqual(queued[0].body, {answer: {choice: 'Keep', by: 'Cat'}, base: 0});
-  assert.deepEqual(queued[1].body, {answer: {choice: 'Use the other take', by: 'Cat'}, base: 1});
+  assert.deepEqual(queued[0].body, {
+    answer: {choice: 'Keep', by: 'Cat'}, base: 0, request_id: queued[0].id,
+  });
+  assert.deepEqual(queued[1].body, {
+    answer: {choice: 'Use the other take', by: 'Cat'}, base: 1, request_id: queued[1].id,
+  });
   assert.ok(queued[1].created > queued[0].created);
   assert.equal('seq' in queued[0].body, false);
   assert.equal('seq' in queued[1].body, false);
@@ -656,7 +678,9 @@ test('offline answerAsk chains base across waiting items and surfaces conflict f
 
   await page.triggerFlush();
   assert.equal(page.patches.length, 1, 'second queued item must not be sent after first conflicts');
-  assert.deepEqual(page.patches[0].body, {answer: {choice: 'Keep', by: 'Cat'}, base: 0});
+  assert.deepEqual(page.patches[0].body, {
+    answer: {choice: 'Keep', by: 'Cat'}, base: 0, request_id: queued[0].id,
+  });
   for (const item of page.store.values()) {
     assert.equal(item.conflict, true);
     assert.equal(item.error, 'Answered on another device: Keep.');
@@ -681,7 +705,9 @@ test('offline answerAsk chains base across waiting items and surfaces conflict f
   await useBtn.listeners.click[0]({stopPropagation() {}});
   assert.equal(page.store.size, 0);
   assert.equal(page.patches.length, 2);
-  assert.deepEqual(page.patches[1].body, {answer: {choice: 'Use the other take', by: 'Cat'}, base: 1});
+  assert.equal(page.patches[1].body.base, 1);
+  assert.deepEqual(page.patches[1].body.answer, {choice: 'Use the other take', by: 'Cat'});
+  assert.match(page.patches[1].body.request_id, /^[A-Za-z0-9_-]{8,64}$/);
   assert.equal(page.element('comment-list').children.length, 0);
   const foldedAsk = page.element('done-list').children.find((node) => node.dataset.commentId === 'c1');
   assert.ok(foldedAsk);
@@ -766,7 +792,9 @@ test('without an outbox, answerAsk sends a single direct PATCH with base and han
 
   assert.equal(page.directApiPatches.length, 1);
   assert.equal(page.directApiPatches[0].path, 'api/comments/c1');
-  assert.deepEqual(page.directApiPatches[0].body, {answer: {choice: 'Use the other take', by: 'Cat'}, base: 0});
+  assert.deepEqual(page.directApiPatches[0].body.answer, {choice: 'Use the other take', by: 'Cat'});
+  assert.equal(page.directApiPatches[0].body.base, 0);
+  assert.match(page.directApiPatches[0].body.request_id, /^[A-Za-z0-9_-]{8,64}$/);
   assert.equal('seq' in page.directApiPatches[0].body, false);
 
   const openRow = page.element('comment-list').children.find((node) => node.dataset.commentId === 'c1');
@@ -778,7 +806,10 @@ test('without an outbox, answerAsk sends a single direct PATCH with base and han
 
   await useBtn.listeners.click[0]({stopPropagation() {}});
   assert.equal(page.directApiPatches.length, 2);
-  assert.deepEqual(page.directApiPatches[1].body, {answer: {choice: 'Use the other take', by: 'Cat'}, base: 1});
+  assert.deepEqual(page.directApiPatches[1].body.answer, {choice: 'Use the other take', by: 'Cat'});
+  assert.equal(page.directApiPatches[1].body.base, 1);
+  assert.match(page.directApiPatches[1].body.request_id, /^[A-Za-z0-9_-]{8,64}$/);
+  assert.notEqual(page.directApiPatches[1].body.request_id, page.directApiPatches[0].body.request_id);
   const foldedAsk = page.element('done-list').children.find((node) => node.dataset.commentId === 'c1');
   assert.ok(foldedAsk);
   assert.equal(foldedAsk.findAll((node) => node.className === 'ask-answer')[0].textContent,
@@ -798,4 +829,71 @@ test('without an outbox, answerAsk sends a single direct PATCH with base and han
   assert.ok(folded2);
   assert.equal(folded2.findAll((node) => node.className === 'ask-answer')[0].textContent,
     'Answered: Keep · Other');
+});
+
+test('syncOutbox retries an ask answer after a lost reply without conflict and applies the next queued answer', async () => {
+  const reviewData = {
+    agent: 'claude-code',
+    media: {name: 'sample.mp4', sha256: 'hash1', duration_s: 10, cfr: false},
+    comments: [makeAsk('c1', {options: ['Keep', 'Use the other take'], start_s: 2, rev: 0})],
+    previous: null, text: '', media_changed: false, reviewer: 'Cat',
+    series: null, decision: null,
+  };
+  let dropFirstReply = true;
+  const page = createAskPage({
+    reviewData,
+    offlineInitial: true,
+    fixedNow: 500,
+    onPatch: async ({body, target}) => {
+      if (dropFirstReply && target && body.base === 0) {
+        dropFirstReply = false;
+        // Server applies the first send, then the connection drops before the reply arrives.
+        target.ask.answer = {...body.answer, at: '2026-12-10T10:10:00Z'};
+        target.ask.rev = 1;
+        target.ask.request_id = body.request_id ?? null;
+        target.updated_at = '2026-12-10T10:10:00Z';
+        throw new TypeError('reply lost');
+      }
+      return null;
+    },
+  });
+
+  // Queue two answers for c1 while offline.
+  const opts1 = page.element('comment-list').children[0]
+    .findAll((node) => node.className === 'question-options')[0].children;
+  await opts1[0].listeners.click[0]({stopPropagation() {}});
+  const opts2 = page.element('comment-list').children[0]
+    .findAll((node) => node.className === 'question-options')[0].children;
+  await opts2[1].listeners.click[0]({stopPropagation() {}});
+
+  const queued = [...page.store.values()].sort((a, b) => a.created - b.created);
+  assert.equal(queued.length, 2);
+  assert.equal(queued[0].body.request_id, queued[0].id);
+  assert.equal(queued[1].body.request_id, queued[1].id);
+  assert.notEqual(queued[0].id, queued[1].id);
+
+  // Reconnect: first flush saves on server then loses reply; items stay waiting without conflict.
+  page.setNetworkFail(false);
+  page.context.page.setOffline(false);
+  await page.triggerFlush();
+  assert.equal(page.patches.length, 1);
+  assert.equal(page.store.size, 2);
+  for (const item of page.store.values()) {
+    assert.equal(item.error, null);
+    assert.equal(Boolean(item.conflict), false);
+  }
+
+  // Second flush retries item 1 with same request_id (200), removes it, then applies item 2 (base 1 -> rev 2).
+  await page.triggerFlush();
+  assert.equal(page.store.size, 0, 'both items leave the outbox with no conflict');
+  assert.equal(page.patches.length, 3);
+  assert.equal(page.patches[1].body.base, 0);
+  assert.equal(page.patches[1].body.request_id, queued[0].id);
+  assert.equal(page.patches[2].body.base, 1);
+  assert.equal(page.patches[2].body.request_id, queued[1].id);
+  assert.equal(page.element('comment-list').children.length, 0);
+  const foldedAsk = page.element('done-list').children.find((node) => node.dataset.commentId === 'c1');
+  assert.ok(foldedAsk);
+  assert.equal(foldedAsk.findAll((node) => node.className === 'ask-answer')[0].textContent,
+    'Answered: Use the other take · Cat');
 });

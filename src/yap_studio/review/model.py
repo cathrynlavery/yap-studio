@@ -20,6 +20,7 @@ Target = Literal["story", "speech", "caption", "element", "video"]
 TARGETS: tuple[Target, ...] = ("story", "speech", "caption", "element", "video")
 ASK_CLIP_SUFFIXES: frozenset[str] = frozenset({".mp4", ".mov", ".m4v", ".webm"})
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
 
 
 def legacy_kind(label: str) -> Kind:
@@ -186,13 +187,22 @@ def normalize_ask_rev(value: object, parameter: str = "rev") -> int:
     return value
 
 
+def normalize_ask_request_id(value: object, parameter: str = "request_id") -> str | None:
+    """Validate an optional idempotency id for an agent ask answer."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or _REQUEST_ID.fullmatch(value) is None:
+        raise ValidationError(parameter, "must be 8 to 64 letters, digits, - or _")
+    return value
+
+
 def validate_stored_ask(value: object) -> dict:
     """Validate the complete stored ask record."""
     if not isinstance(value, dict) or set(value) != {
-        "options", "before", "after", "answer", "rev",
+        "options", "before", "after", "answer", "rev", "request_id",
     }:
         raise ValidationError(
-            "ask", "must contain exactly options, before, after, answer and rev"
+            "ask", "must contain exactly options, before, after, answer, rev and request_id"
         )
     if not isinstance(value["options"], list):
         raise ValidationError("options", "must list 2 to 4 unique options")
@@ -215,7 +225,15 @@ def validate_stored_ask(value: object) -> dict:
             at=raw_answer["at"],
         )
     rev = normalize_ask_rev(value["rev"], "ask.rev")
-    return {"options": options, "before": before, "after": after, "answer": answer, "rev": rev}
+    request_id = normalize_ask_request_id(value["request_id"], "ask.request_id")
+    return {
+        "options": options,
+        "before": before,
+        "after": after,
+        "answer": answer,
+        "rev": rev,
+        "request_id": request_id,
+    }
 
 
 def awaiting_answer(comment: Comment) -> bool:

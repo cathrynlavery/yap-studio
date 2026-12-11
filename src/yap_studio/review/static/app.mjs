@@ -2835,6 +2835,12 @@ async function clearAskConflict(commentId) {
   }
 }
 
+function newAskRequestId() {
+  return offlineKit?.newClientId?.()
+    ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
 async function answerAsk(comment, choice, {clearConflicts = false} = {}) {
   if (!review || !comment?.ask || askAnswerDisabled(comment)) return;
   const path = versionUrl(`api/comments/${encodeURIComponent(comment.id)}`, selectedVersion);
@@ -2847,7 +2853,7 @@ async function answerAsk(comment, choice, {clearConflicts = false} = {}) {
     const loadedRev = Number.isInteger(fresh?.ask?.rev) && fresh.ask.rev >= 0 ? fresh.ask.rev : 0;
     const answer = choice === null ? null : {choice, by: review.reviewer || 'Reviewer'};
     if (!outbox) {
-      const body = {answer, base: loadedRev};
+      const body = {answer, base: loadedRev, request_id: newAskRequestId()};
       try {
         await api(path, {method: 'PATCH', body});
       } catch (error) {
@@ -2871,8 +2877,8 @@ async function answerAsk(comment, choice, {clearConflicts = false} = {}) {
     const base = Number.isInteger(lastWaiting?.body?.base) && lastWaiting.body.base >= 0
       ? lastWaiting.body.base + 1
       : loadedRev;
-    const body = {answer, base};
     const id = offlineKit.newClientId();
+    const body = {answer, base, request_id: id};
     const maxCreated = existing.reduce((max, entry) => Math.max(max, Number(entry.created) || 0), 0);
     const item = {id, method: 'PATCH', url, token, answer_for: fresh.id,
       body, created: Math.max(Date.now(), maxCreated + 1), error: null};

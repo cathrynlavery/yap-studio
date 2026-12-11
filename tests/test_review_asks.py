@@ -157,13 +157,17 @@ def test_ask_model_validation_and_awaiting_rule() -> None:
         "after": None,
         "answer": answer,
         "rev": 0,
+        "request_id": None,
     }
     assert validate_stored_ask(stored) == stored
-    assert validate_stored_ask({**stored, "rev": 5}) == {**stored, "rev": 5}
+    assert validate_stored_ask({**stored, "rev": 5, "request_id": "req-00001"}) == {
+        **stored, "rev": 5, "request_id": "req-00001",
+    }
     for bad_stored in (
         None,
         {},
         {key: value for key, value in stored.items() if key != "rev"},
+        {key: value for key, value in stored.items() if key != "request_id"},
         {**{key: value for key, value in stored.items() if key != "rev"}, "seq": 1},
         {**stored, "extra": 1},
         {**stored, "options": ("Keep", "Use the other take")},
@@ -179,6 +183,12 @@ def test_ask_model_validation_and_awaiting_rule() -> None:
         {**stored, "rev": False},
         {**stored, "rev": 1.5},
         {**stored, "rev": "0"},
+        {**stored, "request_id": ""},
+        {**stored, "request_id": "x"},
+        {**stored, "request_id": "a" * 65},
+        {**stored, "request_id": "../a"},
+        {**stored, "request_id": 5},
+        {**stored, "request_id": True},
     ):
         with pytest.raises(ValidationError):
             validate_stored_ask(bad_stored)
@@ -232,6 +242,7 @@ def test_ask_store_export_round_trip_and_edit_refusal(tmp_path: Path) -> None:
         "after": None,
         "answer": None,
         "rev": 0,
+        "request_id": None,
     }
 
     # Reload from disk and verify comment_to_dict / comment_from_dict deepcopy isolation.
@@ -302,7 +313,14 @@ def test_ask_store_export_round_trip_and_edit_refusal(tmp_path: Path) -> None:
         "c1", "fix", None, "Brighter face?", 0, None, 0.0, None,
         "2026-12-10T20:00:00Z", "2026-12-10T20:00:00Z",
         pin={"x": 0.4, "y": 0.3, "frame": 0, "time_s": 0.0},
-        ask={"options": ["Yes", "No"], "before": None, "after": None, "answer": None, "rev": 0},
+        ask={
+            "options": ["Yes", "No"],
+            "before": None,
+            "after": None,
+            "answer": None,
+            "rev": 0,
+            "request_id": None,
+        },
     )
     cover_text = format_text(cover_facts, [cover_ask], None, date(2026, 12, 10))
     assert "1 comment: 1 ask\n" in cover_text
@@ -474,6 +492,7 @@ def test_cli_review_ask_for_video_and_cover(
         "after": {"name": "after.m4v", "sha256": receipt.sha256_file(after)},
         "answer": None,
         "rev": 0,
+        "request_id": None,
     }
 
     # Plain text output and default options ("Yes,No").
@@ -743,7 +762,7 @@ def test_build_batch_skips_unanswered_asks_in_current_export(round_project: Path
         "c1", "fix", None, "Keep this pause?", 30, None, 1.0, None,
         "2026-12-10T20:00:00Z", "2026-12-10T20:00:00Z",
         ask={"options": ["Keep", "Drop"], "before": None, "after": None, "answer": None,
-             "rev": 0},
+             "rev": 0, "request_id": None},
     )
     plain_fix = Comment(
         "c2", "fix", "caption", "Move caption up", 60, None, 2.0, None,
@@ -758,6 +777,7 @@ def test_build_batch_skips_unanswered_asks_in_current_export(round_project: Path
             "after": None,
             "answer": {"choice": "Use alternate take", "by": "Cat", "at": "2026-12-10T20:00:00Z"},
             "rev": 2,
+            "request_id": "req-00001",
         },
     )
     export = _export(round_project, [unanswered, plain_fix, answered])
@@ -780,26 +800,42 @@ def test_ask_answer_rev_conflict_and_round_trip(
         options=["Keep", "Use the other take"],
     )
     assert ask.ask["rev"] == 0
+    assert ask.ask["request_id"] is None
     assert "seq" not in ask.ask
 
-    # Matching base=0 applies, bumps rev to 1, and survives disk + dict round trip with no seq.
-    kept = store.answer_ask(SHA, ask.id, {"choice": "Keep", "by": "Cat"}, base=0)
+    # Matching base=0 applies, bumps rev to 1, stores request_id, and survives disk + dict reload.
+    kept = store.answer_ask(
+        SHA, ask.id, {"choice": "Keep", "by": "Cat"}, base=0, request_id="req-00001"
+    )
     assert kept.ask["answer"]["choice"] == "Keep"
     assert kept.ask["rev"] == 1
+    assert kept.ask["request_id"] == "req-00001"
     assert "seq" not in kept.ask
     reloaded = ReviewStore(store.root).comments(SHA)[0]
     assert reloaded == kept
     assert reloaded.ask["rev"] == 1
+    assert reloaded.ask["request_id"] == "req-00001"
     assert "seq" not in reloaded.ask
     assert comment_from_dict(comment_to_dict(kept)) == kept
 
-    # Base mismatch raises AnswerConflictError carrying current comment and writes nothing.
+    # Retrying the same request_id returns the stored comment unchanged with no write or conflict.
     review_file = store.root / "reviews" / f"{SHA}.json"
     before_bytes = review_file.read_bytes()
-    for wrong_base in (0, 2):
+    retried = store.answer_ask(
+        SHA, ask.id, {"choice": "Keep", "by": "Cat"}, base=0, request_id="req-00001"
+    )
+    assert retried == kept
+    assert review_file.read_bytes() == before_bytes
+
+    # A different request_id (or none) with stale base still raises AnswerConflictError.
+    for wrong_base, wrong_req in ((0, "req-00002"), (0, None), (2, "req-00002")):
         with pytest.raises(AnswerConflictError) as conflict_err:
             store.answer_ask(
-                SHA, ask.id, {"choice": "Use the other take", "by": "Cat"}, base=wrong_base
+                SHA,
+                ask.id,
+                {"choice": "Use the other take", "by": "Cat"},
+                base=wrong_base,
+                request_id=wrong_req,
             )
         assert conflict_err.value.code == "answer_conflict"
         assert conflict_err.value.comment == kept
@@ -807,10 +843,11 @@ def test_ask_answer_rev_conflict_and_round_trip(
         assert review_file.read_bytes() == before_bytes
         assert ReviewStore(store.root).comments(SHA)[0] == kept
 
-    # Clearing with matching base=1 applies and bumps rev to 2.
+    # Clearing with matching base=1 and no request_id applies, bumps rev to 2, clears request_id.
     cleared = store.answer_ask(SHA, ask.id, None, base=1)
     assert cleared.ask["answer"] is None
     assert cleared.ask["rev"] == 2
+    assert cleared.ask["request_id"] is None
 
     # Base mismatch against cleared ask carries the cleared conflict message and writes nothing.
     cleared_bytes = review_file.read_bytes()
@@ -826,10 +863,13 @@ def test_ask_answer_rev_conflict_and_round_trip(
     assert chosen.ask["answer"]["choice"] == "Use the other take"
     assert chosen.ask["rev"] == 3
 
-    # Negative ints, bools, and non-ints are refused for base.
+    # Negative ints, bools, and non-ints are refused for base; invalid request_id is refused.
     for bad_base in (-1, True, False, 1.5, "0"):
         with pytest.raises(ValidationError):
             store.answer_ask(SHA, ask.id, {"choice": "Keep", "by": "Cat"}, base=bad_base)
+    for bad_req in ("", "x", "a" * 65, "../a", 5, True):
+        with pytest.raises(ValidationError):
+            store.answer_ask(SHA, ask.id, {"choice": "Keep", "by": "Cat"}, request_id=bad_req)
 
     # A request without base still applies and increments rev.
     unbased = store.answer_ask(SHA, ask.id, {"choice": "Keep", "by": "Cat"})
@@ -856,18 +896,32 @@ def test_ask_answer_rev_conflict_and_round_trip(
     try:
         status, _, body = call(
             server, "PATCH", f"/api/comments/{server_ask.id}",
-            {"answer": {"choice": "Keep", "by": "Cat"}, "base": 0},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "base": 0, "request_id": "req-00001"},
         )
         assert status == 200
         first = json.loads(body)
         assert first["ask"]["answer"]["choice"] == "Keep"
         assert first["ask"]["rev"] == 1
+        assert first["ask"]["request_id"] == "req-00001"
         assert "seq" not in first["ask"]
+
+        # Duplicate PATCH with same request_id and stale base returns 200 with current comment.
+        status, _, body = call(
+            server, "PATCH", f"/api/comments/{server_ask.id}",
+            {"answer": {"choice": "Keep", "by": "Cat"}, "base": 0, "request_id": "req-00001"},
+        )
+        assert status == 200
+        assert json.loads(body) == first
+        assert server_store.comments(sha)[0].ask["rev"] == 1
 
         for wrong_base in (0, 2):
             status, _, body = call(
                 server, "PATCH", f"/api/comments/{server_ask.id}",
-                {"answer": {"choice": "Use the other take", "by": "Cat"}, "base": wrong_base},
+                {
+                    "answer": {"choice": "Use the other take", "by": "Cat"},
+                    "base": wrong_base,
+                    "request_id": "req-00002",
+                },
             )
             assert status == 409
             conflict_body = json.loads(body)
@@ -916,11 +970,62 @@ def test_ask_answer_rev_conflict_and_round_trip(
             {"answer": {"choice": "Keep", "by": "Cat"}, "base": True},
             {"answer": {"choice": "Keep", "by": "Cat"}, "base": False},
             {"answer": {"choice": "Keep", "by": "Cat"}, "base": "0"},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "request_id": None},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "request_id": "x"},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "request_id": 5},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "request_id": "../a"},
             {"answer": {"choice": "Keep", "by": "Cat"}, "seq": 5},
             {"answer": {"choice": "Keep", "by": "Cat"}, "base": 3, "extra": 1},
             {"base": 3},
+            {"request_id": "req-00001"},
         ):
             status, _, _ = call(server, "PATCH", f"/api/comments/{server_ask.id}", bad_payload)
             assert status == 400
     finally:
         _stop_server(server, thread)
+
+
+def test_ask_answer_retry_same_request_id_succeeds_after_send_lock(
+    round_project: Path, tmp_path: Path,
+) -> None:
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW)
+    video = version_video([str(round_project)], store, lambda _: [])
+    series = video.series
+    v2 = series.versions[1]
+    ask = store.add_ask(
+        v2.sha256,
+        v2.media.facts(v2.sha256),
+        {"text": "Keep this take?", "start_frame": 15},
+        options=["Keep", "Use the other take"],
+    )
+    answered = store.answer_ask(
+        v2.sha256, ask.id, {"choice": "Keep", "by": "Cat"}, base=0, request_id="req-send-1"
+    )
+    sent_round = store.start_round(series.id, 2, [answered])
+
+    # While sending, retrying the already-applied request_id returns the stored comment.
+    assert store.answer_ask(
+        v2.sha256, ask.id, {"choice": "Keep", "by": "Cat"}, base=0, request_id="req-send-1"
+    ) == answered
+    with pytest.raises(CommentSentError):
+        store.answer_ask(
+            v2.sha256,
+            ask.id,
+            {"choice": "Use the other take", "by": "Cat"},
+            base=1,
+            request_id="req-send-2",
+        )
+
+    # Once sent, the same request_id still succeeds while a new request_id is refused by the lock.
+    store.update_round(series.id, sent_round.id, status="sent", batch="b1")
+    assert store.answer_ask(
+        v2.sha256, ask.id, {"choice": "Keep", "by": "Cat"}, base=0, request_id="req-send-1"
+    ) == answered
+    with pytest.raises(CommentSentError):
+        store.answer_ask(
+            v2.sha256,
+            ask.id,
+            {"choice": "Use the other take", "by": "Cat"},
+            base=1,
+            request_id="req-send-2",
+        )

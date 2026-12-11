@@ -68,6 +68,7 @@ from yap_studio.review.model import (
     conform_comment,
     frame_at,
     frame_start,
+    normalize_ask_request_id,
     normalize_ask_rev,
     normalize_input,
     sorted_comments,
@@ -1858,15 +1859,28 @@ class ReviewServer:
                             self._selected.sha256, comment_id, body["done"])))
                         return
                     if body is not None and "answer" in body:
-                        if not set(body) <= {"answer", "base"}:
+                        if not set(body) <= {"answer", "base", "request_id"}:
                             raise ValidationError(
-                                "answer", "must contain only answer and optional base"
+                                "answer",
+                                "must contain only answer, optional base and optional request_id",
                             )
                         base = None
                         if "base" in body:
                             base = normalize_ask_rev(body["base"], "base")
+                        request_id = None
+                        if "request_id" in body:
+                            if body["request_id"] is None:
+                                raise ValidationError(
+                                    "request_id", "must be 8 to 64 letters, digits, - or _"
+                                )
+                            request_id = normalize_ask_request_id(body["request_id"], "request_id")
                         self._json(200, comment_to_dict(review.store.answer_ask(
-                            self._selected.sha256, comment_id, body["answer"], base=base)))
+                            self._selected.sha256,
+                            comment_id,
+                            body["answer"],
+                            base=base,
+                            request_id=request_id,
+                        )))
                         return
                     note = next((note for note in review.store.comments(self._selected.sha256)
                                  if note.id == comment_id), None)

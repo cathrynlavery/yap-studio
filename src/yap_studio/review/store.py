@@ -32,6 +32,7 @@ from yap_studio.review.model import (
     conform_comment,
     normalize_answer,
     normalize_ask_options,
+    normalize_ask_request_id,
     normalize_ask_rev,
     normalize_done,
     normalize_input,
@@ -724,6 +725,7 @@ class ReviewStore:
                 "after": after_ref,
                 "answer": None,
                 "rev": 0,
+                "request_id": None,
             }
             comment = Comment(
                 f"c{review['next_id']}",
@@ -739,10 +741,17 @@ class ReviewStore:
             return comment
 
     def answer_ask(
-        self, sha256: str, comment_id: str, answer: dict | None, *, base: int | None = None
+        self,
+        sha256: str,
+        comment_id: str,
+        answer: dict | None,
+        *,
+        base: int | None = None,
+        request_id: str | None = None,
     ) -> Comment:
         """Save or clear a reviewer's answer to an agent ask, advancing updated_at."""
         clean_base = None if base is None else normalize_ask_rev(base, "base")
+        clean_request_id = normalize_ask_request_id(request_id, "request_id")
         with self._write_lock():
             review = self._review(sha256)
             for position, item in enumerate(review["comments"]):
@@ -753,6 +762,11 @@ class ReviewStore:
                             "answer", "only a question from the agent takes an answer"
                         )
                     clean = normalize_answer(answer, current.ask["options"], at=self._timestamp())
+                    if (
+                        clean_request_id is not None
+                        and clean_request_id == current.ask["request_id"]
+                    ):
+                        return current
                     self._check_comment_lock(sha256, comment_id)
                     current_rev = current.ask["rev"]
                     if clean_base is not None and clean_base != current_rev:
@@ -760,7 +774,12 @@ class ReviewStore:
                     updated = replace(
                         current,
                         updated_at=self._next_updated_at(current.updated_at),
-                        ask={**current.ask, "answer": clean, "rev": current_rev + 1},
+                        ask={
+                            **current.ask,
+                            "answer": clean,
+                            "rev": current_rev + 1,
+                            "request_id": clean_request_id,
+                        },
                     )
                     review["comments"][position] = comment_to_dict(updated)
                     self._write(self._review_path(sha256), review)
