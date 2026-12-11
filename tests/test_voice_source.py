@@ -119,6 +119,7 @@ def patched_assembly(tmp_path, request, monkeypatch, fake_voice):
                         "end": {"time": 6}, "media": {
                             "path": str(cover.relative_to(root)),
                             "sha256": receipt.sha256_file(cover),
+                            "fit": "contain",
                         }}, lane="broll")
     captions(root)
     graphics(root)
@@ -193,6 +194,7 @@ def test_assembly_skips_fix_for_removed_phrase(patched_assembly):
                         "end": {"time": 5}, "media": {
                             "path": str(cover.relative_to(root)),
                             "sha256": receipt.sha256_file(cover),
+                            "fit": "contain",
                         }}, lane="broll")
     captions(root)
     graphics(root)
@@ -246,6 +248,7 @@ def test_retained_reference_keeps_fix_past_original_audio(tmp_path, stage):
                             "end": {"time": 3}, "media": {
                                 "path": str(cover.relative_to(root)),
                                 "sha256": receipt.sha256_file(cover),
+                                "fit": "contain",
                             }}, lane="broll")
         captions(root)
         graphics(root)

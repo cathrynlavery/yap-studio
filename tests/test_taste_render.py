@@ -193,6 +193,9 @@ def project_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
     ))
     monkeypatch.setattr(assemble, "render_picture", picture)
     monkeypatch.setattr(assemble, "render_audio", sound)
+    monkeypatch.setattr(assemble.stills_stage, "make_stills", lambda *args, **kwargs: {
+        "stills": [], "failed": 0, "warned": 0, "seconds": 0.0, "sheet": None,
+    })
     monkeypatch.setattr(assemble, "delivery_asserts", lambda *args, **kwargs: (
         [{"id": "audio.samples", "pass": True}], SimpleNamespace(to_dict=lambda: {}),
     ))

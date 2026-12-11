@@ -71,7 +71,8 @@ def _flow(project: Path, tmp_path: Path, *, real_layers: bool = False) -> None:
         shutil.copyfile(media, broll / media.name)
     elements = [{
         "id": "broll-insert", "kind": "insert", "start": {"word": "t1:0", "text": "First"},
-        "hold_s": 0.5, "media": {"path": "broll/clip.mov", "sha256": items["clip.mov"]["sha256"]},
+        "hold_s": 0.5, "media": {"path": "broll/clip.mov", "sha256": items["clip.mov"]["sha256"],
+                                 "fit": "contain"},
         "audio": "mute",
     }, {
         "id": "broll-photo", "kind": "overlay", "start": {"word": "t1:1", "text": "words"},
