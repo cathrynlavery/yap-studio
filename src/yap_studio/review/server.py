@@ -1209,7 +1209,10 @@ class ReviewServer:
             def _release(self, path: str) -> None:
                 series = self._video.series
                 if self.command == "DELETE":
+                    previous = approval_record(series.project_dir, verify_media=False)
                     clear_approval(series.project_dir)
+                    if previous is not None:
+                        review.store.clear_media_approval(previous["media_sha256"])
                     self._bytes(204, b"")
                     return
                 body = self._body()
@@ -1217,7 +1220,14 @@ class ReviewServer:
                     raise ValidationError("body", "must name a series version number")
                 version = self._series_version([str(body["version"])], "version")
                 action = rollback if path == "/api/rollback" else approve
-                self._json(200, action(series.project_dir, version.version_id))
+                result = action(series.project_dir, version.version_id)
+                if path == "/api/approve":
+                    manifest = load_version(series.project_dir, version.version_id)
+                    hashed = review.store.hash_media(manifest.media_path)
+                    if hashed.sha256 == manifest.media["sha256"]:
+                        # Mirror the approval into the review store so decision hooks see it.
+                        review.store.approve_media(hashed.sha256)
+                self._json(200, result)
 
             def _final(self) -> None:
                 from yap_studio.homepage.link import workspace_for_path

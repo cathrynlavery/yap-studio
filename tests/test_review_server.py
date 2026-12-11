@@ -7,6 +7,7 @@ import io
 import json
 import os
 import socket
+import sys
 import threading
 from dataclasses import replace
 from datetime import date
@@ -30,6 +31,7 @@ from yap_studio.feedback.clarify import ask_clarification
 from yap_studio.feedback.versions import LAYERS_SCHEMA, save_version
 from yap_studio.project.lock import pid_alive
 from yap_studio.project.model import CutWord, CutWords
+from yap_studio.review import hooks
 from yap_studio.review import media as media_module
 from yap_studio.review import send as send_module
 from yap_studio.review import server as server_module
@@ -1117,9 +1119,58 @@ def test_project_review_keeps_version_approval_and_download(release_server) -> N
     assert http(server, "POST", "/api/approve", {})[0] == 400
     assert http(server, "POST", "/api/approve", {"version": 1})[0] == 200
     assert http(server, "GET", "/api/download?version=1")[0] == 200
-    assert server.store.decision(server.series.versions[0].sha256)["approved"] is None
+    assert server.store.decision(server.series.versions[0].sha256)["approved"] is not None
+    status, _, payload = http(server, "GET", "/api/review?version=1")
+    assert status == 200 and json.loads(payload)["decision"] is None
     status, _, payload = http(server, "GET", "/api/export.json?version=1")
     assert "approved" not in json.loads(payload)
+
+
+def test_project_approval_records_file_decision_runs_hook_and_clears(
+    release_server, tmp_path: Path,
+) -> None:
+    server, http = release_server
+    store_root = server.store.root
+    first = server.series.versions[0]
+    first_path = str(first.media.path.resolve())
+
+    events_log = tmp_path / "hook-events.jsonl"
+    receiver = tmp_path / "receive.py"
+    receiver.write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        f"with Path({str(events_log)!r}).open('a', encoding='utf-8') as stream:\n"
+        "    stream.write(sys.stdin.read().strip() + '\\n')\n",
+        encoding="utf-8",
+    )
+    _json(store_root / "hooks.json", {
+        "on_decision": {"command": [sys.executable, str(receiver)]},
+    })
+    # Seed hooks-state before approving so the new decision is delivered.
+    assert hooks.watch(store_root, once=True) == 0
+
+    assert http(server, "POST", "/api/rollback", {"version": 1})[0] == 200
+    assert server.store.decision(first.sha256)["approved"] is None
+
+    (store_root / "media-index.json").unlink(missing_ok=True)
+    status, _, payload = http(server, "POST", "/api/approve", {"version": 1})
+    assert status == 200 and json.loads(payload)["version"] == "v1"
+    assert server.store.decision(first.sha256)["approved"] is not None
+    media_index = json.loads((store_root / "media-index.json").read_text(encoding="utf-8"))
+    assert media_index["entries"][first_path]["sha256"] == first.sha256
+
+    assert hooks.watch(store_root, once=True) == 0
+    events = [json.loads(line) for line in events_log.read_text(encoding="utf-8").splitlines()]
+    assert len(events) == 1
+    assert events[0]["decision"] == "approved"
+    assert events[0]["media"] == "video"
+    assert events[0]["path"] == first_path
+    assert events[0]["sha"] == first.sha256
+
+    assert http(server, "DELETE", "/api/approve")[0] == 204
+    assert server.store.decision(first.sha256)["approved"] is None
+    assert hooks.watch(store_root, once=True) == 0
+    assert len(events_log.read_text(encoding="utf-8").splitlines()) == 1
 
 
 def test_downloads_guard_approved_media_identity_without_rehashing(release_server) -> None:

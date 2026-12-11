@@ -1,3 +1,4 @@
 - Add `yap-studio hooks youtube-draft` to upload approved horizontal videos to your YouTube channel as private videos with their chapter list, and hand vertical or square videos to a `--vertical` scheduler command.
 - Add `yap-studio hooks youtube-draft --login CLIENT_SECRETS` to sign in with a Google Desktop app OAuth client and save credentials locally with mode 0600.
 - Add `on_decision.timeout_s` in `hooks.json` (positive whole seconds, default 120) so long-running hook commands such as video uploads do not time out early.
+- Approving a version in a project review (Yap Studio home) now also records the file approval, so decision hooks run for it.

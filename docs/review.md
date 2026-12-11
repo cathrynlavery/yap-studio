@@ -156,10 +156,10 @@ yap-studio review --stop my-video
 ## Run a command when you decide
 
 `yap-studio hooks watch` runs a local command or sends a local webhook when someone
-presses **Approve this video** or **Send notes**. One watcher covers every file review
-that shares the same data folder, including reviews already running. Approving again
-at a later time sends another event. Scrapping a video or clearing its approval sends
-no event.
+approves a video in a project review (Yap Studio home) or presses **Approve this video**
+or **Send notes** in a file review. One watcher covers every review that shares the same
+data folder, including reviews already running. Approving again at a later time sends
+another event. Scrapping a video or clearing its approval sends no event.
 
 Create `hooks.json` in the [review data folder](#where-reviews-are-stored). Include
 `command`, `webhook`, or both. Give the command as a list with the program first and
@@ -239,11 +239,14 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.yap-studio.hooks.p
 
 ## After you approve
 
-On Approve, `yap-studio hooks youtube-draft` uploads a horizontal video to your own
-YouTube channel as a private video, titled with the project name and with the chapter
-list as its description. It never makes a video public or schedules it; you check it in
-YouTube Studio and publish it yourself. Vertical and square videos go to a scheduler
-command you choose instead. Notes and covers do nothing.
+While `yap-studio hooks watch` is running, `yap-studio hooks youtube-draft` runs when
+you approve a video in Yap Studio home (project review) or press **Approve this video**
+in a file review. Approving with `yap-studio versions approve` does not run the hook,
+because only review page approvals do. For a horizontal video, it uploads the file to
+your own YouTube channel as a private video, titled with the project name and with the
+chapter list as its description. It never makes a video public or schedules it; you
+check it in YouTube Studio and publish it yourself. Vertical and square videos go to a
+scheduler command you choose instead. Notes and covers do nothing.
 
 Set up once in Google Cloud: create a project, enable YouTube Data API v3, configure
 the OAuth consent screen, add yourself as a test user, create an OAuth client of type
