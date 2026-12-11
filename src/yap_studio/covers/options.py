@@ -16,6 +16,9 @@ from yap_studio.covers.layout import validate_text
 from yap_studio.errors import ValidationError
 from yap_studio.project.model import TextHook, parse_document
 from yap_studio.style.library import _config, _save_lock, config_root
+from yap_studio.taste.covers import check_covers
+from yap_studio.taste.model import TasteError
+from yap_studio.taste.store import load_taste
 
 SCHEMA = "yap-studio/cover-options@1"
 OPTION_COUNT = 3
@@ -154,6 +157,37 @@ def _ranked_candidates(report: dict) -> list[int]:
     return list(dict.fromkeys(row["frame"] for row in good))
 
 
+def _repeat_shot_rules() -> list[dict[str, Any]]:
+    try:
+        rules = load_taste().rules
+    except (TasteError, OSError):
+        return []
+    return [
+        rule for rule in rules
+        if rule["scope"] == "covers"
+        and rule["status"] == "approved"
+        and rule["condition"] is None
+        and rule["machine"] == {"kind": "cover_check", "rule": "no_repeated_shot"}
+    ]
+
+
+def _repeat_shot_error(
+    root: Path,
+    made: list[dict[str, Any]],
+    entry: dict[str, Any],
+    rules: list[dict[str, Any]],
+) -> str | None:
+    if not rules:
+        return None
+    new_path = root / entry["path"]
+    result = check_covers([*(root / item["path"] for item in made), new_path], rules=rules)
+    new_str = str(new_path)
+    for finding in result.get("findings") or ():
+        if new_str in [str(path) for path in (finding.get("paths") or ())]:
+            return _one_line(finding.get("message") or "repeated shot")
+    return None
+
+
 def make_options(root: str | Path, version_id: str) -> dict[str, Any]:
     """Generate three cover options for a saved final and write their manifest."""
     try:
@@ -194,6 +228,7 @@ def make_options(root: str | Path, version_id: str) -> dict[str, Any]:
         used_frames = [made[0]["frame"]]
         candidates = _ranked_candidates(report1)
         refused_frames: set[int] = set()
+        repeat_rules = _repeat_shot_rules()
 
         for number in range(2, OPTION_COUNT + 1):
             option_name = f"{version_id}-option-{number}"
@@ -221,9 +256,15 @@ def make_options(root: str | Path, version_id: str) -> dict[str, Any]:
                             return _failed(exc.message)
                         refused_frames.add(candidate)
                         break
+                    entry = _option_entry(project_root, option_name, report, headline)
+                    repeat_error = _repeat_shot_error(project_root, made, entry, repeat_rules)
+                    if repeat_error is not None:
+                        last_error = repeat_error
+                        refused_frames.add(candidate)
+                        break
                     if use_remaining:
                         remaining_headlines.pop(0)
-                    created = _option_entry(project_root, option_name, report, headline)
+                    created = entry
                     break
                 if created is not None:
                     break

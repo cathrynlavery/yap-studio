@@ -15,15 +15,14 @@ from yap_studio.covers import options
 from yap_studio.errors import ValidationError
 
 
-def make_png(path: Path, rgb: tuple[int, int, int]) -> Path:
+def _write_rgb_png(path: Path, rows: list[bytes], width: int, height: int) -> Path:
     """Write a tiny valid RGB PNG so ffprobe and review media checks accept it."""
     def chunk(kind: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(kind + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
 
-    width, height = 4, 4
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    raw = b"".join(b"\x00" + bytes(rgb) * width for _ in range(height))
+    raw = b"".join(b"\x00" + row for row in rows)
     payload = (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
@@ -33,6 +32,25 @@ def make_png(path: Path, rgb: tuple[int, int, int]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     return path
+
+
+def make_png(path: Path, rgb: tuple[int, int, int]) -> Path:
+    """Write a tiny valid RGB PNG so ffprobe and review media checks accept it."""
+    return _write_rgb_png(path, [bytes(rgb) * 4] * 4, 4, 4)
+
+
+def make_pattern_png(path: Path, pattern: str) -> Path:
+    """Write a synthetic PNG with a known directional luminance pattern for shot hashing."""
+    width, height = 18, 16
+    rising = b"".join(bytes((int(x * 255 / (width - 1)),) * 3) for x in range(width))
+    falling = b"".join(bytes((int((width - 1 - x) * 255 / (width - 1)),) * 3) for x in range(width))
+    half = height // 2
+    patterns = {
+        "left_to_right": [rising] * height,
+        "right_to_left": [falling] * height,
+        "split_lr": [rising] * half + [falling] * (height - half),
+    }
+    return _write_rgb_png(path, patterns[pattern], width, height)
 
 
 def _seed_project(
@@ -71,6 +89,7 @@ def fake_cover_maker(
     frame1: int = 30,
     refuse_frames: dict[int, Exception] | None = None,
     refuse_headlines: dict[str, Exception] | None = None,
+    frame_patterns: dict[int, str] | None = None,
 ):
     """Build a fast make_cover stub that writes distinct valid PNGs."""
     rows = candidates if candidates is not None else [
@@ -99,8 +118,11 @@ def fake_cover_maker(
         if refuse_frames and chosen_frame in refuse_frames:
             raise refuse_frames[chosen_frame]
         png = Path(root) / "covers" / f"{name}-{look}.png"
-        color = colors[(len(calls) - 1) % len(colors)]
-        make_png(png, color)
+        if frame_patterns and chosen_frame in frame_patterns:
+            make_pattern_png(png, frame_patterns[chosen_frame])
+        else:
+            color = colors[(len(calls) - 1) % len(colors)]
+            make_png(png, color)
         return {
             "schema": "yap-studio/cover@1",
             "look": look,
@@ -368,3 +390,132 @@ def test_review_options_checks_sha_missing_files_and_path_escapes(
     manifest_path.write_text(original_manifest, encoding="utf-8")
     first_png.unlink()
     assert options.review_options(root, "v1", final_sha) == []
+
+
+def _cover_rule_body(
+    rule: str = "no_repeated_shot",
+    *,
+    condition: dict[str, Any] | None = None,
+    sentence: str = "Do not repeat the same shot across covers.",
+) -> dict[str, Any]:
+    return {
+        "scope": "covers",
+        "condition": condition,
+        "sentence": sentence,
+        "machine": {"kind": "cover_check", "rule": rule},
+        "sources": [{"type": "statement", "quote": "No repeated shots.", "date": "2026-12-10"}],
+        "context": None,
+    }
+
+
+def _approve_cover_rule(
+    rule: str = "no_repeated_shot",
+    *,
+    condition: dict[str, Any] | None = None,
+    sentence: str = "Do not repeat the same shot across covers.",
+) -> str:
+    from yap_studio.taste import store
+
+    body = _cover_rule_body(rule, condition=condition, sentence=sentence)
+    rule_id = store.add_proposals(body)[0].id
+    store.approve(rule_id)
+    return rule_id
+
+
+def test_no_repeated_shot_skips_repeat_and_picks_next_distinct_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _approve_cover_rule("no_repeated_shot")
+    root = _seed_project(tmp_path / "proj")
+    calls: list[dict[str, Any]] = []
+    candidates = [
+        {"frame": 30, "score": 2.0, "motion_blur": False, "eyes_open": True},
+        {"frame": 75, "score": 1.9, "motion_blur": False, "eyes_open": True},
+        {"frame": 110, "score": 1.8, "motion_blur": False, "eyes_open": True},
+        {"frame": 150, "score": 1.7, "motion_blur": False, "eyes_open": True},
+        {"frame": 190, "score": 1.6, "motion_blur": False, "eyes_open": True},
+    ]
+    monkeypatch.setattr(
+        options, "make_cover",
+        fake_cover_maker(
+            calls,
+            candidates=candidates,
+            frame_patterns={
+                30: "left_to_right",
+                75: "left_to_right",
+                110: "right_to_left",
+                150: "right_to_left",
+                190: "split_lr",
+            },
+        ),
+    )
+
+    result = options.make_options(root, "v1")
+    assert result["status"] == "made"
+    manifest = json.loads((root / "covers/v1-options.json").read_text(encoding="utf-8"))
+    assert [item["frame"] for item in manifest["options"]] == [30, 110, 190]
+    assert [item["headline"] for item in manifest["options"]] == [
+        "First chosen hook", "Second hook idea", "Third hook idea",
+    ]
+
+
+def test_no_repeated_shot_all_remaining_repeats_fails_without_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _approve_cover_rule("no_repeated_shot")
+    root = _seed_project(tmp_path / "proj")
+    calls: list[dict[str, Any]] = []
+    candidates = [
+        {"frame": 30, "score": 2.0, "motion_blur": False, "eyes_open": True},
+        {"frame": 75, "score": 1.9, "motion_blur": False, "eyes_open": True},
+        {"frame": 120, "score": 1.8, "motion_blur": False, "eyes_open": True},
+    ]
+    monkeypatch.setattr(
+        options, "make_cover",
+        fake_cover_maker(
+            calls,
+            candidates=candidates,
+            frame_patterns={30: "left_to_right", 75: "left_to_right", 120: "left_to_right"},
+        ),
+    )
+
+    result = options.make_options(root, "v1")
+    assert result["status"] == "failed"
+    assert result["manifest"] is None and result["paths"] == []
+    assert "1 of 3" in result["message"]
+    assert "repeated shot" in result["message"].lower()
+    assert not (root / "covers/v1-options.json").exists()
+
+
+def test_without_approved_no_repeated_shot_rule_check_covers_is_not_called(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.taste import store
+
+    checked: list[Any] = []
+
+    def fail_if_called(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        checked.append((args, kwargs))
+        raise AssertionError("check_covers should not be called without an approved rule")
+
+    monkeypatch.setattr(options, "check_covers", fail_if_called)
+
+    root = _seed_project(tmp_path / "no-rules")
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(options, "make_cover", fake_cover_maker(calls))
+    assert options.make_options(root, "v1")["status"] == "made"
+    assert checked == []
+
+    # Pending, conditional, or other cover rules must not trigger shot checks either.
+    store.add_proposals(_cover_rule_body("no_repeated_shot", sentence="Pending repeat rule."))
+    _approve_cover_rule("no_coral_text", sentence="No coral text on covers.")
+    _approve_cover_rule(
+        "no_repeated_shot",
+        condition={"text": "When filming indoors", "tags": []},
+        sentence="No repeated shots indoors.",
+    )
+    root2 = _seed_project(tmp_path / "other-rules")
+    calls2: list[dict[str, Any]] = []
+    monkeypatch.setattr(options, "make_cover", fake_cover_maker(calls2))
+    assert options.make_options(root2, "v1")["status"] == "made"
+    assert checked == []
