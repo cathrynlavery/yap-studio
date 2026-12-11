@@ -1,0 +1,503 @@
+"""Midpoint stills sheet engine, automatic placement checks, and contact sheet geometry."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import pytest
+import synth
+from test_assemble import (
+    _add_overlay,
+)
+from test_assemble import (
+    project as project,  # noqa: F401
+)
+from test_assemble import (
+    refuse_unexpected_matte_work as refuse_unexpected_matte_work,  # noqa: F401
+)
+from test_assemble_picture import overlay_image
+from test_cli_captions import fake_layers as fake_layers  # noqa: F401
+from test_cut import write_json
+from test_stage_captions import set_elements
+from test_stage_graphics import graphic, title
+
+from yap_studio import ffmpeg, receipt
+from yap_studio.canvas import canvas
+from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
+from yap_studio.project.status import ProjectContext
+from yap_studio.stages import assemble as stage
+from yap_studio.stages import stills
+from yap_studio.stages.captions import captions
+from yap_studio.stages.graphics import graphics
+from yap_studio.stages.music import music
+from yap_studio.stages.timeline import ResolvedElement, add_timeline
+
+
+def _run_stills(
+    project_dir: Path,
+    *,
+    snapshot: stage.AssemblySnapshot | None = None,
+    retained_name: str = "retained-stills",
+    frame=None,
+    platform: str = "none",
+) -> dict:
+    context = ProjectContext(project_dir)
+    snap = snapshot if snapshot is not None else stage.assembly_snapshot(context)
+    retained = project_dir / retained_name
+    timeline = stage._retained(snap, retained)
+    return stills.make_stills(
+        project_dir, snap, retained, timeline, frame=frame, platform=platform,
+    )
+
+
+def _add_insert(
+    project_dir: Path,
+    *,
+    element_id: str = "broll-insert",
+    lavfi: str = "color=green:s=1080x1920",
+    fit: str = "cover",
+    crop: list[int] | None = None,
+    start_s: float = 1.2,
+    hold_s: float = 1.0,
+) -> Path:
+    image = overlay_image(project_dir / f"{element_id}.png", lavfi)
+    media: dict = {"path": image.name, "sha256": receipt.sha256_file(image), "fit": fit}
+    if crop is not None:
+        media["crop"] = crop
+    fragment = project_dir / f"{element_id}-fragment.json"
+    write_json(fragment, {
+        "schema": "yap-studio/timeline@1",
+        "elements": [{
+            "id": element_id, "kind": "insert",
+            "start": {"time": start_s}, "hold_s": hold_s,
+            "media": media,
+        }],
+    })
+    add_timeline(project_dir, fragment, lane="broll").require_valid()
+    captions(project_dir)
+    graphics(project_dir)
+    music(project_dir)
+    return image
+
+
+def _check_map(still_entry: dict) -> dict[str, dict]:
+    return {item["check"]: item for item in still_entry["checks"]}
+
+
+def test_visible_fraction_modes() -> None:
+    # contain always shows 100% of both axes regardless of aspect mismatch.
+    assert stills.visible_fraction(1920, 1080, 1080, 1920, "contain") == (1.0, 1.0)
+    assert stills.visible_fraction(320, 160, 400, 400, "contain") == (1.0, 1.0)
+
+    # cover wide-into-square crops half the width; tall-into-square crops height to 56.25%.
+    assert stills.visible_fraction(320, 160, 400, 400, "cover") == pytest.approx((0.5, 1.0))
+    assert stills.visible_fraction(1080, 1920, 400, 400, "cover") == pytest.approx((1.0, 0.5625))
+
+    # matched aspect ratios show the whole source in cover mode.
+    assert stills.visible_fraction(320, 160, 400, 200, "cover") == pytest.approx((1.0, 1.0))
+    assert stills.visible_fraction(1080, 1920, 1080, 1920, "cover") == pytest.approx((1.0, 1.0))
+
+    # explicit crop computes cover fit on the cropped source dimensions.
+    assert stills.visible_fraction(
+        1920, 1080, 1080, 1920, "crop", crop=(656, 0, 608, 1080),
+    ) == pytest.approx((1080 / (608 * 1920 / 1080), 1.0))
+    assert stills.visible_fraction(
+        1920, 1080, 1080, 1920, "crop", crop=(0, 0, 1280, 720),
+    ) == pytest.approx((0.31640625, 1.0))
+    assert stills.visible_fraction(1280, 720, 1080, 1920, "crop") == pytest.approx(
+        (0.31640625, 1.0),
+    )
+
+    with pytest.raises(ValueError):
+        stills.visible_fraction(0, 100, 100, 100, "cover")
+    with pytest.raises(ValueError):
+        stills.visible_fraction(100, 100, 100, 100, "unknown")
+
+
+def test_word_at_span_and_nearest() -> None:
+    words = [
+        {"id": "t1:0", "text": "First", "start": 0.1, "end": 0.5},
+        {"id": "t1:1", "text": "words", "start": 0.6, "end": 1.0},
+    ]
+    assert stills._word_at(words, 0.3) == {"text": "First", "id": "t1:0", "time_s": 0.1}
+    assert stills._word_at(words, 0.5) == {"text": "First", "id": "t1:0", "time_s": 0.1}
+    assert stills._word_at(words, 0.57) == {"text": "words", "id": "t1:1", "time_s": 0.6}
+    assert stills._word_at(words, 0.0) == {"text": "First", "id": "t1:0", "time_s": 0.1}
+    assert stills._word_at([], 0.3) is None
+
+
+def test_failure_lines_filters_only_failed_checks() -> None:
+    doc = {
+        "stills": [
+            {
+                "checks": [
+                    {"check": "stills.frame", "status": "pass", "message": "ok"},
+                    {"check": "stills.safe_area", "status": "warn", "message": "warn msg"},
+                    {"check": "stills.whole", "status": "fail", "message": "fail 1"},
+                    {"check": "stills.face", "status": "skipped", "message": "faces not measured"},
+                ],
+            },
+            {
+                "checks": [
+                    {"check": "stills.frame", "status": "fail", "message": "fail 2"},
+                ],
+            },
+        ],
+    }
+    assert stills.failure_lines(doc) == ["fail 1", "fail 2"]
+
+
+def test_clean_plan_lists_every_graphic_with_word_and_decodes_sheet(project: Path) -> None:
+    set_elements(
+        project,
+        title(start={"time": 1.2}, hold_s=0.6),
+        graphic(start={"time": 1.9}, hold_s=0.8),
+    )
+    _add_overlay(project, box=(60, 400, 400, 200), lavfi="color=red:s=320x160")
+    _add_insert(
+        project, element_id="broll-clean", lavfi="color=green:s=1080x1920",
+        fit="cover", start_s=2.8, hold_s=1.0,
+    )
+
+    doc = _run_stills(project)
+    assert doc["schema"] == stills.SCHEMA
+    assert doc["frames_total"] == 120
+    assert doc["seconds"] >= 0
+    assert doc["failed"] == 0, (
+        f"unexpected failures ({doc['seconds']}s): {stills.failure_lines(doc)}"
+    )
+    assert stills.failure_lines(doc) == []
+    assert doc["sheet"] == "stills/sheet.png"
+
+    by_id = {item["id"]: item for item in doc["stills"]}
+    assert set(by_id) == {"agent-title", "agent-tag", "broll-photo", "broll-clean"}
+    assert [item["index"] for item in doc["stills"]] == [1, 2, 3, 4]
+    assert [item["frame"] for item in doc["stills"]] == sorted(
+        item["frame"] for item in doc["stills"]
+    )
+
+    # Check word assignment against cut/cut-words.json ("First" 0.1-0.5, "words" 0.6-1.0).
+    assert by_id["broll-photo"]["kind"] == "overlay"
+    assert by_id["broll-photo"]["label"] == "photo.png"
+    assert by_id["broll-photo"]["word"] == {"text": "words", "id": "t1:1", "time_s": 0.6}
+    assert by_id["agent-title"]["kind"] == "title"
+    assert by_id["agent-title"]["word"] == {"text": "words", "id": "t1:1", "time_s": 0.6}
+    assert by_id["agent-tag"]["kind"] == "card"
+    assert by_id["agent-tag"]["word"] == {"text": "words", "id": "t1:1", "time_s": 0.6}
+    assert by_id["broll-clean"]["kind"] == "insert"
+    assert by_id["broll-clean"]["word"] == {"text": "words", "id": "t1:1", "time_s": 0.6}
+
+    # Faces are not measured in this fixture -> skipped without failing.
+    assert _check_map(by_id["broll-photo"])["stills.face"] == {
+        "check": "stills.face", "status": "skipped", "message": "faces not measured",
+    }
+    assert _check_map(by_id["agent-title"])["stills.face"] == {
+        "check": "stills.face", "status": "skipped", "message": "faces not measured",
+    }
+    assert _check_map(by_id["broll-clean"])["stills.safe_area"]["status"] == "skipped"
+    assert _check_map(by_id["broll-clean"])["stills.face"]["status"] == "skipped"
+
+    # Every still PNG decodes at canvas size, and sheet.png decodes at exact grid size.
+    for entry in doc["stills"]:
+        still_path = project / entry["image"]
+        assert still_path.is_file()
+        info = ffmpeg.probe(still_path, count_frames=False)
+        assert (info.width, info.height) == (1080, 1920)
+
+    sheet_path = project / doc["sheet"]
+    assert sheet_path.is_file()
+    sheet_info = ffmpeg.probe(sheet_path, count_frames=False)
+    assert (sheet_info.width, sheet_info.height) == stills.sheet_dimensions(4, canvas("vertical"))
+
+    saved = json.loads((project / "stills/stills.json").read_bytes())
+    assert saved == doc
+
+    # Re-running make_stills cleanly replaces owned PNGs and stills.json.
+    rerun = _run_stills(project, retained_name="retained-stills-2")
+    assert rerun["failed"] == 0
+    assert (project / "stills/sheet.png").is_file()
+
+
+def test_cropped_overlay_fails_stills_whole(project: Path) -> None:
+    _add_overlay(project, box=(120, 400, 400, 400), lavfi="color=red:s=320x160")
+
+    doc = _run_stills(project)
+    assert doc["failed"] == 1
+    entry, = doc["stills"]
+    assert entry["status"] == "fail"
+    whole = _check_map(entry)["stills.whole"]
+    assert whole["status"] == "fail"
+    assert '"broll-photo"' in whole["message"]
+    assert '"words"' in whole["message"]
+    assert "50%" in whole["message"]
+    assert "width" in whole["message"]
+    assert stills.failure_lines(doc) == [whole["message"]]
+
+    # Verify red fail border on the sheet tile.
+    sheet_info = ffmpeg.probe(project / doc["sheet"], count_frames=False)
+    assert (sheet_info.width, sheet_info.height) == stills.sheet_dimensions(1, canvas("vertical"))
+    raw = ffmpeg.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(project / doc["sheet"]),
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ], timeout_s=60, binary=True).stdout
+    pixels = np.frombuffer(raw, dtype=np.uint8).reshape(sheet_info.height, sheet_info.width, 3)
+    assert tuple(int(c) for c in pixels[0, 0]) == stills.BORDER_COLOURS["fail"]
+
+
+def test_card_pushed_over_edge_fails_stills_frame(project: Path) -> None:
+    set_elements(project, graphic(start={"time": 0.2}, hold_s=0.6))
+    captions(project)
+    graphics(project)
+    music(project)
+
+    snapshot = stage.assembly_snapshot(ProjectContext(project))
+    shifted = replace(
+        snapshot,
+        title_layers=[{**snapshot.title_layers[0], "x": -100}],
+    )
+    doc = _run_stills(project, snapshot=shifted)
+    assert doc["failed"] == 1
+    entry, = doc["stills"]
+    frame_check = _check_map(entry)["stills.frame"]
+    assert frame_check["status"] == "fail"
+    assert '"agent-tag"' in frame_check["message"]
+    assert '"First"' in frame_check["message"]
+    assert "cut off at the left edge" in frame_check["message"]
+    assert entry["box"]["x"] < 0
+    assert frame_check["message"] in stills.failure_lines(doc)
+
+    # Pushing past the right and bottom edges reports both edges.
+    shifted_rb = replace(
+        snapshot,
+        title_layers=[{**snapshot.title_layers[0], "x": 980, "y": 1880}],
+    )
+    doc_rb = _run_stills(project, snapshot=shifted_rb, retained_name="retained-rb")
+    frame_rb = _check_map(doc_rb["stills"][0])["stills.frame"]
+    assert frame_rb["status"] == "fail"
+    assert "right and bottom edges" in frame_rb["message"]
+
+    # Inside the canvas (stills.frame passes) but deep above the safe area fails stills.safe_area.
+    high_card = replace(
+        snapshot,
+        title_layers=[{**snapshot.title_layers[0], "y": 40}],
+    )
+    doc_high = _run_stills(project, snapshot=high_card, retained_name="retained-high")
+    checks_high = _check_map(doc_high["stills"][0])
+    assert checks_high["stills.frame"]["status"] == "pass"
+    assert checks_high["stills.safe_area"]["status"] == "fail"
+    assert "outside the safe area" in checks_high["stills.safe_area"]["message"]
+
+
+def test_face_check_strict_overlap_and_behind_skip(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_overlay(project, box=(120, 400, 400, 200), lavfi="color=red:s=320x160")
+    cut_path = project / "cut/cut.mp4"
+    cut_sha = receipt.sha256_file(cut_path)
+
+    def make_faces(box: Box) -> FacesData:
+        frame = (FaceBox(box, 0.95, "detected"),)
+        return FacesData(
+            "measured", None,
+            VideoIdentity("cut.mp4", cut_sha, 120, Fraction(30), 1080, 1920),
+            {"name": "fake"}, {"every": 2}, (frame,) * 120, (),
+        )
+
+    # Strict overlap fails stills.face.
+    monkeypatch.setattr(stills, "cached_cut_faces",
+                        lambda root, cut: make_faces(Box(200, 450, 120, 140)))
+    doc_hit = _run_stills(project, retained_name="retained-hit")
+    assert doc_hit["failed"] == 1
+    face_hit = _check_map(doc_hit["stills"][0])["stills.face"]
+    assert face_hit["status"] == "fail"
+    assert "covers the face at" in face_hit["message"]
+
+    # Touching the edge / sitting above the face box (inside hair range) must NOT fail.
+    monkeypatch.setattr(stills, "cached_cut_faces",
+                        lambda root, cut: make_faces(Box(200, 600, 120, 140)))
+    doc_clear = _run_stills(project, retained_name="retained-clear")
+    assert doc_clear["failed"] == 0
+    assert _check_map(doc_clear["stills"][0])["stills.face"]["status"] == "pass"
+
+    # A card on the behind layer skips stills.face, while a title is always checked.
+    set_elements(
+        project,
+        title(start={"time": 1.2}, hold_s=0.6),
+        graphic(start={"time": 2.0}, hold_s=0.6),
+    )
+    captions(project)
+    graphics(project)
+    music(project)
+    snapshot = stage.assembly_snapshot(ProjectContext(project))
+    title_layer = next(item for item in snapshot.title_layers if item["id"] == "agent-title")
+    card_layer = next(item for item in snapshot.title_layers if item["id"] == "agent-tag")
+    behind_card = {**card_layer, "layer": "behind"}
+    monkeypatch.setattr(stills, "cached_cut_faces",
+                        lambda root, cut: make_faces(Box(
+                            title_layer["x"] + 10, title_layer["y"] + 10, 80, 80,
+                        )))
+    doc_behind = _run_stills(
+        project,
+        snapshot=replace(snapshot, title_layers=[title_layer, behind_card]),
+        retained_name="retained-behind",
+    )
+    by_id = {item["id"]: item for item in doc_behind["stills"]}
+    assert _check_map(by_id["agent-title"])["stills.face"]["status"] == "fail"
+    assert _check_map(by_id["agent-tag"])["stills.face"]["status"] == "skipped"
+
+
+def test_insert_fits_and_skipped_full_frame_items(project: Path) -> None:
+    # Landscape 320x160 insert on vertical canvas:
+    # cover fails, contain passes, explicit crop warns, split skips.
+    _add_insert(project, element_id="broll-cover", lavfi="color=red:s=320x160",
+                fit="cover", start_s=0.1, hold_s=0.8)
+    _add_insert(project, element_id="broll-contain", lavfi="color=blue:s=320x160",
+                fit="contain", start_s=1.0, hold_s=0.8)
+    _add_insert(project, element_id="broll-crop", lavfi="color=yellow:s=320x160",
+                fit="crop", crop=[0, 0, 320, 160], start_s=2.0, hold_s=0.8)
+
+    snapshot = stage.assembly_snapshot(ProjectContext(project))
+    split_media = dict(snapshot.timeline.elements[0].payload["media"])
+    split_media["fit"] = "split"
+    split_el = ResolvedElement(
+        "broll-split", "insert", "broll", 90, 114, "front",
+        {"media": split_media, "motion": "still"},
+    )
+    bg_el = ResolvedElement(
+        "broll-bg", "background", "broll", 0, 30, "behind",
+        {"media": dict(snapshot.timeline.elements[0].payload["media"])},
+    )
+    tall_el = ResolvedElement(
+        "broll-tall", "overlay", "broll", 0, 30, "behind",
+        {"media": dict(snapshot.timeline.elements[0].payload["media"]),
+         "placement": "tall_behind", "box_px": [0, 0, 1080, 1920]},
+    )
+    skipped_layers = [
+        {"id": "agent-ch", "kind": "chapter", "layer": "front",
+         "path": "cut/cut.mp4", "x": 0, "y": 0, "width": 1080, "height": 1920,
+         "start_frame": 0, "frames": 30},
+        {"id": "agent-letters", "kind": "title", "layer": "front", "letters": True,
+         "path": "cut/cut.mp4", "x": 0, "y": 0, "width": 1080, "height": 1920,
+         "start_frame": 0, "frames": 30},
+        {"id": "agent-feed", "kind": "graphic", "layer": "front", "full_frame": True,
+         "path": "cut/cut.mp4", "x": 0, "y": 0, "width": 1080, "height": 1920,
+         "start_frame": 0, "frames": 30},
+    ]
+    retained = project / "retained-inserts"
+    timeline = stage._retained(snapshot, retained)
+    split_retained = replace(
+        split_el,
+        payload={**split_el.payload,
+                 "media": {**timeline.elements[0].payload["media"], "fit": "split"}},
+    )
+    augmented_snapshot = replace(snapshot, title_layers=skipped_layers)
+    augmented_timeline = replace(
+        timeline,
+        elements=(*timeline.elements, split_retained, bg_el, tall_el),
+    )
+
+    doc = stills.make_stills(project, augmented_snapshot, retained, augmented_timeline)
+    by_id = {item["id"]: item for item in doc["stills"]}
+    assert _check_map(by_id["broll-cover"])["stills.whole"]["status"] == "fail"
+    assert _check_map(by_id["broll-contain"])["stills.whole"]["status"] == "pass"
+    assert _check_map(by_id["broll-crop"])["stills.whole"]["status"] == "warn"
+    assert "%" in _check_map(by_id["broll-crop"])["stills.whole"]["message"]
+    assert _check_map(by_id["broll-split"])["stills.whole"]["status"] == "skipped"
+    assert doc["failed"] == 1
+    assert doc["warned"] == 1
+
+    skipped_ids = {item["id"]: item["kind"] for item in doc["skipped"]}
+    assert skipped_ids == {
+        "agent-ch": "chapter",
+        "agent-letters": "title",
+        "agent-feed": "graphic",
+        "broll-bg": "background",
+        "broll-tall": "overlay",
+    }
+    assert all(item["reason"] for item in doc["skipped"])
+
+
+def test_video_card_window_and_horizontal_safe_area_skip(project: Path) -> None:
+    style = ProjectContext(project).render_style().data
+    style["graphics"]["card_kinds_on"] = ["video_card"]
+    write_json(project / "assembly-style.json", style)
+    source = synth.picture_source(project / "clip.mov", "color=c=red:s=320x180:r=30", 120)
+    clip = {"path": source.name, "sha256": receipt.sha256_file(source)}
+    set_elements(project, graphic(template="video_card", slots={"clip": clip}, hold_s=1.5))
+    captions(project)
+    graphics(project)
+    music(project)
+
+    doc = _run_stills(project, retained_name="retained-vc")
+    entry, = doc["stills"]
+    assert entry["kind"] == "card"
+    assert _check_map(entry)["stills.whole"]["status"] == "pass"
+    assert doc["failed"] == 0
+
+    # Non-9:16 canvas skips safe_area instead of failing.
+    doc_wide = _run_stills(project, retained_name="retained-vc-wide", frame=canvas("horizontal"))
+    assert _check_map(doc_wide["stills"][0])["stills.safe_area"]["status"] == "skipped"
+
+    # A mismatched card window fails stills.whole; a self window is skipped.
+    snap = stage.assembly_snapshot(ProjectContext(project))
+    layer = snap.title_layers[0]
+    win = layer["windows"][0]
+    cropped_layer = {**layer, "windows": [{**win, "width": 300, "height": 300}]}
+    doc_crop_win = _run_stills(
+        project, snapshot=replace(snap, title_layers=[cropped_layer]),
+        retained_name="retained-vc-crop",
+    )
+    assert _check_map(doc_crop_win["stills"][0])["stills.whole"]["status"] == "fail"
+
+    self_layer = {**layer, "windows": [{**win, "source": {"kind": "self"}}]}
+    doc_self_win = _run_stills(
+        project, snapshot=replace(snap, title_layers=[self_layer]),
+        retained_name="retained-vc-self",
+    )
+    assert _check_map(doc_self_win["stills"][0])["stills.whole"]["status"] == "skipped"
+
+
+def test_multirow_sheet_and_empty_cleanup(project: Path) -> None:
+    image = overlay_image(project / "tile.png", "color=red:s=320x160")
+    digest = receipt.sha256_file(image)
+    fragment = project / "five.json"
+    write_json(fragment, {
+        "schema": "yap-studio/timeline@1",
+        "elements": [
+            {
+                "id": f"broll-tile-{idx}", "kind": "overlay",
+                "start": {"time": idx * 0.7}, "hold_s": 0.6,
+                "media": {"path": image.name, "sha256": digest},
+                "placement": "box", "box": [120, 400, 400, 200], "fit": "cover",
+            }
+            for idx in range(5)
+        ],
+    })
+    add_timeline(project, fragment, lane="broll").require_valid()
+    captions(project)
+    graphics(project)
+    music(project)
+
+    doc = _run_stills(project, retained_name="retained-5")
+    assert len(doc["stills"]) == 5
+    assert doc["failed"] == 0
+    sheet_info = ffmpeg.probe(project / doc["sheet"], count_frames=False)
+    assert (sheet_info.width, sheet_info.height) == stills.sheet_dimensions(5, canvas("vertical"))
+    assert (project / "stills/005.png").is_file()
+
+    # Running on an empty plan cleans up old PNGs and sets sheet to None.
+    empty_snap = stage.assembly_snapshot(ProjectContext(project))
+    empty_retained = project / "retained-empty"
+    empty_tl = replace(stage._retained(empty_snap, empty_retained), elements=())
+    empty_doc = stills.make_stills(
+        project, replace(empty_snap, title_layers=[]), empty_retained, empty_tl,
+    )
+    assert empty_doc["stills"] == []
+    assert empty_doc["sheet"] is None
+    assert empty_doc["failed"] == 0
+    assert not (project / "stills/001.png").exists()
+    assert not (project / "stills/sheet.png").exists()
