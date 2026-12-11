@@ -428,3 +428,178 @@ test('cover heading names the video when review.cover.for is present', async () 
   assert.equal(get('review-heading').hidden, false);
   assert.equal(get('review-heading').textContent, 'Review this cover for demo-v1.mp4');
 });
+
+test('pinned cover note returns with the same pin and ignores saved range', async () => {
+  const staticRoot = new URL('../../src/yap_studio/review/static/', import.meta.url);
+  const html = readFileSync(new URL('index.html', staticRoot), 'utf8');
+  const appSource = readFileSync(new URL('app.mjs', staticRoot), 'utf8');
+
+  class Node {
+    constructor(tag = 'div', attributes = '') {
+      this.tagName = tag.toUpperCase();
+      this.hidden = /\bhidden\b/u.test(attributes);
+      this.disabled = /\bdisabled\b/u.test(attributes);
+      this.value = '';
+      this.textContent = '';
+      this.dataset = {};
+      this.options = [];
+      this.children = [];
+      this.listeners = {};
+      this.style = {
+        values: {},
+        setProperty(key, value) { this.values[key] = value; },
+        removeProperty(key) { delete this.values[key]; },
+      };
+      const classes = new Set();
+      this.classList = {
+        add: (name) => classes.add(name),
+        remove: (name) => classes.delete(name),
+        toggle: (name, force) => (force === undefined
+          ? (classes.has(name) ? classes.delete(name) : classes.add(name))
+          : (force ? classes.add(name) : classes.delete(name))),
+        contains: (name) => classes.has(name),
+      };
+    }
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); }
+    async emit(type, event = {}) {
+      for (const fn of this.listeners[type] ?? []) {
+        await fn({target: this, preventDefault() {}, stopPropagation() {}, ...event});
+      }
+    }
+    setAttribute(name, value) { this[name] = value; }
+    getAttribute(name) { return name in this ? this[name] : null; }
+    removeAttribute(name) { delete this[name]; }
+    append(...nodes) {
+      this.children.push(...nodes);
+      for (const node of nodes) node.parent = this;
+    }
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+    matches(selector) {
+      return selector.startsWith('.') ? this.className?.split(/\s+/).includes(selector.slice(1))
+        : this.tagName === selector.toUpperCase();
+    }
+    closest(selector) {
+      if (selector.split(',').some((part) => this.matches(part.trim()))) return this;
+      return this.parent?.closest(selector) ?? null;
+    }
+    querySelectorAll() { return []; }
+    querySelector() { return null; }
+    getBoundingClientRect() { return this.rect ?? {left: 0, top: 0, width: 300, height: 40}; }
+    focus() { this.focused = true; }
+    setSelectionRange() {}
+  }
+
+  const store = new Map([['yap-review-list', 'abcdefghijklmnopqrstuvwxyz_-12']]);
+  const storage = {
+    getItem: (key) => (store.has(key) ? store.get(key) : null),
+    setItem: (key, value) => { store.set(key, String(value)); },
+    removeItem: (key) => { store.delete(key); },
+  };
+
+  function openCoverPage() {
+    const elements = new Map([...html.matchAll(/<([a-z0-9-]+)([^>]*\bid="([^"]+)"[^>]*)>/giu)]
+      .map(([, tag, attrs, id]) => [id, new Node(tag, attrs)]));
+    const get = (id) => {
+      if (!elements.has(id)) elements.set(id, new Node());
+      return elements.get(id);
+    };
+    const wrap = new Node('div');
+    wrap.className = 'video-wrap';
+    wrap.rect = {left: 20, top: 100, width: 400, height: 600};
+    wrap.append(get('video'), get('cover-frame'), get('cover-pins'), get('pin-layer'));
+    get('cover-frame').append(get('cover-image'));
+    get('pin-layer').append(get('pin-marker'));
+    Object.assign(get('cover-image'), {
+      rect: {left: 20, top: 100, width: 400, height: 600},
+      naturalWidth: 1080,
+      naturalHeight: 1920,
+    });
+    const posted = [];
+    const context = vm.createContext({
+      ...timeline,
+      URL,
+      URLSearchParams,
+      Element: Node,
+      location: new URL('http://review.test/v/1/?t=cover-token'),
+      sessionStorage: storage,
+      history: {replaceState() {}},
+      document: {
+        title: '',
+        body: new Node('body'),
+        getElementById: get,
+        createElement: (tag) => new Node(tag),
+        addEventListener() {},
+        querySelector: () => new Node(),
+        querySelectorAll: () => [],
+      },
+      window: {addEventListener() {}},
+      setInterval() {},
+      setTimeout() { return 1; },
+      clearTimeout() {},
+      fetch: async (route, options = {}) => {
+        if (options.method === 'POST' && route.startsWith('api/comments')) {
+          const bodyData = JSON.parse(options.body);
+          posted.push(bodyData);
+          return {ok: true, status: 201, json: async () => ({id: 'c1', ...bodyData, end_frame: null, start_s: 0, end_s: null})};
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            cover: {mockups: []},
+            media: {name: 'option.png', sha256: 'cover-sha', duration_s: 0.04, cfr: true, fps: '25/1'},
+            comments: [],
+            previous: null,
+            text: '',
+            decision: {approved: null, scrapped: null, notes_sent: null},
+          }),
+        };
+      },
+    });
+    const runnable = appSource
+      .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
+      .replace(/start\(\);\s*$/u, 'globalThis.page = {start, submitCompose, selection: () => selection};');
+    vm.runInContext(runnable, context);
+    return {page: context.page, get, posted};
+  }
+
+  const tapX = 51.25 + 0.4 * 337.5;
+  const tapY = 100 + 0.3 * 600;
+  const first = openCoverPage();
+  await first.page.start();
+  await first.get('cover-image').emit('click', {clientX: tapX, clientY: tapY});
+  first.get('compose-text').value = 'Move badge higher';
+  await first.get('all-videos').emit('click');
+
+  const saved = JSON.parse(storage.getItem('yap-review-draft:/v/1/'));
+  assert.deepEqual(saved.pin, {x: 0.4, y: 0.3});
+  assert.equal(saved.selection, null);
+  assert.equal('frame' in saved, false);
+  assert.equal('time' in saved, false);
+
+  // Even if a stored cover draft carried a range, cover restore ignores it while keeping the pin.
+  storage.setItem('yap-review-draft:/v/1/', JSON.stringify({...saved, selection: {inFrame: 0, outFrame: 1}}));
+
+  const returned = openCoverPage();
+  await returned.page.start();
+  assert.equal(returned.get('compose').hidden, false);
+  assert.equal(returned.get('compose-text').value, 'Move badge higher');
+  assert.equal(returned.get('compose-pin-text').textContent, 'Pinned 40% across, 30% down');
+  assert.equal(returned.get('compose-pin-remove').hidden, false);
+  assert.equal(returned.get('pin-layer').hidden, false);
+  assert.equal(returned.get('pin-marker').classList.contains('cover-pin-draft'), true);
+  assert.equal(returned.get('pin-marker').textContent, '1');
+  assert.equal(returned.get('pin-marker').style.values['--pin-left'], `${tapX - 20}px`);
+  assert.equal(returned.get('pin-marker').style.values['--pin-top'], `${tapY - 100}px`);
+  assert.equal(returned.page.selection(), null);
+  assert.equal(returned.get('selection-readout').hidden, true);
+
+  await returned.page.submitCompose();
+  assert.deepEqual(returned.posted[0], {
+    kind: 'fix',
+    target: null,
+    text: 'Move badge higher',
+    start_frame: 0,
+    pin: {x: 0.4, y: 0.3, frame: 0},
+  });
+});

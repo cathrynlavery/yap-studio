@@ -61,8 +61,11 @@ class Element {
   focus() { this.focused = true; }
   pause() { this.paused = true; }
   setSelectionRange() {}
+  getBoundingClientRect() { return {left: 0, top: 0, width: 320, height: 180}; }
   click() {
-    for (const listener of this.listeners.click ?? []) listener({target: this, preventDefault() {}});
+    for (const listener of this.listeners.click ?? []) {
+      listener({target: this, preventDefault() {}, stopPropagation() {}});
+    }
   }
 }
 
@@ -81,7 +84,7 @@ function throwingStorage() {
   return {getItem: fail, setItem: fail, removeItem: fail};
 }
 
-function createReviewPage(url, {storage = memoryStorage(), comments = []} = {}) {
+function createReviewPage(url, {storage = memoryStorage(), comments = [], sha256 = 'abc', version = null, cfr = true} = {}) {
   const elements = new Map([...html.matchAll(/<[^>]+\bid="([^"]+)"[^>]*>/gu)]
     .map(([tag, id]) => [id, new Element(tag)]));
   const get = (id) => {
@@ -89,6 +92,7 @@ function createReviewPage(url, {storage = memoryStorage(), comments = []} = {}) 
     return elements.get(id);
   };
   const replaced = [];
+  const requests = [];
   const locationUrl = new URL(url);
   const context = vm.createContext({
     ...timeline,
@@ -108,23 +112,49 @@ function createReviewPage(url, {storage = memoryStorage(), comments = []} = {}) 
     setInterval() {},
     setTimeout() { return 1; },
     clearTimeout() {},
-    fetch: async () => ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        media: {name: 'clip.mp4', duration_s: 12, cfr: true, fps: '30/1', sha256: 'abc'},
-        comments,
-        previous: null,
-        text: '',
-        decision: {approved: null, scrapped: null, notes_sent: null},
-      }),
-    }),
+    fetch: async (route, options = {}) => {
+      if (options.method && options.method !== 'GET') {
+        const body = options.body ? JSON.parse(options.body) : null;
+        requests.push({method: options.method, route, body});
+        return {
+          ok: true,
+          status: options.method === 'POST' ? 201 : 200,
+          json: async () => ({id: 'c-saved', ...body}),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          media: {name: 'clip.mp4', duration_s: 12, cfr, ...(cfr ? {fps: '30/1'} : {}), sha256},
+          ...(version === null ? {} : {series: {current: version, newest: version, versions: [{number: version}]}}),
+          comments,
+          previous: null,
+          text: '',
+          decision: {approved: null, scrapped: null, notes_sent: null},
+        }),
+      };
+    },
   });
   const runnable = appSource
     .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
-    .replace(/start\(\);\s*$/u, 'globalThis.page = {start, openCompose, openEdit};');
+    .replace(
+      /start\(\);\s*$/u,
+      'globalThis.page = {start, openCompose, openEdit, seekFrame, seekTime, setDraftPin, submitCompose, saveEdit, state: () => ({composeKind, composeTarget, composePin, selection, editState, displayedTime})};',
+    );
   vm.runInContext(runnable, context);
-  return {page: context.page, get, replaced, storage};
+  const page = {
+    ...context.page,
+    state: () => {
+      const current = context.page.state();
+      return {
+        ...current,
+        composePin: current.composePin ? {...current.composePin} : null,
+        selection: current.selection ? {...current.selection} : null,
+      };
+    },
+  };
+  return {page, get, replaced, requests, storage};
 }
 
 function runListPage(url, rows) {
@@ -216,13 +246,24 @@ test('typed compose draft is saved when leaving through All videos and restored 
   first.get('compose-text').value = 'Trim the first two seconds';
   first.get('all-videos').click();
 
-  assert.equal(storage.getItem('yap-review-draft:/v/3/'), 'Trim the first two seconds');
+  assert.deepEqual(JSON.parse(storage.getItem('yap-review-draft:/v/3/')), {
+    sha256: 'abc',
+    version: null,
+    mode: 'compose',
+    text: 'Trim the first two seconds',
+    kind: 'fix',
+    target: null,
+    pin: null,
+    selection: null,
+    spelling: {from: '', to: ''},
+    frame: 0,
+  });
   assert.equal(storage.getItem('yap-review-list'), LIST_TOKEN, 'list token stays for next-undecided flow');
 
   const otherVideo = createReviewPage('http://review.test/v/4/?t=vid-tok', {storage});
   await otherVideo.page.start();
   assert.equal(otherVideo.get('compose').hidden, true);
-  assert.equal(storage.getItem('yap-review-draft:/v/3/'), 'Trim the first two seconds');
+  assert.equal(JSON.parse(storage.getItem('yap-review-draft:/v/3/')).text, 'Trim the first two seconds');
 
   const returned = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage});
   await returned.page.start();
@@ -255,12 +296,252 @@ test('an edit in progress is saved on leaving and an empty draft stores nothing'
   const textarea = editBox.children[2];
   textarea.value = 'Revised wording while editing';
   editing.get('all-videos').click();
-  assert.equal(storage.getItem('yap-review-draft:/v/5/'), 'Revised wording while editing');
+  assert.deepEqual(JSON.parse(storage.getItem('yap-review-draft:/v/5/')), {
+    sha256: 'abc',
+    version: null,
+    mode: 'edit',
+    text: 'Revised wording while editing',
+    kind: 'fix',
+    target: null,
+    pin: null,
+    selection: null,
+    spelling: {from: '', to: ''},
+    frame: 0,
+    commentId: 'c1',
+    pinTouched: false,
+  });
 
   const returned = createReviewPage('http://review.test/v/5/?t=vid-tok', {storage, comments: [comment]});
   await returned.page.start();
+  assert.equal(returned.get('compose').hidden, true);
+  assert.equal(returned.page.state().editState?.id, 'c1');
+  assert.equal(returned.page.state().editState?.textarea.value, 'Revised wording while editing');
+  assert.ok(returned.get('comment-list').children[0].querySelector('.edit-box'));
+  assert.equal(storage.getItem('yap-review-draft:/v/5/'), null);
+
+  // An edit with modified spelling, pin and range restores all of them on the same comment.
+  const richComment = {
+    id: 'c2',
+    kind: 'fix',
+    target: 'caption',
+    text: 'Original caption note',
+    start_frame: 10,
+    end_frame: 41,
+    pin: {x: 0.2, y: 0.2, frame: 15},
+    request: {type: 'spelling', from: 'old', to: 'new'},
+  };
+  const richEdit = createReviewPage('http://review.test/v/5/?t=vid-tok', {storage, comments: [richComment]});
+  await richEdit.page.start();
+  richEdit.page.openEdit(richComment, richEdit.get('comment-list').children[0]);
+  const activeEdit = richEdit.page.state().editState;
+  activeEdit.textarea.value = 'Updated caption note';
+  activeEdit.spelling.wrong.value = 'teh';
+  activeEdit.spelling.right.value = 'the';
+  richEdit.page.setDraftPin({x: 0.8, y: 0.1});
+  richEdit.page.seekFrame(120);
+  richEdit.get('mark-end').click();
+  richEdit.page.seekFrame(60);
+  richEdit.get('mark-start').click();
+  richEdit.page.seekFrame(75);
+  richEdit.get('all-videos').click();
+
+  const richReturned = createReviewPage('http://review.test/v/5/?t=vid-tok', {storage, comments: [richComment]});
+  await richReturned.page.start();
+  const restored = richReturned.page.state().editState;
+  assert.equal(richReturned.get('compose').hidden, true);
+  assert.equal(restored?.id, 'c2');
+  assert.equal(restored?.textarea.value, 'Updated caption note');
+  assert.equal(restored?.spelling.wrong.value, 'teh');
+  assert.equal(restored?.spelling.right.value, 'the');
+  assert.equal(restored?.spelling.wrong.required, true);
+  assert.deepEqual({...restored?.pin}, {x: 0.8, y: 0.1});
+  assert.equal(restored?.pinTouched, true);
+  assert.equal(restored?.pinText.textContent, 'Pinned 80% across, 10% down');
+  assert.deepEqual(richReturned.page.state().selection, {inFrame: 60, outFrame: 120});
+  assert.equal(richReturned.get('selection-text').textContent, 'Marked 0:02.0-0:04.0');
+  await richReturned.page.saveEdit();
+  assert.equal(richReturned.requests.length, 1);
+  assert.deepEqual(richReturned.requests[0].body, {
+    text: 'Updated caption note',
+    request: {type: 'spelling', from: 'teh', to: 'the'},
+    start_frame: 60,
+    end_frame: 121,
+    pin: {x: 0.8, y: 0.1, frame: 75},
+  });
+});
+
+test('compose draft keeps kind, target, marked range, pin, playhead and spelling across return', async () => {
+  const storage = memoryStorage({'yap-review-list': LIST_TOKEN});
+  const first = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage});
+  await first.page.start();
+  first.page.openCompose({pin: {x: 0.4, y: 0.6}});
+  first.get('compose-keep').click();
+  first.get('compose-target-story').click();
+  first.page.seekFrame(30);
+  first.get('mark-start').click();
+  first.page.seekFrame(90);
+  first.get('mark-end').click();
+  first.page.seekFrame(60);
+  first.get('compose-text').value = 'Keep this beat and framing';
+  first.get('all-videos').click();
+
+  const returned = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage});
+  await returned.page.start();
   assert.equal(returned.get('compose').hidden, false);
-  assert.equal(returned.get('compose-text').value, 'Revised wording while editing');
+  assert.equal(returned.get('compose-text').value, 'Keep this beat and framing');
+  assert.equal(returned.get('compose-keep')['aria-pressed'], 'true');
+  assert.equal(returned.get('compose-fix')['aria-pressed'], 'false');
+  assert.equal(returned.get('compose-target-story')['aria-pressed'], 'true');
+  assert.deepEqual(returned.page.state().selection, {inFrame: 30, outFrame: 90});
+  assert.equal(returned.get('selection').hidden, false);
+  assert.equal(returned.get('selection-readout').hidden, false);
+  assert.equal(returned.get('selection-text').textContent, 'Marked 0:01.0-0:03.0');
+  assert.equal(returned.get('compose-time').textContent, '0:01.0-0:03.0');
+  assert.deepEqual(returned.page.state().composePin, {x: 0.4, y: 0.6});
+  assert.equal(returned.get('compose-pin-text').textContent, 'Pinned 40% across, 60% down');
+  assert.equal(returned.get('compose-pin-remove').hidden, false);
+  assert.equal(returned.get('pin-layer').hidden, false);
+  await returned.page.submitCompose();
+  assert.deepEqual(returned.requests[0].body, {
+    kind: 'keep',
+    target: 'story',
+    text: 'Keep this beat and framing',
+    start_frame: 30,
+    end_frame: 91,
+    pin: {x: 0.4, y: 0.6, frame: 60},
+  });
+
+  // Unranged pinned video note at 0:07 keeps its playhead for both start_frame and pin frame.
+  const pointFirst = createReviewPage('http://review.test/v/7/?t=vid-tok', {storage});
+  await pointFirst.page.start();
+  pointFirst.page.seekFrame(210);
+  pointFirst.page.openCompose({pin: {x: 0.3, y: 0.7}});
+  pointFirst.get('compose-text').value = 'Brighter here';
+  pointFirst.get('all-videos').click();
+
+  const pointReturned = createReviewPage('http://review.test/v/7/?t=vid-tok', {storage});
+  await pointReturned.page.start();
+  assert.equal(pointReturned.get('compose-time').textContent, '0:07.0');
+  await pointReturned.page.submitCompose();
+  assert.deepEqual(pointReturned.requests[0].body, {
+    kind: 'fix',
+    target: null,
+    text: 'Brighter here',
+    start_frame: 210,
+    pin: {x: 0.3, y: 0.7, frame: 210},
+  });
+
+  // VFR video stores and restores displayedTime instead of a frame number.
+  const vfrFirst = createReviewPage('http://review.test/v/8/?t=vid-tok', {storage, cfr: false});
+  await vfrFirst.page.start();
+  vfrFirst.page.seekTime(7.25);
+  vfrFirst.page.openCompose({pin: {x: 0.5, y: 0.5}});
+  vfrFirst.get('compose-text').value = 'Check VFR spot';
+  vfrFirst.get('all-videos').click();
+
+  const vfrReturned = createReviewPage('http://review.test/v/8/?t=vid-tok', {storage, cfr: false});
+  await vfrReturned.page.start();
+  await vfrReturned.page.submitCompose();
+  assert.deepEqual(vfrReturned.requests[0].body, {
+    kind: 'fix',
+    target: null,
+    text: 'Check VFR spot',
+    start_s: 7.25,
+    pin: {x: 0.5, y: 0.5, time_s: 7.25},
+  });
+
+  const spellingFirst = createReviewPage('http://review.test/v/6/?t=vid-tok', {storage});
+  await spellingFirst.page.start();
+  spellingFirst.page.openCompose();
+  spellingFirst.get('compose-target-caption').click();
+  spellingFirst.get('compose-spelling-from').value = 'teh';
+  spellingFirst.get('compose-spelling-to').value = 'the';
+  spellingFirst.get('compose-text').value = 'Fix caption typo';
+  spellingFirst.get('all-videos').click();
+
+  const spellingReturned = createReviewPage('http://review.test/v/6/?t=vid-tok', {storage});
+  await spellingReturned.page.start();
+  assert.equal(spellingReturned.get('compose-spelling').hidden, false);
+  assert.equal(spellingReturned.get('compose-spelling-from').value, 'teh');
+  assert.equal(spellingReturned.get('compose-spelling-to').value, 'the');
+  assert.equal(spellingReturned.get('compose-spelling-from').required, true);
+});
+
+test('draft for another sha256 or version is not restored and is removed', async () => {
+  const storage = memoryStorage({'yap-review-list': LIST_TOKEN});
+  const first = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage, sha256: 'abc'});
+  await first.page.start();
+  first.page.openCompose();
+  first.get('compose-text').value = 'For old file';
+  first.get('all-videos').click();
+
+  const otherSha = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage, sha256: 'def'});
+  await otherSha.page.start();
+  assert.equal(otherSha.get('compose').hidden, true);
+  assert.equal(storage.getItem('yap-review-draft:/v/3/'), null);
+
+  const v1 = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage, version: 1});
+  await v1.page.start();
+  v1.page.openCompose();
+  v1.get('compose-text').value = 'For v1 only';
+  v1.get('all-videos').click();
+
+  const v2 = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage, version: 2});
+  await v2.page.start();
+  assert.equal(v2.get('compose').hidden, true);
+  assert.equal(storage.getItem('yap-review-draft:/v/3/'), null);
+
+  storage.setItem('yap-review-draft:/v/3/', '{not valid json');
+  const broken = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage});
+  await broken.page.start();
+  assert.equal(broken.get('compose').hidden, true);
+  assert.equal(storage.getItem('yap-review-draft:/v/3/'), null);
+
+  storage.setItem('yap-review-draft:/v/3/', 'Legacy plain string draft');
+  const legacy = createReviewPage('http://review.test/v/3/?t=vid-tok', {storage});
+  await legacy.page.start();
+  assert.equal(legacy.get('compose').hidden, false);
+  assert.equal(legacy.get('compose-text').value, 'Legacy plain string draft');
+  assert.equal(storage.getItem('yap-review-draft:/v/3/'), null);
+});
+
+test('edit draft falls back to compose when its comment is gone or locked', async () => {
+  const comment = {
+    id: 'c1',
+    kind: 'keep',
+    target: 'speech',
+    text: 'Original',
+    start_frame: 30,
+    end_frame: 91,
+    pin: {x: 0.25, y: 0.75, frame: 45},
+  };
+  const saveEditDraft = async (storage) => {
+    const page = createReviewPage('http://review.test/v/5/?t=vid-tok', {storage, comments: [comment]});
+    await page.page.start();
+    const row = page.get('comment-list').children[0];
+    page.page.openEdit(comment, row);
+    page.page.state().editState.textarea.value = 'Keep this edited note';
+    page.get('all-videos').click();
+  };
+
+  for (const nextComments of [
+    [],
+    [{...comment, done: {by: 'Editor'}}],
+    [{...comment, send: {state: 'sent'}}],
+  ]) {
+    const storage = memoryStorage({'yap-review-list': LIST_TOKEN});
+    await saveEditDraft(storage);
+    const returned = createReviewPage('http://review.test/v/5/?t=vid-tok', {storage, comments: nextComments});
+    await returned.page.start();
+    assert.equal(returned.page.state().editState, null);
+    assert.equal(returned.get('compose').hidden, false);
+    assert.equal(returned.get('compose-text').value, 'Keep this edited note');
+    assert.equal(returned.page.state().composeKind, 'keep');
+    assert.equal(returned.page.state().composeTarget, 'speech');
+    assert.deepEqual(returned.page.state().selection, {inFrame: 30, outFrame: 90});
+    assert.equal(returned.get('compose-pin-text').textContent, 'Pinned 25% across, 75% down');
+    assert.equal(storage.getItem('yap-review-draft:/v/5/'), null);
+  }
 });
 
 test('list marks and scrolls to the #from row and clears the fragment', () => {

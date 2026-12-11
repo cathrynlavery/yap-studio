@@ -2156,16 +2156,28 @@ function renderAllVideos() {
   else el.allVideos.removeAttribute?.('href');
 }
 
-function currentDraftText() {
-  if (!el.compose.hidden) return el.composeText.value;
-  if (editState) return editState.textarea.value;
-  return '';
-}
-
 function saveDraftForReturn() {
-  const text = currentDraftText();
+  if (!review) return;
+  const editing = el.compose.hidden && Boolean(editState);
+  if (el.compose.hidden && !editing) return;
+  const text = editing ? editState.textarea.value : el.composeText.value;
   if (!text.trim()) return;
-  try { sessionStorage.setItem(draftKey, text); } catch { /* Best effort without storage. */ }
+  const draft = {
+    sha256: review.media.sha256,
+    version: selectedVersion,
+    mode: editing ? 'edit' : 'compose',
+    text,
+    kind: editing ? editState.comment.kind : composeKind,
+    target: editing ? (editState.comment.target ?? null) : composeTarget,
+    pin: editing ? (editState.pin ?? null) : composePin,
+    selection: review.cover ? null : selection,
+    spelling: editing
+      ? {from: editState.spelling.wrong.value, to: editState.spelling.right.value}
+      : {from: el.spellingFrom.value, to: el.spellingTo.value},
+    ...(review.cover ? {} : fps ? {frame: currentFrame()} : {time: displayedTime}),
+    ...(editing ? {commentId: editState.id, pinTouched: Boolean(editState.pinTouched)} : {}),
+  };
+  try { sessionStorage.setItem(draftKey, JSON.stringify(draft)); } catch { /* Best effort without storage. */ }
 }
 
 function restoreDraft() {
@@ -2178,9 +2190,96 @@ function restoreDraft() {
     return;
   }
   if (!saved || !saved.trim() || draftOpen()) return;
+  // Earlier sessions stored plain text only; keep restoring it as a compose note.
+  if (!saved.trimStart().startsWith('{')) {
+    openCompose({focus: false});
+    if (el.compose.hidden) return;
+    el.composeText.value = saved;
+    updateComposeSubmit();
+    return;
+  }
+  let draft;
+  try { draft = JSON.parse(saved); } catch { return; }
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) return;
+  if (draft.sha256 !== review.media.sha256 || draft.version !== selectedVersion) return;
+  if (typeof draft.text !== 'string' || !draft.text.trim()) return;
+  if (draft.mode !== 'compose' && draft.mode !== 'edit') return;
+  const restorePin = (raw) => {
+    if (!raw || typeof raw !== 'object') return null;
+    if (!Number.isFinite(raw.x) || !Number.isFinite(raw.y)
+      || raw.x < 0 || raw.x > 1 || raw.y < 0 || raw.y > 1) return null;
+    const next = {x: raw.x, y: raw.y};
+    if (Number.isInteger(raw.frame) && raw.frame >= 0) next.frame = raw.frame;
+    if (Number.isFinite(raw.time_s) && raw.time_s >= 0) next.time_s = raw.time_s;
+    return next;
+  };
+  const restoreSelection = (raw) => {
+    if (review.cover || !raw || typeof raw !== 'object') return null;
+    const next = {};
+    if (fps) {
+      const max = lastFrame();
+      if (Number.isInteger(raw.inFrame) && raw.inFrame >= 0) next.inFrame = Math.min(max, raw.inFrame);
+      if (Number.isInteger(raw.outFrame) && raw.outFrame >= 0) next.outFrame = Math.min(max, raw.outFrame);
+    } else {
+      const max = duration() ?? Infinity;
+      if (Number.isFinite(raw.inTime) && raw.inTime >= 0) next.inTime = Math.min(max, raw.inTime);
+      if (Number.isFinite(raw.outTime) && raw.outTime >= 0) next.outTime = Math.min(max, raw.outTime);
+    }
+    return Object.keys(next).length ? next : null;
+  };
+  const restorePlayhead = () => {
+    if (review.cover) return;
+    if (fps) {
+      if (!Number.isInteger(draft.frame) || draft.frame < 0) return;
+      seekFrame(draft.frame);
+    } else {
+      if (!Number.isFinite(draft.time) || draft.time < 0) return;
+      seekTime(draft.time);
+    }
+    if (!playerMetadataLoaded) playerResumeTime = displayedTime;
+  };
+  const pin = restorePin(draft.pin);
+  const restoredSelection = restoreSelection(draft.selection);
+  if (draft.mode === 'edit') {
+    const comment = typeof draft.commentId === 'string'
+      ? review.comments.find((item) => item.id === draft.commentId) : null;
+    const locked = !comment || Boolean(comment.done)
+      || ['sending', 'sent'].includes(comment.send?.state) || comment.request?.type === 'caption_fix';
+    const row = locked ? null : el.list.querySelector(`[data-comment-id="${comment.id}"]`);
+    if (row) {
+      openEdit(comment, row);
+      if (!editState) return;
+      editState.textarea.value = draft.text;
+      editState.textarea.setSelectionRange?.(draft.text.length, draft.text.length);
+      if (typeof draft.spelling?.from === 'string') editState.spelling.wrong.value = draft.spelling.from;
+      if (typeof draft.spelling?.to === 'string') editState.spelling.right.value = draft.spelling.to;
+      const required = Boolean(editState.spelling.wrong.value.trim() || editState.spelling.right.value.trim());
+      editState.spelling.wrong.required = required;
+      editState.spelling.right.required = required;
+      if ('pin' in draft) editState.pin = pin;
+      editState.pinTouched = Boolean(draft.pinTouched);
+      if ('selection' in draft) selection = comment.request?.type === 'cut' ? null : restoredSelection;
+      restorePlayhead();
+      renderSelection();
+      renderPin();
+      return;
+    }
+  }
+  // Compose drafts, and edits whose comment vanished or locked, keep the typed context in compose.
   openCompose({focus: false});
   if (el.compose.hidden) return;
-  el.composeText.value = saved;
+  setComposeKind(draft.kind === 'keep' ? 'keep' : 'fix');
+  setComposeTarget(typeof draft.target === 'string' && Object.hasOwn(TARGET_NAMES, draft.target)
+    ? draft.target : null);
+  composePin = pin;
+  selection = restoredSelection;
+  el.spellingFrom.value = typeof draft.spelling?.from === 'string' ? draft.spelling.from : '';
+  el.spellingTo.value = typeof draft.spelling?.to === 'string' ? draft.spelling.to : '';
+  el.composeText.value = draft.text;
+  restorePlayhead();
+  updateComposeSpelling();
+  renderSelection();
+  renderPin();
   updateComposeSubmit();
 }
 
