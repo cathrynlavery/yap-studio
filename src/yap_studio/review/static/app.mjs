@@ -1,4 +1,5 @@
 import {renderTextHook} from './text-hook.mjs';
+import {renderBrief} from './brief.mjs';
 import {
   decisionBody, metaText, pendingCount, sentenceText, sourceRows, splitProposals,
   stateText, tasteActions,
@@ -31,7 +32,7 @@ const el = {
   captionTo: $('caption-to'), captionEvery: $('caption-every'),
   captionEveryLabel: $('caption-every-label'), captionError: $('caption-error'),
   captionSave: $('caption-save'), captionCancel: $('caption-cancel'),
-  textHook: $('text-hook-panel'),
+  textHook: $('text-hook-panel'), brief: $('brief-panel'),
   reviewHeading: $('review-heading'), playerPanel: $('player-panel'),
   name: $('media-name'), facts: $('media-facts'), status: $('status'),
   video: $('video'), codecError: $('codec-error'), scrubber: $('scrubber'),
@@ -3348,6 +3349,14 @@ function renderReview(fresh, preserveStatus = false) {
   renderTaste();
   renderVoiceFixes();
   renderFindings();
+  if (el.brief) {
+    if (fresh.brief) renderBrief(el.brief, fresh.brief, fresh.series?.id);
+    else {
+      el.brief.hidden = true;
+      el.brief.replaceChildren?.();
+      if (el.brief.dataset) delete el.brief.dataset.briefRevision;
+    }
+  }
   if (el.textHook) {
     if (fresh.text_hook) renderTextHook(el.textHook, fresh.text_hook, async (body) => {
       if (offline || switchingVersion || composeBusy || roundBusy || releaseBusy || answerBusy) {
@@ -3455,6 +3464,7 @@ async function refreshReview() {
       && JSON.stringify(fresh.series) === JSON.stringify(review.series)
       && JSON.stringify(fresh.home) === JSON.stringify(review.home)
       && JSON.stringify(fresh.text_hook) === JSON.stringify(review.text_hook)
+      && JSON.stringify(fresh.brief) === JSON.stringify(review.brief)
       && JSON.stringify(fresh.decision) === JSON.stringify(review.decision)) return;
     renderReview(fresh, !reconnected);
     if (reconnected && fresh.series?.project) await loadReview(selectedVersion);
