@@ -15,21 +15,23 @@ import sys
 import threading
 import webbrowser
 from http.client import HTTPException
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from yap_studio import ffmpeg
 from yap_studio.errors import InputError, YapError
-from yap_studio.feedback.versions import VersionManifest, find_version_by_media
+from yap_studio.local_http import LocalHTTPServer
 from yap_studio.receipt import sha256_file
 from yap_studio.review.store import data_dir
 from yap_studio.style.library import config_root
 from yap_studio.taste.covers import is_cover
-from yap_studio.youtube_chapters import version_chapters
+
+if TYPE_CHECKING:
+    from yap_studio.feedback.versions import VersionManifest
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -279,7 +281,7 @@ def _wait_for_callback(client_id: str, state: str, code_challenge: str) -> tuple
         def log_message(self, *args: object) -> None:
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    server = LocalHTTPServer(("127.0.0.1", 0), Handler)
     redirect_uri = f"http://127.0.0.1:{server.server_port}/"
     query = urlencode({
         "client_id": client_id,
@@ -383,6 +385,8 @@ def _matched_version(path: Path, sha: str) -> VersionManifest | None:
         or not _VERSION_DIR.fullmatch(resolved.parent.name)
     ):
         return None
+    from yap_studio.feedback.versions import find_version_by_media
+
     try:
         return find_version_by_media(resolved.parent.parent.parent, sha)
     except (YapError, OSError):
@@ -428,6 +432,8 @@ def _metadata(path: Path, sha: str, event: dict) -> tuple[str, str]:
         except OSError:
             raw_description = None
     elif manifest is not None:
+        from yap_studio.youtube_chapters import version_chapters
+
         try:
             raw_description = version_chapters(manifest)
         except (YapError, OSError):
