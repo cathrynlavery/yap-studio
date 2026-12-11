@@ -234,6 +234,7 @@ test('offline polls answered from the saved copy do not re-render; a live answer
   const context = vm.createContext({
     review: structuredClone(saved), offline: true, approvedVersion: null, composeBusy: false,
     editState: null, answerBusy: false, tasteSaving: new Set(), voiceFixSaving: new Set(),
+    askSaving: new Set(),
     refreshPending: false, switchingVersion: false, loadVersion: 0, refreshStatusError: false,
     selectedVersion: null, document: {visibilityState: 'visible', activeElement: null},
     tasteWordingFocused: () => false, showStatus() {}, versionUrl: (path) => path,

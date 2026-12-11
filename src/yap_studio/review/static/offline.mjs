@@ -81,12 +81,14 @@ export async function openOutbox(factory = globalThis.indexedDB) {
   };
 }
 
-/** POST one waiting note with its client id; a network failure throws. */
+/** Send one waiting outbox item (POST with client id, or PATCH as-is); a network failure throws. */
 export async function postNote(item, fetcher = globalThis.fetch) {
+  const method = item.method ?? 'POST';
+  const body = method === 'POST' ? {...item.body, client_id: item.id} : item.body;
   const response = await fetcher(item.url, {
-    method: 'POST',
+    method,
     headers: {'X-Yap-Token': item.token, 'Content-Type': 'application/json'},
-    body: JSON.stringify({...item.body, client_id: item.id}),
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout?.(SEND_WAIT_MS),
   });
   let message = '';
