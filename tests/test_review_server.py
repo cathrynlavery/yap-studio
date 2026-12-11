@@ -2017,6 +2017,11 @@ def test_series_threads_and_golden_export(series_server: ReviewServer) -> None:
     assert first["text"].splitlines()[0] == (
         "Feedback on render-1.mp4, version 1 of 2 (0:03.0, 30 fps)"
     )
+    server.store.set_comment_done(server.series.versions[0].sha256, "c1",
+                                  {"by": "editor", "note": "fixed in v2"})
+    handled = json.loads(request(server, "GET", "/api/review?version=2")[2])
+    assert handled["series"]["threads"][0]["done"]["by"] == "editor"
+    assert handled["series"]["threads"][0]["done"]["note"] == "fixed in v2"
 
 
 def test_seventh_version_text_excludes_replied_history_by_default(
