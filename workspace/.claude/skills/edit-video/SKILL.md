@@ -554,3 +554,26 @@ when they pressed a page button.
 
 Do not call an edit finished because the render passed checks. The creator decides when it
 is ready.
+
+## Shorts from a finished video
+
+1. Offer vertical shorts only after the long video is finished and approved.
+2. Run `yap-studio shorts DIR --count 3 --json` and read `DIR/shorts/proposals.json`.
+3. Pick the moments yourself, not the engine: each runs 30 to 60 s, starts on a strong first
+   line and ends on a complete thought. Give each a lowercase slug `id`, set `from` to a
+   sentence id and `to` to one of its `ends`. Accepted moments cannot overlap.
+4. For each moment, write `hook` as a curiosity line the creator says inside the moment, copied
+   word for word, never a label or the title; it must fit two short lines. Write a one-line
+   `reason` explaining why the moment works.
+5. Show the creator the moments as plain text (times, first line, hook and reason) and wait for
+   their pick. Set `accepted` to true only on the moments they pick, and false on the rest.
+6. Run `yap-studio shorts DIR --make --json`. Each accepted moment becomes its own 9:16 project
+   in `DIR/shorts/ID/` using the long video's takes (no media copied), words, rules, brand and
+   style, framed on the measured face (or centred with a warning when faces are not measured),
+   with its own captions and the text hook at the top. Existing short folders are left alone.
+7. For each short, continue with this skill's normal steps from the timeline onward (opening
+   zoom, B-roll, review): run `yap-studio run SHORT_DIR`, then review.
+8. Review the long video and its shorts together with
+   `yap-studio review --phone --json --detach DIR/final/NAME.mp4 DIR/shorts/ID/final/NAME-ID.mp4 ...`;
+   the review list shows the shorts grouped under the long video.
+9. If `--make` says the parent changed, rerun `yap-studio shorts DIR --force` and pick again.

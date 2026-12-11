@@ -28,6 +28,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `grade show`, `grade set`, `grade sample` | Inspect, sample or override the picture grade. |
 | `video-type show [DIR] [--json]` | Show the saved default, this video's choices and the questions. |
 | `video-type set [DIR] [--type TYPE] [--broll SOURCE ...] [--default] [--json]` | Record a video's type and B-roll sources, or save the default without DIR. |
+| `shorts DIR [--count N] [--force] [--json]`, `shorts DIR --make [--json]` | Write sentence-aligned 30 to 60 s short windows to `shorts/proposals.json`; `--make` builds one 9:16 project in `shorts/ID/` per accepted moment. |
 | `run` | Run every stage, stop at the first failed check, resume on rerun. |
 | `status` | Show stage states and the next action. |
 | `verify` | Verify a finished video render. See [verify.md](verify.md). |
@@ -89,6 +90,13 @@ Use `yap-studio grade set DIR --look eyedropper --time T --x X --y Y` to save th
 sample point, or `--color '#1E6BD6'` to save a colour directly. Eyedropper starts at
 strength 0.5; `--strength S` changes it. `grade show` includes the resolved colour
 and any saved sample point. Run `yap-studio cut DIR` before sampling.
+
+`yap-studio shorts DIR [--count N] [--force] [--json]` requires a current cut and writes
+sentence-aligned 30 to 60 s windows to `DIR/shorts/proposals.json`, refusing to overwrite an
+existing file without `--force` (exit 3). After moments are filled and accepted, `yap-studio
+shorts DIR --make [--json]` checks each moment's spoken hook and non-overlapping range, then
+creates a 9:16 project in `DIR/shorts/ID/` reusing the parent's takes, words, style and rules
+without copying media and leaving existing short folders alone.
 
 | Command | What it does |
 | --- | --- |

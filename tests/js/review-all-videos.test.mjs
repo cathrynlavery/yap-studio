@@ -180,7 +180,7 @@ function runListPage(url, rows) {
   const runnable = listSource
     .replace(/^import \{[\s\S]*?\} from '.\/offline.mjs';/mu, '');
   vm.runInContext(runnable, context);
-  return {replaced};
+  return {replaced, listItems: () => Array.from(context.listItems())};
 }
 
 function makeListRow(href, {details = null} = {}) {
@@ -578,4 +578,14 @@ test('list marks and scrolls to the #from row and clears the fragment', () => {
   assert.equal(groupWrapper.classes.has('review-here'), false);
   assert.equal(coverRow.classes.has('review-here'), true);
   assert.equal(coverRow.attrs['aria-current'], 'true');
+
+  // A shorts group wrapper li inside .review-list is skipped so it is neither counted nor highlighted.
+  const shortsGroupWrapper = makeListRow(`v/3/?t=e#list=${LIST_TOKEN}`);
+  shortsGroupWrapper.classes.add('review-shorts-group');
+  const shortRow = makeListRow(`v/3/?t=e#list=${LIST_TOKEN}`);
+  const shortsResult = runListPage(`http://review.test/?t=${LIST_TOKEN}#from=3`, [shortsGroupWrapper, shortRow]);
+  assert.deepEqual(shortsResult.listItems(), [shortRow]);
+  assert.equal(shortsGroupWrapper.classes.has('review-here'), false);
+  assert.equal(shortRow.classes.has('review-here'), true);
+  assert.equal(shortRow.attrs['aria-current'], 'true');
 });

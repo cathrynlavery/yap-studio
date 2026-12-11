@@ -2026,6 +2026,9 @@ def _parser() -> argparse.ArgumentParser:
     from yap_studio.video_type_command import add_parser as add_video_type_parser
 
     add_video_type_parser(subparsers)
+    from yap_studio.shorts_command import add_parser as add_shorts_parser
+
+    add_shorts_parser(subparsers)
     release_notice.add_parser(subparsers)
     from yap_studio.covers.options import add_parser as add_auto_covers_parser
 

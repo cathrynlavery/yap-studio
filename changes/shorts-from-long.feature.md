@@ -1,0 +1,1 @@
+- Turn a finished long video into vertical shorts: `yap-studio shorts` lists sentence-aligned 30 to 60 s moments for the agent to pick, then makes one 9:16 project per pick with the parent's takes, words, style and rules.

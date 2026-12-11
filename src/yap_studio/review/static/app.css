@@ -390,6 +390,9 @@ dialog p { color: var(--ink-2); }
 .review-list .review-status, .cover-grid .review-status { display: inline-block; padding: 3px 10px; border: 1px solid var(--line-2); border-radius: 999px; font-size: 13px; font-weight: 400; color: var(--ink-2); }
 .review-list .review-status.approved, .cover-grid .review-status.approved { color: var(--done-ink); border-color: var(--done-line); background: var(--done-bg); }
 .review-list .review-status.sent, .cover-grid .review-status.sent { color: var(--turn-ink); border-color: var(--turn-line); background: var(--turn-bg); }
+.review-shorts { margin: 0 18px 18px 28px; padding-left: 12px; border-left: 2px solid var(--line); list-style: none; }
+.shorts-group { margin-top: 24px; }
+.shorts-group h2 { margin: 0 0 12px; font-size: 1rem; }
 .cover-group { margin-top: 8px; }
 .cover-group h2 { margin: 0 0 10px; font-size: 1rem; }
 .cover-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; list-style: none; padding: 0; margin: 0; }
