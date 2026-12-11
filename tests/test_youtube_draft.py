@@ -47,18 +47,35 @@ def sample_videos(tmp_path_factory):
     }
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _replace_flipped_byte(path: Path) -> bytes:
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 0xFF
+    replacement = path.with_suffix(".replacement.mp4")
+    replacement.write_bytes(raw)
+    os.replace(replacement, path)
+    return bytes(raw)
+
+
 def _event(
     path: Path | str | None,
     *,
     decision: str = "approved",
     media: str = "video",
     title: str = "Episode One",
-    sha: str = SHA,
+    sha: str | None = None,
 ) -> dict:
+    resolved_sha = sha
+    if resolved_sha is None:
+        file_path = Path(path) if path is not None else None
+        resolved_sha = _sha256(file_path) if file_path is not None and file_path.is_file() else SHA
     return {
         "schema": "yap-studio/decision-event@1",
-        "id": f"{sha}:{decision}:{AT}",
-        "sha": sha,
+        "id": f"{resolved_sha}:{decision}:{AT}",
+        "sha": resolved_sha,
         "title": title,
         "decision": decision,
         "path": str(path) if path is not None else None,
@@ -226,6 +243,7 @@ def test_horizontal_upload_with_chapters_and_idempotent_rerun(
 ):
     video = env["root"] / "clip.mp4"
     shutil.copyfile(sample_videos["horizontal"], video)
+    sha = _sha256(video)
     chapters = "0:00 Intro\n0:15 Middle\n0:30 End\n"
     video.with_suffix(".chapters.txt").write_text(chapters, encoding="utf-8")
     _write_creds(env["config"])
@@ -263,7 +281,7 @@ def test_horizontal_upload_with_chapters_and_idempotent_rerun(
     assert reqs[2]["body"] == video.read_bytes()
 
     state_file = env["data"] / "youtube-drafts.json"
-    assert json.loads(state_file.read_text(encoding="utf-8")) == {SHA: {"video_id": "vid123abc"}}
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {sha: {"video_id": "vid123abc"}}
     if os.name != "nt":
         assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
 
@@ -277,6 +295,7 @@ def test_horizontal_upload_with_chapters_and_idempotent_rerun(
 def test_failed_put_keeps_session_and_resumes_from_range(env, sample_videos, monkeypatch, capsys):
     video = env["root"] / "resume.mp4"
     shutil.copyfile(sample_videos["horizontal"], video)
+    sha = _sha256(video)
     raw = video.read_bytes()
     size = len(raw)
     split_at = size // 3
@@ -288,7 +307,7 @@ def test_failed_put_keeps_session_and_resumes_from_range(env, sample_videos, mon
 
     state_file = env["data"] / "youtube-drafts.json"
     saved = json.loads(state_file.read_text(encoding="utf-8"))
-    assert saved == {SHA: {"session": env["fake"].sessions[0], "size": size}}
+    assert saved == {sha: {"session": env["fake"].sessions[0], "size": size}}
 
     # Second run queries status, receives 308 with Range: bytes=0-<split_at>, sends remaining bytes.
     env["fake"].requests.clear()
@@ -306,12 +325,13 @@ def test_failed_put_keeps_session_and_resumes_from_range(env, sample_videos, mon
     assert resume["headers"]["content-range"] == f"bytes {split_at + 1}-{size - 1}/{size}"
     assert resume["headers"]["content-length"] == str(size - (split_at + 1))
     assert resume["body"] == raw[split_at + 1:]
-    assert json.loads(state_file.read_text(encoding="utf-8")) == {SHA: {"video_id": "vid123abc"}}
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {sha: {"video_id": "vid123abc"}}
 
 
 def test_resume_from_zero_when_308_has_no_range(env, sample_videos, monkeypatch):
     video = env["root"] / "zero.mp4"
     shutil.copyfile(sample_videos["horizontal"], video)
+    sha = _sha256(video)
     raw = video.read_bytes()
     size = len(raw)
     _write_creds(env["config"])
@@ -319,7 +339,7 @@ def test_resume_from_zero_when_308_has_no_range(env, sample_videos, monkeypatch)
     env["data"].mkdir(parents=True, exist_ok=True)
     session_url = f"http://127.0.0.1:{env['fake'].port}/session/existing"
     (env["data"] / "youtube-drafts.json").write_text(
-        json.dumps({SHA: {"session": session_url, "size": size}}),
+        json.dumps({sha: {"session": session_url, "size": size}}),
         encoding="utf-8",
     )
     env["fake"].query_status = 308
@@ -336,13 +356,14 @@ def test_resume_from_zero_when_308_has_no_range(env, sample_videos, monkeypatch)
 def test_expired_session_creates_new_session(env, sample_videos, monkeypatch, status):
     video = env["root"] / "expired.mp4"
     shutil.copyfile(sample_videos["horizontal"], video)
+    sha = _sha256(video)
     size = video.stat().st_size
     _write_creds(env["config"])
 
     env["data"].mkdir(parents=True, exist_ok=True)
     stale_url = f"http://127.0.0.1:{env['fake'].port}/session/stale"
     (env["data"] / "youtube-drafts.json").write_text(
-        json.dumps({SHA: {"session": stale_url, "size": size}}),
+        json.dumps({sha: {"session": stale_url, "size": size}}),
         encoding="utf-8",
     )
     env["fake"].query_status = status
@@ -359,13 +380,14 @@ def test_expired_session_creates_new_session(env, sample_videos, monkeypatch, st
 def test_query_200_completes_without_reuploading(env, sample_videos, monkeypatch, capsys):
     video = env["root"] / "already-done.mp4"
     shutil.copyfile(sample_videos["horizontal"], video)
+    sha = _sha256(video)
     size = video.stat().st_size
     _write_creds(env["config"])
 
     env["data"].mkdir(parents=True, exist_ok=True)
     session_url = f"http://127.0.0.1:{env['fake'].port}/session/finished"
     (env["data"] / "youtube-drafts.json").write_text(
-        json.dumps({SHA: {"session": session_url, "size": size}}),
+        json.dumps({sha: {"session": session_url, "size": size}}),
         encoding="utf-8",
     )
     env["fake"].query_status = 200
@@ -376,7 +398,7 @@ def test_query_200_completes_without_reuploading(env, sample_videos, monkeypatch
     assert reqs[1]["headers"]["content-range"] == f"bytes */{size}"
     assert "https://studio.youtube.com/video/vid123abc/edit" in capsys.readouterr().out
     state = json.loads((env["data"] / "youtube-drafts.json").read_text(encoding="utf-8"))
-    assert state == {SHA: {"video_id": "vid123abc"}}
+    assert state == {sha: {"video_id": "vid123abc"}}
 
 
 def test_missing_and_world_readable_credentials(env, sample_videos, monkeypatch, capsys):
@@ -786,3 +808,125 @@ def test_login_callback_error_and_timeout(env, monkeypatch, capsys):
     assert "timed out" in capsys.readouterr().err.lower()
     assert not (env["config"] / "youtube-oauth.json").exists()
     assert env["fake"].requests == []
+
+
+def test_retry_after_failed_put_rejects_same_size_replacement(
+    env, sample_videos, monkeypatch, capsys,
+):
+    video = env["root"] / "replace.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    original_sha = _sha256(video)
+    original_size = video.stat().st_size
+    _write_creds(env["config"])
+
+    env["fake"].put_failures = 1
+    assert _invoke(monkeypatch, _event(video, title="Original", sha=original_sha)) == 1
+    assert "500" in capsys.readouterr().err
+
+    state_file = env["data"] / "youtube-drafts.json"
+    saved_before = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_before == {
+        original_sha: {"session": env["fake"].sessions[0], "size": original_size}
+    }
+
+    replaced = _replace_flipped_byte(video)
+    assert len(replaced) == original_size
+    assert _sha256(video) != original_sha
+
+    env["fake"].requests.clear()
+    assert _invoke(monkeypatch, _event(video, title="Original", sha=original_sha)) == 2
+    err = capsys.readouterr().err.lower()
+    assert "changed after it was approved" in err
+    assert "nothing was sent" in err
+    assert env["fake"].requests == []
+    assert json.loads(state_file.read_text(encoding="utf-8")) == saved_before
+
+
+def test_fresh_event_with_mismatched_sha_exits_two_without_http(
+    env, sample_videos, monkeypatch, capsys,
+):
+    video = env["root"] / "mismatch.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    _write_creds(env["config"])
+    wrong_sha = "a" * 64
+    assert wrong_sha != _sha256(video)
+
+    assert _invoke(monkeypatch, _event(video, sha=wrong_sha)) == 2
+    err = capsys.readouterr().err.lower()
+    assert "changed after it was approved" in err
+    assert "nothing was sent" in err
+    assert env["fake"].requests == []
+
+
+def test_vertical_mismatched_sha_skips_scheduler_and_exits_two(
+    env, sample_videos, monkeypatch, capsys,
+):
+    video = env["root"] / "vertical-mismatch.mp4"
+    shutil.copyfile(sample_videos["vertical"], video)
+    out_file = env["root"] / "vertical-ran.json"
+    script = env["root"] / "schedule.py"
+    script.write_text(
+        f"from pathlib import Path\nPath({str(out_file)!r}).write_text('ran', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    wrong_sha = "c" * 64
+    assert wrong_sha != _sha256(video)
+
+    rc = _invoke(
+        monkeypatch,
+        _event(video, sha=wrong_sha),
+        ["--vertical", sys.executable, str(script)],
+    )
+    assert rc == 2
+    err = capsys.readouterr().err.lower()
+    assert "changed after it was approved" in err
+    assert "nothing was sent" in err
+    assert not out_file.exists()
+    assert env["fake"].requests == []
+
+
+@pytest.mark.parametrize("bad_sha", ["<missing>", None, "", "not-a-sha", "a" * 63, "g" * 64])
+def test_event_without_valid_sha_exits_two(env, sample_videos, monkeypatch, capsys, bad_sha):
+    video = env["root"] / "nosha.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    _write_creds(env["config"])
+    event = _event(video)
+    if bad_sha == "<missing>":
+        event.pop("sha")
+    else:
+        event["sha"] = bad_sha
+
+    assert _invoke(monkeypatch, event) == 2
+    assert "sha" in capsys.readouterr().err.lower()
+    assert env["fake"].requests == []
+
+
+def test_upload_uses_checked_handle_after_rename_replacement(env, sample_videos, monkeypatch):
+    video = env["root"] / "stable.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    original_bytes = video.read_bytes()
+    original_sha = _sha256(video)
+    _write_creds(env["config"])
+
+    real_hash = youtube_draft._sha256_stream
+    replaced_bytes: list[bytes] = []
+
+    def hash_then_replace(stream):
+        digest = real_hash(stream)
+        replacement = video.with_suffix(".replacement.mp4")
+        new_bytes = original_bytes[:-1] + bytes([original_bytes[-1] ^ 0xFF]) + b"extra"
+        replacement.write_bytes(new_bytes)
+        os.replace(replacement, video)
+        replaced_bytes.append(new_bytes)
+        return digest
+
+    monkeypatch.setattr(youtube_draft, "_sha256_stream", hash_then_replace)
+
+    assert _invoke(monkeypatch, _event(video, sha=original_sha)) == 0
+    assert len(replaced_bytes) == 1
+    assert video.read_bytes() == replaced_bytes[0]
+    assert video.read_bytes() != original_bytes
+
+    put_reqs = [r for r in env["fake"].requests if r["method"] == "PUT"]
+    assert len(put_reqs) == 1
+    assert put_reqs[0]["body"] == original_bytes

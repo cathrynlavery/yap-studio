@@ -14,10 +14,12 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from typing import TYPE_CHECKING, TextIO
+from typing import TYPE_CHECKING, BinaryIO, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -25,7 +27,6 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from yap_studio import ffmpeg
 from yap_studio.errors import InputError, YapError
 from yap_studio.local_http import LocalHTTPServer
-from yap_studio.receipt import sha256_file
 from yap_studio.review.store import data_dir
 from yap_studio.style.library import config_root
 from yap_studio.taste.covers import is_cover
@@ -52,6 +53,8 @@ _SIGN_IN_FAILED_HTML = (
 )
 _VERSION_DIR = re.compile(r"v[1-9][0-9]*")
 _RANGE_HEADER = re.compile(r"bytes=0-(\d+)", re.I)
+_SHA256 = re.compile(r"[0-9a-f]{64}", re.I)
+_HASH_CHUNK_SIZE = 1024 * 1024
 _NON_VIDEO_REASONS = frozenset({
     "no audio or video stream",
     "ffmpeg cannot decode it as audio or video",
@@ -94,6 +97,43 @@ def _load_event(stream: TextIO) -> tuple[dict, str]:
     if not isinstance(event, dict):
         raise _UserError("expected a decision event JSON object on stdin")
     return event, raw
+
+
+def _parse_sha(event: dict) -> str:
+    raw_sha = event.get("sha")
+    if not isinstance(raw_sha, str) or not _SHA256.fullmatch(raw_sha):
+        raise _UserError("decision event must carry a 64-hex sha")
+    return raw_sha.lower()
+
+
+def _sha256_stream(stream: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(_HASH_CHUNK_SIZE), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+@contextmanager
+def _open_approved(path: Path, expected_sha: str) -> Iterator[BinaryIO]:
+    try:
+        stream = path.open("rb")
+    except FileNotFoundError as exc:
+        raise _UserError(f"video file not found: {path}") from exc
+    except OSError as exc:
+        raise _UserError(f"cannot read {path}: {exc}") from exc
+    try:
+        try:
+            actual_sha = _sha256_stream(stream)
+        except OSError as exc:
+            raise _UserError(f"cannot read {path}: {exc}") from exc
+        if not secrets.compare_digest(actual_sha, expected_sha):
+            raise _UserError(
+                f"{path} changed after it was approved; "
+                "approve the new file to send it. Nothing was sent."
+            )
+        yield stream
+    finally:
+        stream.close()
 
 
 def _credentials_path() -> Path:
@@ -572,7 +612,7 @@ def _query_session(session_url: str, token: str, size: int) -> tuple[str, str | 
 def _put_file(
     session_url: str,
     token: str,
-    path: Path,
+    stream: BinaryIO,
     size: int,
     *,
     offset: int,
@@ -587,14 +627,12 @@ def _put_file(
     if resuming:
         headers["Content-Range"] = f"bytes {offset}-{size - 1}/{size}"
     try:
-        with path.open("rb") as stream:
-            if offset:
-                stream.seek(offset)
-            request = Request(session_url, data=stream, headers=headers, method="PUT")
-            with _opener().open(request, timeout=_UPLOAD_TIMEOUT_S) as response:
-                if response.status not in (200, 201):
-                    raise _UploadError(f"upload returned unexpected HTTP {response.status}")
-                return _parse_video_id(response.read())
+        stream.seek(offset)
+        request = Request(session_url, data=stream, headers=headers, method="PUT")
+        with _opener().open(request, timeout=_UPLOAD_TIMEOUT_S) as response:
+            if response.status not in (200, 201):
+                raise _UploadError(f"upload returned unexpected HTTP {response.status}")
+            return _parse_video_id(response.read())
     except HTTPError as exc:
         raise _UploadError(_http_error_message("video upload failed", exc)) from exc
     except (URLError, HTTPException, OSError) as exc:
@@ -659,16 +697,16 @@ def run(vertical: list[str] | None = None, *, stdin: TextIO | None = None) -> in
         print(f"Skipping non-video file: {path.name}", file=sys.stderr)
         return 0
 
+    sha = _parse_sha(event)
+
     if info.orientation != "horizontal":
         if vertical is not None:
+            with _open_approved(path, sha):
+                pass
             return _run_vertical(vertical, path, raw_event)
         label = info.orientation or "non-horizontal"
         print(f"Skipping {label} video {path.name}: no scheduler command.", file=sys.stderr)
         return 0
-
-    sha = event.get("sha")
-    if not isinstance(sha, str) or not sha.strip():
-        sha = sha256_file(path)
 
     state_path = data_dir() / "youtube-drafts.json"
     state = _load_state(state_path)
@@ -679,41 +717,47 @@ def run(vertical: list[str] | None = None, *, stdin: TextIO | None = None) -> in
             print(f"Already uploaded to YouTube: {_STUDIO_URL.format(existing_id)}")
             return 0
 
-    creds = _load_credentials(_credentials_path())
-    size = path.stat().st_size
-    if size <= 0:
-        raise _UserError(f"video file is empty: {path}")
+    # shortcut: reusing the open handle blocks rename swaps, not in-place overwrites during send;
+    # copy to a private file first if uploads need to guard against concurrent in-place edits.
+    with _open_approved(path, sha) as stream:
+        creds = _load_credentials(_credentials_path())
+        size = os.fstat(stream.fileno()).st_size
+        if size <= 0:
+            raise _UserError(f"video file is empty: {path}")
 
-    title, description = _metadata(path, sha, event)
-    token = _refresh_token(creds)
+        title, description = _metadata(path, sha, event)
+        token = _refresh_token(creds)
 
-    session_url: str | None = None
-    offset = 0
-    resuming = False
-    if (
-        isinstance(entry, dict)
-        and isinstance(entry.get("session"), str)
-        and entry["session"]
-        and type(entry.get("size")) is int
-        and entry["size"] == size
-    ):
-        status, value = _query_session(entry["session"], token, size)
-        if status == "done" and isinstance(value, str):
-            state[sha] = {"video_id": value}
+        session_url: str | None = None
+        offset = 0
+        resuming = False
+        if (
+            isinstance(entry, dict)
+            and isinstance(entry.get("session"), str)
+            and entry["session"]
+            and type(entry.get("size")) is int
+            and entry["size"] == size
+        ):
+            status, value = _query_session(entry["session"], token, size)
+            if status == "done" and isinstance(value, str):
+                state[sha] = {"video_id": value}
+                _save_state(state_path, state)
+                print(
+                    f"Uploaded {title} to YouTube as a private draft: "
+                    f"{_STUDIO_URL.format(value)}"
+                )
+                return 0
+            if status == "resume" and isinstance(value, int):
+                session_url = entry["session"]
+                offset = value
+                resuming = True
+
+        if session_url is None:
+            session_url = _create_session(token, title, description, size)
+            state[sha] = {"session": session_url, "size": size}
             _save_state(state_path, state)
-            print(f"Uploaded {title} to YouTube as a private draft: {_STUDIO_URL.format(value)}")
-            return 0
-        if status == "resume" and isinstance(value, int):
-            session_url = entry["session"]
-            offset = value
-            resuming = True
 
-    if session_url is None:
-        session_url = _create_session(token, title, description, size)
-        state[sha] = {"session": session_url, "size": size}
-        _save_state(state_path, state)
-
-    video_id = _put_file(session_url, token, path, size, offset=offset, resuming=resuming)
+        video_id = _put_file(session_url, token, stream, size, offset=offset, resuming=resuming)
     state[sha] = {"video_id": video_id}
     _save_state(state_path, state)
     print(f"Uploaded {title} to YouTube as a private draft: {_STUDIO_URL.format(video_id)}")
