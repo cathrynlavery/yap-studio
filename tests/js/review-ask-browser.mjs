@@ -166,7 +166,9 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
         await settle();
       };
 
-      const pinBox = await page.$eval('.cover-pin-marker.ask', (marker) => {
+      // Query and measure in one step so renderPin() cannot detach the handle in between.
+      const pinBox = await page.evaluate(() => {
+        const marker = document.querySelector('#cover-pins .cover-pin-marker.ask');
         const {width: w, height: h} = marker.getBoundingClientRect();
         return {width: w, height: h, label: marker.getAttribute('aria-label')};
       });
