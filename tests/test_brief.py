@@ -12,8 +12,16 @@ import jsonschema
 import pytest
 
 from yap_studio import brief as brief_mod
+from yap_studio import cli
 from yap_studio.errors import InputError, ValidationError, YapError
-from yap_studio.project.model import SCHEMAS_DIR, Brief, ProjectFileError, parse_document
+from yap_studio.project.model import (
+    SCHEMAS_DIR,
+    Brief,
+    Project,
+    ProjectFileError,
+    Take,
+    parse_document,
+)
 from yap_studio.transcript import Transcript, Word
 
 
@@ -360,9 +368,206 @@ def test_transcribe_memo_caches_and_handles_errors(
     with pytest.raises(InputError):
         brief_mod.transcribe_memo(tmp_path / "missing.m4a", backend=backend)
 
-    monkeypatch.setattr(brief_mod, "resolve_backend", lambda _name="auto": None)
+    monkeypatch.setattr("yap_studio.transcript.backends.resolve_backend", lambda _name="auto": None)
     with pytest.raises(YapError) as missing:
         brief_mod.transcribe_memo(memo)
     assert missing.value.code == "speech_missing"
     assert missing.value.error_type == "dependency_error"
     assert "yap-studio speech download" in (missing.value.suggested_action or "")
+
+
+def _project_file(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    target = root / "project.json"
+    target.write_text(json.dumps(Project("story", (Take("t1", "take.mov"),)).to_dict()))
+    return target
+
+
+def test_brief_cli_show_empty_and_missing_project(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    missing_dir = tmp_path / "not-a-project"
+    missing_dir.mkdir()
+    assert cli.main(["brief", "show", str(missing_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "no project.json here; run yap-studio init first" in err
+    assert "fix:" in err
+
+    assert cli.main(["brief", "show", str(missing_dir), "--json"]) == 2
+    err_json = json.loads(capsys.readouterr().err)
+    assert err_json["error"]["code"] == "invalid_input"
+    assert "no project.json here" in err_json["error"]["message"]
+
+    project_dir = tmp_path / "video"
+    _project_file(project_dir)
+    assert cli.main(["brief", "show", str(project_dir)]) == 0
+    out = capsys.readouterr().out
+    assert "No brief yet." in out
+    assert "next: Ask the creator the brief questions" in out
+
+    assert cli.main(["brief", "show", str(project_dir), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["schema"] == "yap-studio/brief-result@1"
+    assert data["path"] == "plans/brief.json"
+    assert data["brief"] is None
+    assert data["revision"] is None
+    assert data["approved"] is False
+    assert data["approved_at"] is None
+    assert data["missing"] == list(brief_mod.APPROVAL_FIELDS)
+    assert data["changed"] is False
+    assert data["text"] == ""
+    assert "yap-studio brief set" in data["next"]
+
+
+def test_brief_cli_set_flags_show_approve_and_edit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project_dir = tmp_path / "video"
+    _project_file(project_dir)
+
+    assert cli.main(["brief", "set", str(project_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "give at least one field, --from-file or --from-audio" in err
+
+    assert cli.main([
+        "brief", "set", str(project_dir),
+        "--point", "One clear takeaway.",
+        "--audience", "Solo founders",
+        "--hook", "Stop re-recording your intro.",
+        "--ask", "Grab the checklist.",
+        "--platform", "tiktok",
+        "--platform", "reels",
+        "--length", "45",
+        "--must-say", "Keep it tight.",
+        "--must-say", "One idea per clip.",
+        "--notes", "Conversational tone.",
+    ]) == 0
+    out = capsys.readouterr().out
+    assert "Point: One clear takeaway." in out
+    assert "Platforms: tiktok, reels" in out
+    assert "Revision 1, not approved yet." in out
+    assert "Missing:" not in out
+    assert "next: Show the brief to the creator, then yap-studio brief approve" in out
+
+    # Identical set reports unchanged.
+    assert cli.main(["brief", "set", str(project_dir), "--point", "One clear takeaway."]) == 0
+    unchanged_out = capsys.readouterr().out
+    assert unchanged_out.startswith("Brief unchanged.\n")
+    assert "Revision 1, not approved yet." in unchanged_out
+
+    assert cli.main(["brief", "show", str(project_dir), "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["schema"] == "yap-studio/brief-result@1"
+    assert shown["revision"] == 1
+    assert shown["approved"] is False
+    assert shown["approved_at"] is None
+    assert shown["missing"] == []
+    assert shown["changed"] is False
+    assert shown["brief"]["platforms"] == ["tiktok", "reels"]
+    assert shown["brief"]["must_say"] == ["Keep it tight.", "One idea per clip."]
+    assert shown["brief"]["length_s"] == 45.0
+    assert shown["brief"]["notes"] == "Conversational tone."
+
+    assert cli.main(["brief", "approve", str(project_dir)]) == 0
+    approved_out = capsys.readouterr().out
+    assert "Revision 1, approved at " in approved_out
+    assert "next:" not in approved_out
+
+    assert cli.main(["brief", "show", str(project_dir), "--json"]) == 0
+    approved_json = json.loads(capsys.readouterr().out)
+    assert approved_json["approved"] is True
+    assert approved_json["approved_at"] is not None
+    assert approved_json["next"] is None
+
+    # Editing after approval bumps revision and clears approval.
+    assert cli.main([
+        "brief", "set", str(project_dir), "--hook", "Start with the finished result.", "--json",
+    ]) == 0
+    edited = json.loads(capsys.readouterr().out)
+    assert edited["changed"] is True
+    assert edited["revision"] == 2
+    assert edited["approved"] is False
+    assert edited["approved_at"] is None
+    assert edited["brief"]["hook"] == "Start with the finished result."
+    assert "yap-studio brief approve" in edited["next"]
+
+
+def test_brief_cli_from_file_and_approve_missing_fields(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project_dir = tmp_path / "video"
+    _project_file(project_dir)
+
+    assert cli.main([
+        "brief", "set", str(project_dir), "--from-file", str(tmp_path / "no.txt"),
+    ]) == 2
+    assert "cannot read brief file" in capsys.readouterr().err
+
+    draft = tmp_path / "brief.txt"
+    draft.write_text(
+        "Point: Focus on one clear habit.\n"
+        "Audience: Busy builders\n"
+        "Platforms: youtube, shorts\n"
+        "Length: 1:00\n"
+        "Must say:\n"
+        "- Measure what matters.\n"
+        "Notes: Keep energy calm.\n",
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "brief", "set", str(project_dir),
+        "--from-file", str(draft),
+        "--point", "Focus on one habit per week.",
+        "--json",
+    ]) == 0
+    loaded = json.loads(capsys.readouterr().out)
+    assert loaded["revision"] == 1
+    assert loaded["brief"]["point"] == "Focus on one habit per week."
+    assert loaded["brief"]["audience"] == "Busy builders"
+    assert loaded["brief"]["platforms"] == ["youtube", "shorts"]
+    assert loaded["brief"]["length_s"] == 60.0
+    assert loaded["brief"]["must_say"] == ["Measure what matters."]
+    assert loaded["missing"] == ["hook", "ask"]
+    assert "Add hook, ask with yap-studio brief set" in loaded["next"]
+
+    assert cli.main(["brief", "approve", str(project_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "hook" in err and "ask" in err
+
+
+def test_brief_cli_from_audio_stores_and_prints_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    project_dir = tmp_path / "video"
+    _project_file(project_dir)
+    memo = tmp_path / "memo.m4a"
+    memo.write_bytes(b"synthetic voice memo bytes")
+
+    backend = CountingBackend("This video teaches solo founders one quick hook formula.")
+    monkeypatch.setattr(
+        "yap_studio.transcript.backends.resolve_backend", lambda _name="auto": backend
+    )
+
+    assert cli.main(["brief", "set", str(project_dir), "--from-audio", str(memo)]) == 0
+    out = capsys.readouterr().out
+    assert "No brief yet." not in out
+    assert "Revision 1, not approved yet." in out
+    assert "Missing: point, audience, hook, ask, platforms, length_s" in out
+    assert "Transcript:\nThis video teaches solo founders one quick hook formula." in out
+    assert (
+        "next: Fill point, audience, hook, ask, platforms, length_s from the transcript with "
+        "yap-studio brief set"
+    ) in out
+
+    # Showing the brief does not repeat the raw transcript in text output, while JSON retains it.
+    assert cli.main(["brief", "show", str(project_dir)]) == 0
+    show_out = capsys.readouterr().out
+    assert "Transcript:" not in show_out
+
+    assert cli.main(["brief", "show", str(project_dir), "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert (
+        shown["brief"]["transcript"] == "This video teaches solo founders one quick hook formula."
+    )
+    assert len(backend.calls) == 1

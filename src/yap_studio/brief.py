@@ -5,18 +5,20 @@ from __future__ import annotations
 import json
 import math
 import re
+import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from yap_studio import paths
 from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.project.lock import project_lock
 from yap_studio.project.model import Brief, ProjectFileError, parse_document
-from yap_studio.transcript import shared
-from yap_studio.transcript.backends import Backend, resolve_backend
+
+if TYPE_CHECKING:
+    from yap_studio.transcript.backends import Backend
 
 BRIEF_FILE = "plans/brief.json"
 CONTENT_FIELDS = (
@@ -255,6 +257,9 @@ def parse_brief_text(text: str) -> dict[str, Any]:
 
 def transcribe_memo(memo: Path, backend: Backend | None = None) -> str:
     """Transcribe a voice memo once through the shared content-addressed cache."""
+    from yap_studio.transcript import shared
+    from yap_studio.transcript.backends import resolve_backend
+
     memo_path = Path(memo)
     if not memo_path.is_file():
         raise InputError(str(memo_path))
@@ -277,3 +282,130 @@ def transcribe_memo(memo: Path, backend: Backend | None = None) -> str:
     if not text:
         raise ValidationError("from_audio", "no speech found in the memo")
     return text
+
+
+def _project_root(project: str) -> Path:
+    try:
+        root = Path(project).expanduser().resolve()
+    except (OSError, ValueError) as exc:
+        raise InputError(str(project), "no project.json here; run yap-studio init first") from exc
+    if not (root / "project.json").is_file():
+        raise InputError(str(project), "no project.json here; run yap-studio init first")
+    return root
+
+
+def _next_step(project: str, brief: Brief | None, missing: list[str]) -> str | None:
+    quoted = shlex.quote(str(project))
+    if brief is None:
+        return (
+            "Ask the creator the brief questions (point, who it is for, hook, ask, "
+            f"platform, length) or take a voice memo, then yap-studio brief set {quoted} ..."
+        )
+    if missing:
+        joined = ", ".join(missing)
+        if brief.transcript:
+            return (
+                f"Fill {joined} from the transcript with yap-studio brief set {quoted}, "
+                "then show the brief to the creator."
+            )
+        return f"Add {joined} with yap-studio brief set {quoted}."
+    if not brief.approved:
+        return f"Show the brief to the creator, then yap-studio brief approve {quoted}."
+    return None
+
+
+def _brief_result(project: str, brief: Brief | None, *, changed: bool) -> dict[str, Any]:
+    missing = missing_fields(brief)
+    return {
+        "schema": "yap-studio/brief-result@1",
+        "path": BRIEF_FILE,
+        "brief": brief.to_dict() if brief is not None else None,
+        "revision": brief.revision if brief is not None else None,
+        "approved": brief.approved if brief is not None else False,
+        "approved_at": brief.approved_at if brief is not None else None,
+        "missing": missing,
+        "changed": changed,
+        "text": format_brief(brief) if brief is not None else "",
+        "next": _next_step(project, brief, missing),
+    }
+
+
+def brief_show(project: str) -> dict:
+    """Show a video's brief and what it still needs.
+
+    Args:
+        project: Path to the project folder containing project.json.
+    """
+    with paths.operation():
+        root = _project_root(project)
+        brief = load_brief(root)
+        return _brief_result(project, brief, changed=False)
+
+
+def brief_set(
+    project: str,
+    point: str | None = None,
+    audience: str | None = None,
+    hook: str | None = None,
+    ask: str | None = None,
+    platforms: list[str] | None = None,
+    length_s: float | None = None,
+    must_say: list[str] | None = None,
+    notes: str | None = None,
+    from_file: str | None = None,
+    from_audio: str | None = None,
+) -> dict:
+    """Create or update a video's brief; any change bumps its revision and clears approval.
+
+    Args:
+        project: Path to the project folder containing project.json.
+        point: Single clear takeaway the viewer should leave with.
+        audience: Who the video is made for.
+        hook: Opening hook that earns attention in the first seconds.
+        ask: What the viewer should do after watching.
+        platforms: Target platforms such as tiktok, reels, shorts, or youtube.
+        length_s: Target finished length in seconds.
+        must_say: Required lines or phrases the video must include.
+        notes: Freeform notes or reminders for editing and pacing.
+        from_file: Path to a readable brief text file to load fields from first.
+        from_audio: Path to a voice memo audio file to transcribe into the brief.
+    """
+    with paths.operation():
+        root = _project_root(project)
+        changes: dict[str, Any] = {}
+        if from_file is not None:
+            try:
+                file_text = Path(from_file).expanduser().read_text(encoding="utf-8")
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise InputError(str(from_file), f"cannot read brief file: {exc}") from exc
+            changes.update(parse_brief_text(file_text))
+        if from_audio is not None:
+            changes["transcript"] = transcribe_memo(Path(from_audio).expanduser())
+        for key, value in (
+            ("point", point),
+            ("audience", audience),
+            ("hook", hook),
+            ("ask", ask),
+            ("platforms", platforms),
+            ("length_s", length_s),
+            ("must_say", must_say),
+            ("notes", notes),
+        ):
+            if value is not None:
+                changes[key] = value
+        if not changes:
+            raise ValidationError("brief", "give at least one field, --from-file or --from-audio")
+        brief, changed = update_brief(root, changes)
+        return _brief_result(project, brief, changed=changed)
+
+
+def brief_approve(project: str) -> dict:
+    """Approve a video's brief after the creator agrees.
+
+    Args:
+        project: Path to the project folder containing project.json.
+    """
+    with paths.operation():
+        root = _project_root(project)
+        brief, changed = approve_brief(root)
+        return _brief_result(project, brief, changed=changed)
