@@ -67,7 +67,8 @@ def command(tmp_path, monkeypatch):
         "import json, os, sys\n"
         "from pathlib import Path\n"
         "root = Path(__file__).parent\n"
-        "keys = ('YAP_DECISION', 'YAP_SHA', 'YAP_TITLE', 'YAP_PATH', 'HOOK_TEST_PARENT')\n"
+        "keys = ('YAP_DECISION', 'YAP_SHA', 'YAP_TITLE', 'YAP_PATH',\n"
+        "        'YAP_STUDIO_DATA_DIR', 'HOOK_TEST_PARENT')\n"
         "call = {'event': json.load(sys.stdin), 'env': {key: os.environ[key] for key in keys},\n"
         "        'args': sys.argv[1:]}\n"
         "with (root / 'calls.jsonl').open('a') as stream:\n"
@@ -113,7 +114,8 @@ def test_cli_delivers_full_approval_once_and_shows_counts(tmp_path, command, cap
             "at": APPROVED, "reviewer": "Lee", "fixes": None, "media": "video",
         },
         "env": {"YAP_DECISION": "approved", "YAP_SHA": SHA, "YAP_TITLE": "Newest Cut é",
-                "YAP_PATH": newest, "HOOK_TEST_PARENT": "inherited"},
+                "YAP_PATH": newest, "YAP_STUDIO_DATA_DIR": str(tmp_path.resolve()),
+                "HOOK_TEST_PARENT": "inherited"},
         "args": ["argument with spaces; $HOME"],
     }]
     monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path))
@@ -317,6 +319,10 @@ def test_loopback_webhook_retries_independently(tmp_path, command, monkeypatch):
     ({"command": []}, "non-empty argv list"),
     ({"command": "echo hello"}, "non-empty argv list"),
     ({"command": ["echo", 1]}, "non-empty argv list"),
+    ({"command": ["echo", "hi"], "timeout_s": 0}, "positive integer"),
+    ({"command": ["echo", "hi"], "timeout_s": -1}, "positive integer"),
+    ({"command": ["echo", "hi"], "timeout_s": True}, "positive integer"),
+    ({"command": ["echo", "hi"], "timeout_s": "60"}, "positive integer"),
 ])
 def test_invalid_config(tmp_path, config, message):
     _config(tmp_path, **config)
@@ -331,6 +337,34 @@ def test_invalid_config(tmp_path, config, message):
 def test_allowed_loopback_config(tmp_path, url):
     _config(tmp_path, webhook=url)
     assert hooks.watch(tmp_path, once=True) == 0
+
+
+def test_command_timeout_s_used_and_reported(tmp_path, monkeypatch):
+    _config(tmp_path, command=["echo", "hi"], timeout_s=600)
+    hooks.watch(tmp_path, once=True)
+    _decision(tmp_path, approved=APPROVED)
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(hooks.subprocess, "run", fake_run)
+    assert hooks.watch(tmp_path, once=True, clock=lambda: 1000) == 0
+    assert seen == [600]
+    assert _state(tmp_path)["pending"] == []
+
+    _decision(tmp_path, approved=LATER)
+
+    def fake_timeout(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=b"still uploading")
+
+    monkeypatch.setattr(hooks.subprocess, "run", fake_timeout)
+    assert hooks.watch(tmp_path, once=True, clock=lambda: 1001) == 0
+    assert seen == [600, 600]
+    pending, = _state(tmp_path)["pending"]
+    assert pending["last_error"] == "timed out after 600s: still uploading"
 
 
 def test_cli_missing_config_names_where_to_create_it(tmp_path, capsys):
@@ -349,6 +383,19 @@ def test_second_watcher_exits_73(tmp_path, command, capsys):
         assert main(["hooks", "watch", "--once", "--data-dir", str(tmp_path)]) == 73
     assert "another hooks watcher holds" in capsys.readouterr().err
     assert not (tmp_path / "hooks-state.json").exists()
+
+
+def test_command_receives_watcher_data_dir_overriding_parent_env(tmp_path, command, monkeypatch):
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "other-store"))
+    args = ["hooks", "watch", "--once", "--data-dir", str(tmp_path)]
+    assert main(args) == 0
+    _decision(tmp_path, approved=APPROVED)
+    assert main(args) == 0
+    _decision(tmp_path, approved=LATER)
+    assert hooks.watch(tmp_path, once=True) == 0
+    calls = _calls(tmp_path)
+    assert len(calls) == 2
+    assert all(call["env"]["YAP_STUDIO_DATA_DIR"] == str(tmp_path.resolve()) for call in calls)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue integration")
