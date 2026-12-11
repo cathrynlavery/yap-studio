@@ -23,6 +23,7 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.paths import atomic_write_text
+from yap_studio.review import youtube_draft
 from yap_studio.review.store import ReviewStore, data_dir
 from yap_studio.taste.covers import is_cover
 
@@ -78,6 +79,10 @@ def _config(path: Path) -> dict:
             raise ValidationError(
                 str(path), "local webhook only (HTTP or HTTPS loopback URL)"
             ) from exc
+    if "timeout_s" in config:
+        timeout = config["timeout_s"]
+        if type(timeout) is not int or timeout < 1:
+            raise ValidationError(str(path), "on_decision.timeout_s must be a positive integer")
     return document
 
 
@@ -116,12 +121,13 @@ def _send(target: str, config: dict, event: dict) -> str | None:
     payload = json.dumps(event)
     if target not in config:
         return "target is no longer configured"
+    timeout = config.get("timeout_s", 120)
     try:
         if target == "command":
             env = os.environ | {f"YAP_{key.upper()}": event[key] or ""
                                 for key in ("decision", "sha", "title", "path")}
             result = subprocess.run(config[target], input=payload, text=True, encoding="utf-8",
-                                    errors="replace", timeout=120, capture_output=True, env=env)
+                                    errors="replace", timeout=timeout, capture_output=True, env=env)
             if result.returncode:
                 output = (result.stderr.strip() or result.stdout.strip())[-300:]
                 reason = f"exit {result.returncode}"
@@ -139,7 +145,8 @@ def _send(target: str, config: dict, event: dict) -> str | None:
         if isinstance(output, bytes):
             output = output.decode("utf-8", errors="replace")
         output = output.strip()[-300:]
-        return f"timed out after 120s: {output}" if output else "timed out after 120s"
+        message = f"timed out after {timeout}s"
+        return f"{message}: {output}" if output else message
     except (OSError, ValueError, HTTPException) as exc:
         return str(exc) or type(exc).__name__
     return None
@@ -379,3 +386,4 @@ def add_parser(subparsers: argparse._SubParsersAction) -> None:
     for command in (watch_parser, show_parser):
         command.add_argument("--data-dir", type=Path, metavar="PATH", help="use this review store")
         command.set_defaults(func=_command)
+    youtube_draft.add_parser(commands)

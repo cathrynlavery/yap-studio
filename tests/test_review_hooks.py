@@ -317,6 +317,10 @@ def test_loopback_webhook_retries_independently(tmp_path, command, monkeypatch):
     ({"command": []}, "non-empty argv list"),
     ({"command": "echo hello"}, "non-empty argv list"),
     ({"command": ["echo", 1]}, "non-empty argv list"),
+    ({"command": ["echo", "hi"], "timeout_s": 0}, "positive integer"),
+    ({"command": ["echo", "hi"], "timeout_s": -1}, "positive integer"),
+    ({"command": ["echo", "hi"], "timeout_s": True}, "positive integer"),
+    ({"command": ["echo", "hi"], "timeout_s": "60"}, "positive integer"),
 ])
 def test_invalid_config(tmp_path, config, message):
     _config(tmp_path, **config)
@@ -331,6 +335,34 @@ def test_invalid_config(tmp_path, config, message):
 def test_allowed_loopback_config(tmp_path, url):
     _config(tmp_path, webhook=url)
     assert hooks.watch(tmp_path, once=True) == 0
+
+
+def test_command_timeout_s_used_and_reported(tmp_path, monkeypatch):
+    _config(tmp_path, command=["echo", "hi"], timeout_s=600)
+    hooks.watch(tmp_path, once=True)
+    _decision(tmp_path, approved=APPROVED)
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(hooks.subprocess, "run", fake_run)
+    assert hooks.watch(tmp_path, once=True, clock=lambda: 1000) == 0
+    assert seen == [600]
+    assert _state(tmp_path)["pending"] == []
+
+    _decision(tmp_path, approved=LATER)
+
+    def fake_timeout(argv, **kwargs):
+        seen.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(argv, kwargs["timeout"], stderr=b"still uploading")
+
+    monkeypatch.setattr(hooks.subprocess, "run", fake_timeout)
+    assert hooks.watch(tmp_path, once=True, clock=lambda: 1001) == 0
+    assert seen == [600, 600]
+    pending, = _state(tmp_path)["pending"]
+    assert pending["last_error"] == "timed out after 600s: still uploading"
 
 
 def test_cli_missing_config_names_where_to_create_it(tmp_path, capsys):

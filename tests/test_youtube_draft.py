@@ -1,0 +1,538 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import shutil
+import stat
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import pytest
+
+from yap_studio import ffmpeg
+from yap_studio.cli import main
+from yap_studio.review import youtube_draft
+
+SHA = "b" * 64
+AT = "2026-12-09T19:20:01Z"
+
+
+def _make_mp4(path: Path, size: str) -> Path:
+    ffmpeg.run(
+        [
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "lavfi", "-i", f"color=c=black:s={size}:d=0.1:r=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            str(path),
+        ],
+        timeout_s=30,
+    )
+    return path
+
+
+@pytest.fixture(scope="module")
+def sample_videos(tmp_path_factory):
+    root = tmp_path_factory.mktemp("yt_videos")
+    return {
+        "horizontal": _make_mp4(root / "horizontal.mp4", "160x90"),
+        "vertical": _make_mp4(root / "vertical.mp4", "90x160"),
+    }
+
+
+def _event(
+    path: Path | str | None,
+    *,
+    decision: str = "approved",
+    media: str = "video",
+    title: str = "Episode One",
+    sha: str = SHA,
+) -> dict:
+    return {
+        "schema": "yap-studio/decision-event@1",
+        "id": f"{sha}:{decision}:{AT}",
+        "sha": sha,
+        "title": title,
+        "decision": decision,
+        "path": str(path) if path is not None else None,
+        "at": AT,
+        "reviewer": "Lee",
+        "media": media,
+        "fixes": None,
+    }
+
+
+def _write_creds(config_dir: Path, payload: dict | None = None, *, mode: int = 0o600) -> Path:
+    config_dir.mkdir(parents=True, exist_ok=True)
+    path = config_dir / "youtube-oauth.json"
+    data = payload if payload is not None else {
+        "client_id": "cid-test",
+        "client_secret": "csec-test",
+        "refresh_token": "rtok-test",
+    }
+    path.write_text(json.dumps(data), encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, mode)
+    return path
+
+
+class _FakeYouTube:
+    def __init__(self) -> None:
+        self.requests: list[dict] = []
+        self.sessions: list[str] = []
+        self.video_id = "vid123abc"
+        self.put_failures = 0
+        self.query_status = 308
+        self.query_range: str | None = None
+        self.server: HTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        state = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def _record(self, body: bytes) -> None:
+                state.requests.append({
+                    "method": self.command,
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": body,
+                })
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                self._record(body)
+                if self.path == "/token":
+                    payload = json.dumps({"access_token": "access-xyz"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path.startswith("/upload/youtube/v3/videos"):
+                    port = self.server.server_port
+                    session = f"http://127.0.0.1:{port}/session/{len(state.sessions) + 1}"
+                    state.sessions.append(session)
+                    self.send_response(200)
+                    self.send_header("Location", session)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length)
+                self._record(body)
+                content_range = self.headers.get("Content-Range", "")
+                if content_range.startswith("bytes */"):
+                    if state.query_status in (200, 201):
+                        payload = json.dumps({"id": state.video_id}).encode("utf-8")
+                        self.send_response(state.query_status)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(payload)))
+                        self.end_headers()
+                        self.wfile.write(payload)
+                        return
+                    self.send_response(state.query_status)
+                    if state.query_status == 308 and state.query_range is not None:
+                        self.send_header("Range", state.query_range)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if state.put_failures > 0:
+                    state.put_failures -= 1
+                    self.send_response(500)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                payload = json.dumps({"id": state.video_id}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}
+        )
+        self._thread.start()
+
+    @property
+    def port(self) -> int:
+        assert self.server is not None
+        return self.server.server_port
+
+    def close(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    data_dir = tmp_path / "data"
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(data_dir))
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(config_dir))
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("no_proxy", "")
+    fake = _FakeYouTube()
+    fake.start()
+    monkeypatch.setattr(youtube_draft, "TOKEN_URL", f"http://127.0.0.1:{fake.port}/token")
+    monkeypatch.setattr(
+        youtube_draft,
+        "UPLOAD_URL",
+        f"http://127.0.0.1:{fake.port}/upload/youtube/v3/videos",
+    )
+    try:
+        yield {"root": tmp_path, "data": data_dir, "config": config_dir, "fake": fake}
+    finally:
+        fake.close()
+
+
+def _invoke(monkeypatch, event: dict, extra_args: list[str] | None = None) -> int:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event)))
+    return main(["hooks", "youtube-draft", *(extra_args or [])])
+
+
+def test_horizontal_upload_with_chapters_and_idempotent_rerun(
+    env, sample_videos, monkeypatch, capsys,
+):
+    video = env["root"] / "clip.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    chapters = "0:00 Intro\n0:15 Middle\n0:30 End\n"
+    video.with_suffix(".chapters.txt").write_text(chapters, encoding="utf-8")
+    _write_creds(env["config"])
+
+    assert _invoke(monkeypatch, _event(video, title="My Clip")) == 0
+    out = capsys.readouterr()
+    assert out.out.strip() == (
+        "Uploaded My Clip to YouTube as a private draft: "
+        "https://studio.youtube.com/video/vid123abc/edit"
+    )
+
+    reqs = env["fake"].requests
+    assert [r["method"] for r in reqs] == ["POST", "POST", "PUT"]
+
+    token_form = parse_qs(reqs[0]["body"].decode("utf-8"))
+    assert token_form == {
+        "client_id": ["cid-test"],
+        "client_secret": ["csec-test"],
+        "refresh_token": ["rtok-test"],
+        "grant_type": ["refresh_token"],
+    }
+
+    assert reqs[1]["path"] == "/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status"
+    assert reqs[1]["headers"]["authorization"] == "Bearer access-xyz"
+    assert reqs[1]["headers"]["x-upload-content-type"] == "video/mp4"
+    assert reqs[1]["headers"]["x-upload-content-length"] == str(video.stat().st_size)
+    session_body = json.loads(reqs[1]["body"].decode("utf-8"))
+    assert session_body == {
+        "snippet": {"title": "My Clip", "description": chapters},
+        "status": {"privacyStatus": "private"},
+    }
+
+    assert reqs[2]["path"] == "/session/1"
+    assert reqs[2]["headers"]["content-length"] == str(video.stat().st_size)
+    assert reqs[2]["body"] == video.read_bytes()
+
+    state_file = env["data"] / "youtube-drafts.json"
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {SHA: {"video_id": "vid123abc"}}
+    if os.name != "nt":
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+
+    # Running the same event again makes zero HTTP requests.
+    env["fake"].requests.clear()
+    assert _invoke(monkeypatch, _event(video, title="My Clip")) == 0
+    assert env["fake"].requests == []
+    assert "vid123abc" in capsys.readouterr().out
+
+
+def test_failed_put_keeps_session_and_resumes_from_range(env, sample_videos, monkeypatch, capsys):
+    video = env["root"] / "resume.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    raw = video.read_bytes()
+    size = len(raw)
+    split_at = size // 3
+    _write_creds(env["config"])
+
+    env["fake"].put_failures = 1
+    assert _invoke(monkeypatch, _event(video, title="Resume Me")) == 1
+    assert "500" in capsys.readouterr().err
+
+    state_file = env["data"] / "youtube-drafts.json"
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved == {SHA: {"session": env["fake"].sessions[0], "size": size}}
+
+    # Second run queries status, receives 308 with Range: bytes=0-<split_at>, sends remaining bytes.
+    env["fake"].requests.clear()
+    env["fake"].query_status = 308
+    env["fake"].query_range = f"bytes=0-{split_at}"
+    assert _invoke(monkeypatch, _event(video, title="Resume Me")) == 0
+
+    reqs = env["fake"].requests
+    assert [r["method"] for r in reqs] == ["POST", "PUT", "PUT"]
+    query, resume = reqs[1], reqs[2]
+    assert query["path"] == "/session/1"
+    assert query["headers"]["content-length"] == "0"
+    assert query["headers"]["content-range"] == f"bytes */{size}"
+    assert resume["path"] == "/session/1"
+    assert resume["headers"]["content-range"] == f"bytes {split_at + 1}-{size - 1}/{size}"
+    assert resume["headers"]["content-length"] == str(size - (split_at + 1))
+    assert resume["body"] == raw[split_at + 1:]
+    assert json.loads(state_file.read_text(encoding="utf-8")) == {SHA: {"video_id": "vid123abc"}}
+
+
+def test_resume_from_zero_when_308_has_no_range(env, sample_videos, monkeypatch):
+    video = env["root"] / "zero.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    raw = video.read_bytes()
+    size = len(raw)
+    _write_creds(env["config"])
+
+    env["data"].mkdir(parents=True, exist_ok=True)
+    session_url = f"http://127.0.0.1:{env['fake'].port}/session/existing"
+    (env["data"] / "youtube-drafts.json").write_text(
+        json.dumps({SHA: {"session": session_url, "size": size}}),
+        encoding="utf-8",
+    )
+    env["fake"].query_status = 308
+    env["fake"].query_range = None
+
+    assert _invoke(monkeypatch, _event(video)) == 0
+    reqs = env["fake"].requests
+    assert [r["method"] for r in reqs] == ["POST", "PUT", "PUT"]
+    assert reqs[2]["headers"]["content-range"] == f"bytes 0-{size - 1}/{size}"
+    assert reqs[2]["body"] == raw
+
+
+@pytest.mark.parametrize("status", [404, 410])
+def test_expired_session_creates_new_session(env, sample_videos, monkeypatch, status):
+    video = env["root"] / "expired.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    size = video.stat().st_size
+    _write_creds(env["config"])
+
+    env["data"].mkdir(parents=True, exist_ok=True)
+    stale_url = f"http://127.0.0.1:{env['fake'].port}/session/stale"
+    (env["data"] / "youtube-drafts.json").write_text(
+        json.dumps({SHA: {"session": stale_url, "size": size}}),
+        encoding="utf-8",
+    )
+    env["fake"].query_status = status
+
+    assert _invoke(monkeypatch, _event(video)) == 0
+    reqs = env["fake"].requests
+    assert [r["method"] for r in reqs] == ["POST", "PUT", "POST", "PUT"]
+    assert reqs[1]["path"] == "/session/stale"
+    assert reqs[2]["path"].startswith("/upload/youtube/v3/videos")
+    assert reqs[3]["path"] == "/session/1"
+    assert reqs[3]["body"] == video.read_bytes()
+
+
+def test_query_200_completes_without_reuploading(env, sample_videos, monkeypatch, capsys):
+    video = env["root"] / "already-done.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    size = video.stat().st_size
+    _write_creds(env["config"])
+
+    env["data"].mkdir(parents=True, exist_ok=True)
+    session_url = f"http://127.0.0.1:{env['fake'].port}/session/finished"
+    (env["data"] / "youtube-drafts.json").write_text(
+        json.dumps({SHA: {"session": session_url, "size": size}}),
+        encoding="utf-8",
+    )
+    env["fake"].query_status = 200
+
+    assert _invoke(monkeypatch, _event(video, title="Finished")) == 0
+    reqs = env["fake"].requests
+    assert [r["method"] for r in reqs] == ["POST", "PUT"]
+    assert reqs[1]["headers"]["content-range"] == f"bytes */{size}"
+    assert "https://studio.youtube.com/video/vid123abc/edit" in capsys.readouterr().out
+    state = json.loads((env["data"] / "youtube-drafts.json").read_text(encoding="utf-8"))
+    assert state == {SHA: {"video_id": "vid123abc"}}
+
+
+def test_missing_and_world_readable_credentials(env, sample_videos, monkeypatch, capsys):
+    video = env["root"] / "nocreds.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+
+    assert _invoke(monkeypatch, _event(video)) == 2
+    err = capsys.readouterr().err
+    creds_path = env["config"] / "youtube-oauth.json"
+    assert str(creds_path) in err
+    for key in ("client_id", "client_secret", "refresh_token", "--login"):
+        assert key in err
+    assert "nothing was uploaded" in err.lower()
+    assert env["fake"].requests == []
+
+    # Incomplete credentials also fail with exit 2.
+    _write_creds(env["config"], {"client_id": "only-id"})
+    assert _invoke(monkeypatch, _event(video)) == 2
+    err = capsys.readouterr().err
+    assert str(creds_path) in err and "--login" in err
+    assert env["fake"].requests == []
+
+    if os.name != "nt":
+        _write_creds(env["config"], mode=0o644)
+        assert _invoke(monkeypatch, _event(video)) == 2
+        err = capsys.readouterr().err
+        assert "chmod 600" in err
+        assert env["fake"].requests == []
+
+
+def test_skips_notes_cover_and_non_video_and_errors_on_missing_path(
+    env, sample_videos, monkeypatch, capsys,
+):
+    video = env["root"] / "ok.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+
+    # Notes event
+    assert _invoke(monkeypatch, _event(None, decision="notes")) == 0
+    assert len(capsys.readouterr().err.splitlines()) == 1
+
+    # Cover event
+    assert _invoke(monkeypatch, _event(video, media="cover")) == 0
+    assert len(capsys.readouterr().err.splitlines()) == 1
+
+    # Non-video text file
+    text_file = env["root"] / "readme.txt"
+    text_file.write_text("not a video", encoding="utf-8")
+    assert _invoke(monkeypatch, _event(text_file)) == 0
+    assert len(capsys.readouterr().err.splitlines()) == 1
+
+    # Missing path / missing file -> exit 2
+    assert _invoke(monkeypatch, _event(None)) == 2
+    assert "path" in capsys.readouterr().err.lower()
+
+    assert _invoke(monkeypatch, _event(env["root"] / "missing.mp4")) == 2
+    assert "missing.mp4" in capsys.readouterr().err
+
+    assert env["fake"].requests == []
+
+
+def test_vertical_video_scheduler_and_without_scheduler(env, sample_videos, monkeypatch, capsys):
+    video = env["root"] / "short.mp4"
+    shutil.copyfile(sample_videos["vertical"], video)
+    event = _event(video, title="Short Cut")
+
+    # Without --vertical: exit 0 with note, no HTTP.
+    assert _invoke(monkeypatch, event) == 0
+    assert "no scheduler command" in capsys.readouterr().err
+    assert env["fake"].requests == []
+
+    # With --vertical: runs argv + path, passes event JSON on stdin, propagates exit code.
+    out_file = env["root"] / "vertical-out.json"
+    script = env["root"] / "schedule.py"
+    script.write_text(
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"Path({str(out_file)!r}).write_text(json.dumps({{\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'event': json.load(sys.stdin),\n"
+        "    'env_marker': os.environ.get('VERTICAL_TEST_ENV'),\n"
+        "}))\n"
+        "sys.exit(int(os.environ.get('VERTICAL_EXIT', '0')))\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("VERTICAL_TEST_ENV", "yes")
+    monkeypatch.setenv("VERTICAL_EXIT", "0")
+
+    rc = _invoke(monkeypatch, event, ["--vertical", sys.executable, str(script), "--queue", "ig"])
+    assert rc == 0
+    recorded = json.loads(out_file.read_text(encoding="utf-8"))
+    assert recorded["argv"] == ["--queue", "ig", str(video)]
+    assert recorded["event"] == event
+    assert recorded["env_marker"] == "yes"
+    assert env["fake"].requests == []
+
+    # Non-zero exit code from scheduler is propagated.
+    monkeypatch.setenv("VERTICAL_EXIT", "17")
+    assert _invoke(monkeypatch, event, ["--vertical", sys.executable, str(script)]) == 17
+    assert env["fake"].requests == []
+
+
+def test_title_from_project_json_and_sanitization(env, sample_videos, monkeypatch):
+    project = env["root"] / "proj"
+    final_dir = project / "final"
+    final_dir.mkdir(parents=True)
+    video = final_dir / "render.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    long_name = "  <Launch> " + "x" * 120 + " >"
+    (project / "project.json").write_text(json.dumps({"name": long_name}), encoding="utf-8")
+    video.with_suffix(".chapters.txt").write_text("0:00 <Intro>\n", encoding="utf-8")
+    _write_creds(env["config"])
+
+    assert _invoke(monkeypatch, _event(video, title="ignored-event-title")) == 0
+    session_body = json.loads(env["fake"].requests[1]["body"].decode("utf-8"))
+    title = session_body["snippet"]["title"]
+    assert "<" not in title and ">" not in title
+    assert len(title) == 100
+    assert title == ("Launch " + "x" * 120)[:100]
+    assert session_body["snippet"]["description"] == "0:00 Intro\n"
+
+
+def test_title_and_chapters_from_saved_version_manifest(env, sample_videos, monkeypatch):
+    project = env["root"] / "verproj"
+    v1 = project / "versions" / "v1"
+    v1.mkdir(parents=True)
+    video = v1 / "media.mp4"
+    shutil.copyfile(sample_videos["horizontal"], video)
+    sha = hashlib.sha256(video.read_bytes()).hexdigest()
+
+    def write_snap(name: str, obj: dict) -> dict:
+        raw = json.dumps(obj).encode("utf-8")
+        (v1 / name).write_bytes(raw)
+        return {"file": name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+    chapters = "0:00 Opening\n0:12 Demo\n0:24 Wrap\n"
+    qa_snap = write_snap("qa-report.json", {"status": "pass", "youtube_chapters": chapters})
+    manifest = {
+        "schema": "yap-studio/version@1",
+        "project": "Saved <Version> Title",
+        "id": "v1",
+        "parent": None,
+        "created_at": "2026-12-09T19:00:00Z",
+        "note": None,
+        "media": {
+            "file": "media.mp4",
+            "source": "final/saved.mp4",
+            "sha256": sha,
+            "fps": "30",
+            "frame_count": 3,
+            "duration_s": 0.1,
+        },
+        "qa": {**qa_snap, "status": "pass"},
+        "snapshots": {
+            "edit": write_snap("edit.json", {}),
+            "removals": None,
+            "spans": write_snap("spans.json", {}),
+            "cut_words": write_snap("cut-words.json", {}),
+            "cut_pieces": write_snap("cut-pieces.json", {}),
+            "timeline": None,
+            "layers": None,
+            "style": None,
+            "taste": None,
+        },
+    }
+    (v1 / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _write_creds(env["config"])
+
+    assert _invoke(monkeypatch, _event(video, title="event-title", sha=sha)) == 0
+    session_body = json.loads(env["fake"].requests[1]["body"].decode("utf-8"))
+    assert session_body["snippet"]["title"] == "Saved Version Title"
+    assert session_body["snippet"]["description"] == chapters
