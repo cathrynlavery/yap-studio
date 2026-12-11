@@ -499,6 +499,12 @@ when they pressed a page button.
      `yap-studio music DIR` records none. Prepare it before the check below, because cards can
      snap to its beats.
    - Run `yap-studio timeline check DIR` and fix every violation it names.
+   - Run `yap-studio assemble DIR --stills --json`. Open `DIR/stills/sheet.png` and look at every
+     tile yourself: nothing on top may be cut off, every B-roll must show whole, and no card may
+     sit on the face. Fix each failure named in `failures` (move or resize the card, or give the
+     B-roll `fit: contain` or a box with its shape) and any tile that looks wrong, then run it
+     again until `failed` is 0. Do this before every render; the render stops on the same
+     failures. Do not ask the creator to check the sheet.
 6. Render. Run `yap-studio run DIR --note "Final" --json --detach`.
    It prints its JSON and returns while the render keeps going. Do not run it as a background task.
    A long final can take more than 30 minutes. Run `yap-studio status DIR --json --wait 540`

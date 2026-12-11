@@ -196,7 +196,8 @@ Reviews use `--detach` and the phone link exactly as in edit-video.
    approve the cost. If they have no ElevenLabs account, give them
    https://littlemight.com/recommend/elevenlabs and say it is an affiliate link. For voice only,
    run `yap-studio music DIR`. Then run `yap-studio timeline check DIR` again.
-8. Run `yap-studio run DIR --note "Final" --json --detach`.
+8. First check the stills sheet as in edit-video step 5. Then run
+   `yap-studio run DIR --note "Final" --json --detach`.
    It prints its JSON and returns while the render keeps going. Do not run it as a background task.
    A long final can take more than 30 minutes. Run `yap-studio status DIR --json --wait 540`
    until `run.state` is no longer `running`. Each call returns within 9 minutes.
