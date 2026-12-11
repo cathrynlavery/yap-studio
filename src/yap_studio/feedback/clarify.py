@@ -35,7 +35,7 @@ def automatic_clarification(
     comment: Comment, version: str | None, location: Location | None,
 ) -> dict | None:
     """Ask for a missing moment or an ambiguous fix scope before making changes."""
-    if comment.kind == "keep":
+    if comment.kind == "keep" or comment.ask is not None:
         return None
     if location is None or location.status == "outside":
         return _clarification(

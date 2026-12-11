@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
@@ -13,11 +14,13 @@ from yap_studio.review.model import (
     TARGETS,
     Comment,
     MediaFacts,
+    awaiting_answer,
     frame_start,
     frame_time_text,
     legacy_kind,
     normalize_request,
     sorted_comments,
+    validate_stored_ask,
     validate_stored_done,
     validate_stored_pin,
 )
@@ -69,13 +72,15 @@ def _target_text(comment: Comment, facts: MediaFacts,
 
 
 def comment_to_dict(comment: Comment) -> dict:
-    """Keep field order and append a pin or done mark only when it is present."""
+    """Keep field order and append pin, done, or ask only when present."""
     record = {key: getattr(comment, key) for key in _COMMENT_KEYS}
     record["request"] = dict(comment.request) if comment.request is not None else None
     if comment.pin is not None:
         record["pin"] = dict(comment.pin)
     if comment.done is not None:
         record["done"] = dict(comment.done)
+    if comment.ask is not None:
+        record["ask"] = copy.deepcopy(comment.ask)
     return record
 
 
@@ -83,7 +88,7 @@ def comment_from_dict(data: dict, *, legacy: bool | None = None) -> Comment:
     """Rebuild an exact current or legacy record, optionally requiring one shape."""
     if isinstance(data, dict):
         if legacy is not True and set(_COMMENT_KEYS) - {"request"} <= data.keys() <= (
-            set(_COMMENT_KEYS) | {"pin", "done"}
+            set(_COMMENT_KEYS) | {"pin", "done", "ask"}
         ):
             if data["kind"] not in ("keep", "fix"):
                 raise ValueError("kind must be 'keep' or 'fix'")
@@ -95,7 +100,12 @@ def comment_from_dict(data: dict, *, legacy: bool | None = None) -> Comment:
                 key: data[key] for key in ("start_frame", "end_frame", "start_s", "end_s")
             }) if "pin" in data else None
             done = validate_stored_done(data["done"]) if "done" in data else None
-            return Comment(**{**data, "request": request, "pin": pin, "done": done})
+            ask = validate_stored_ask(data["ask"]) if "ask" in data else None
+            if ask is not None and (
+                data["kind"] != "fix" or data["target"] is not None or request is not None
+            ):
+                raise ValueError("ask comment must be a fix with no target or request")
+            return Comment(**{**data, "request": request, "pin": pin, "done": done, "ask": ask})
         if legacy is not False and set(data) == set(_LEGACY_COMMENT_KEYS):
             fields = {key: value for key, value in data.items() if key != "label"}
             return Comment(**fields, kind=legacy_kind(data["label"]), target=None)
@@ -117,6 +127,17 @@ def _request_text(comment: Comment) -> str:
     if request is not None and request["type"] == "cut":
         text = " ".join(word["text"] for word in request["words"])
         return f' (cut: "{text[:117] + "..." if len(text) > 120 else text}")'
+    return ""
+
+
+def _ask_text(comment: Comment) -> str:
+    if comment.ask is None:
+        return ""
+    if awaiting_answer(comment):
+        return f" (options: {', '.join(comment.ask['options'])})"
+    answer = comment.ask["answer"]
+    if answer is not None:
+        return f" (answer: {answer['choice']}, by {answer['by']})"
     return ""
 
 
@@ -206,13 +227,16 @@ def format_text(
         lines.append(f"From {reviewer}, {exported_on.isoformat()}")
     counts = _plural(len(ordered), "comment")
     if ordered:
-        fixes = sum(comment.kind == "fix" for comment in ordered)
-        keeps = len(ordered) - fixes
+        asks = sum(comment.ask is not None for comment in ordered)
+        fixes = sum(comment.ask is None and comment.kind == "fix" for comment in ordered)
+        keeps = len(ordered) - fixes - asks
         parts = []
         if fixes:
             parts.append(_plural(fixes, "fix"))
         if keeps:
             parts.append(_plural(keeps, "keep"))
+        if asks:
+            parts.append(_plural(asks, "ask"))
         counts += ": " + ", ".join(parts)
     if len(ordered) < len(comments):
         counts += f" ({len(comments) - len(ordered)} done, not listed)"
@@ -221,18 +245,21 @@ def format_text(
         lines.append("")
     for comment in ordered:
         text_lines = comment.text.split("\n")
-        tag = comment.kind.capitalize()
-        if comment.target is not None:
+        tag = "Ask" if comment.ask is not None else comment.kind.capitalize()
+        if comment.ask is None and comment.target is not None:
             tag += ": " + _target_text(comment, facts, layers)
         if cover:
             lines.append(
-                f"[{tag}]{_request_text(comment)}{_cover_pin_text(comment)} {text_lines[0]}"
+                f"[{tag}]{_request_text(comment)}{_ask_text(comment)}"
+                f"{_cover_pin_text(comment)} {text_lines[0]}"
             )
             lines.extend("  " + line for line in text_lines[1:])
         else:
             span = _time_span(comment, facts)
-            lines.append(f"{span} [{tag}]{_request_text(comment)}{_pin_text(comment, facts)} "
-                         f"{text_lines[0]}")
+            lines.append(
+                f"{span} [{tag}]{_request_text(comment)}{_ask_text(comment)}"
+                f"{_pin_text(comment, facts)} {text_lines[0]}"
+            )
             lines.extend(" " * (len(span) + 1) + line for line in text_lines[1:])
     return "\n".join(lines) + "\n"
 
@@ -352,13 +379,13 @@ def format_threads(threads: Sequence[Thread], facts_by_version: Mapping[int, Med
     for thread in threads:
         comment = thread.comment
         span = _time_span(comment, facts_by_version[thread.version])
-        tag = comment.kind.capitalize()
-        if comment.target is not None:
+        tag = "Ask" if comment.ask is not None else comment.kind.capitalize()
+        if comment.ask is None and comment.target is not None:
             tag += ": " + _target_text(comment, facts_by_version[thread.version],
                                        (layers_by_version or {}).get(thread.version))
         prefix = f"v{thread.version} {span} "
         text_lines = comment.text.split("\n")
-        lines.append(f"{prefix}[{tag}]{_request_text(comment)}"
+        lines.append(f"{prefix}[{tag}]{_request_text(comment)}{_ask_text(comment)}"
                      f"{_pin_text(comment, facts_by_version[thread.version])} {text_lines[0]}")
         lines.extend(" " * len(prefix) + line for line in text_lines[1:])
         if thread.reply is None:

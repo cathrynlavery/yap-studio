@@ -13,6 +13,7 @@ import {
   defaultCompareVersion, mapStatusMessage, threadStateLabel, versionUrl,
   replyEvidence, replyHeading, replyMomentText, keepCheckText, changeText,
   doneText, draftNotesText, roundStatusText, sendStateLabel, reviewPollInterval, projectTitle, homeUrl, phoneLinkLabel, sendNextText, storyCutStep,
+  awaitingAnswer, noteOpen, noteSendable, askAnswerText,
   questionsForComment, questionAnswerBody,
   spellingAvailable, spellingRequest, requestText, editedRequest,
   wordsInRange, cutWordsText, cutState, cutBody, rangeLengthText,
@@ -83,6 +84,7 @@ const el = {
   mapStatus: $('map-status'), mapCandidates: $('map-candidates'),
   earlierThreads: $('earlier-threads'), threadList: $('thread-list'),
   sendBar: $('send-bar'), draftCount: $('draft-count'), sendNotes: $('send-notes'),
+  sendBlocked: $('send-blocked'),
   roundList: $('round-list'), homeLink: $('home-link'), sendNext: $('send-next'),
   versionNote: $('version-note'),
   removed: $('removed-section'), removedCount: $('removed-count'),
@@ -143,6 +145,7 @@ let reviewListToken = null;
 let offlineKit = null;
 let outbox = null;
 let pendingNotes = [];
+let pendingAnswers = new Map();
 let flushOutbox = null;
 const NEXT_VIDEO_DELAY_MS = 1500;
 const MEDIA_METADATA_DEADLINE_MS = 10000;
@@ -171,6 +174,9 @@ let tasteDecidedOpen = false;
 const voiceFixSaving = new Set();
 const voiceFixErrors = new Map();
 let voiceFixRendered = null;
+const askSaving = new Set();
+const askClipSides = new Map();
+const askConflicts = new Map();
 let removed = {available: false, ranges: []};
 const restorePending = new Set();
 let refreshStatusError = false;
@@ -189,7 +195,15 @@ const draftKey = `yap-review-draft:${location.pathname}`;
 let showDone = false;
 const emptyText = el.empty.textContent;
 const coverEmptyText = 'Tap the cover to pin a note to a spot, or press Comment for a general note.';
-const openComments = () => (review?.comments ?? []).filter((item) => !item.done);
+const askConflictFor = (comment) => {
+  if (!comment?.ask) return null;
+  const queued = pendingAnswers.get(comment.id);
+  if (queued?.conflict) return queued;
+  return askConflicts.get(comment.id) ?? null;
+};
+const hasAskConflict = () => (review?.comments ?? []).some((comment) => Boolean(askConflictFor(comment)));
+const isOpenComment = (comment) => noteOpen(comment) || Boolean(askConflictFor(comment));
+const openComments = () => (review?.comments ?? []).filter(isOpenComment);
 const mediaChangedMessage = () => `This ${review?.cover ? 'cover' : 'video'} changed after the page opened. Ask ${agentName()} to open the review again to see the new one.`;
 
 function showStatus(message) {
@@ -238,12 +252,15 @@ async function request(path, options) {
   if (reconnecting && !path.startsWith('api/review')) void refreshReview();
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let payload = null;
     try {
-      const payload = await response.json();
+      payload = await response.json();
       message = payload.error?.message || message;
     } catch { /* Keep the HTTP status when the body is unavailable. */ }
     const error = new Error(message);
     error.status = response.status;
+    if (payload?.error?.code) error.code = payload.error.code;
+    if (payload?.comment) error.comment = payload.comment;
     throw error;
   }
   try {
@@ -278,6 +295,7 @@ function setOffline(value) {
     renderSendBar();
     updateTasteControls();
     updateVoiceFixControls();
+    updateAskControls();
   }
   schedulePoll();
 }
@@ -642,7 +660,8 @@ function seekComment(comment) {
   selectedId = comment.id;
   if (review?.cover) {
     renderComments();
-    el.list.querySelector?.(`[data-comment-id="${comment.id}"]`)?.scrollIntoView?.({block: 'nearest'});
+    const list = isOpenComment(comment) ? el.list : el.doneList;
+    list.querySelector?.(`[data-comment-id="${comment.id}"]`)?.scrollIntoView?.({block: 'nearest'});
     return;
   }
   if (fps && comment.start_frame !== null) seekFrame(comment.pin?.frame ?? comment.start_frame);
@@ -710,11 +729,13 @@ function renderPin() {
           const centre = pinPoint(rect, comment.pin);
           const marker = makeButton(
             String(number),
-            `cover-pin-marker${selectedId === comment.id ? ' selected' : ''}`,
+            `cover-pin-marker${comment.ask ? ' ask' : ''}${selectedId === comment.id ? ' selected' : ''}`,
             () => seekComment(comment),
           );
           marker.dataset.commentId = comment.id;
-          marker.setAttribute('aria-label', `Note ${number} pin`);
+          marker.setAttribute('aria-label', comment.ask
+            ? `Question ${number} from ${agentName()} pin`
+            : `Note ${number} pin`);
           marker.setAttribute('aria-pressed', String(selectedId === comment.id));
           marker.style.setProperty('--pin-left', `${centre.left - wrap.left}px`);
           marker.style.setProperty('--pin-top', `${centre.top - wrap.top}px`);
@@ -1232,10 +1253,12 @@ async function requestFinal() {
 async function selectVersion(number) {
   if (offline || number === selectedVersion || switchingVersion || openingReplyEvidence
     || composeBusy || roundBusy || releaseBusy
-    || answerBusy || tasteSaving.size > 0 || voiceFixSaving.size > 0 || editState?.busy) return;
+    || answerBusy || tasteSaving.size > 0 || voiceFixSaving.size > 0 || askSaving.size > 0
+    || editState?.busy) return;
   switchingVersion = true;
   renderPin();
   updateReplyEvidenceButtons();
+  updateAskControls();
   replyEvidenceTime = null;
   mapGeneration += 1;
   el.video.pause();
@@ -1253,6 +1276,7 @@ async function selectVersion(number) {
     renderSendBar();
     updateTasteControls();
     updateVoiceFixControls();
+    updateAskControls();
   }
 }
 
@@ -2087,7 +2111,7 @@ async function saveAnswer(question, answer, option, card, errorNode, key) {
 function unsentFixCount() {
   const sent = new Set((review?.decision?.notes_sent?.comments ?? [])
     .map((item) => `${item.id} ${item.revision}`));
-  return openComments().filter((item) => item.kind === 'fix'
+  return (review?.comments ?? []).filter((item) => noteSendable(item) && item.kind === 'fix'
     && !sent.has(`${item.id} ${item.updated_at}`)).length;
 }
 
@@ -2353,11 +2377,17 @@ function renderSendBar() {
   el.sendBar.hidden = !series?.project;
   if (!series?.project) return;
   el.draftCount.textContent = draftNotesText(review.comments, series.questions);
+  const sendBlocked = hasAskConflict();
   el.sendNotes.disabled = offline || releaseBusy || roundBusy || answerBusy || composeBusy
     || Boolean(editState) || switchingVersion || tasteSaving.size > 0 || voiceFixSaving.size > 0
-    || review.media_changed || (!openComments().some((item) => item.send?.state === 'draft')
+    || askSaving.size > 0 || sendBlocked || review.media_changed
+    || (!(review.comments ?? []).some((item) => noteSendable(item) && item.send?.state === 'draft')
       && !series.questions?.some((item) => item.state === 'answered'))
     || series.rounds.some((item) => item.version === selectedVersion && item.status === 'sending');
+  if (el.sendBlocked) {
+    el.sendBlocked.hidden = !sendBlocked;
+    el.sendBlocked.textContent = sendBlocked ? 'Settle the answer from another device first.' : '';
+  }
   el.roundList.replaceChildren();
   for (const round of series.rounds) {
     const row = document.createElement('div');
@@ -2386,7 +2416,7 @@ function renderSendBar() {
 
 async function submitRound(round = null) {
   if (offline || releaseBusy || roundBusy || answerBusy || composeBusy || editState || switchingVersion
-    || !review?.series?.project) return;
+    || askSaving.size > 0 || (!round && hasAskConflict()) || !review?.series?.project) return;
   roundBusy = true;
   renderSendBar();
   renderVersions();
@@ -2483,10 +2513,16 @@ function renderMarkers() {
     if (comment.end_frame !== null || comment.end_s !== null) continue;
     const time = fps && comment.start_frame !== null
       ? frameMid(comment.start_frame, fps) : comment.start_s;
-    const marker = makeButton('', `marker ${comment.kind}${comment.done ? ' done' : ''}`,
+    const folded = !isOpenComment(comment);
+    const kindClass = comment.ask ? 'ask' : comment.kind;
+    const marker = makeButton('', `marker ${kindClass}${folded ? ' done' : ''}`,
       () => seekComment(comment));
-    marker.setAttribute('aria-label', `${spanText(comment, fps)} ${comment.kind}: ${comment.text}`);
-    marker.title = `${spanText(comment, fps)} · ${comment.kind}`;
+    marker.setAttribute('aria-label', comment.ask
+      ? `${spanText(comment, fps)} Question from ${agentName()}: ${comment.text}`
+      : `${spanText(comment, fps)} ${comment.kind}: ${comment.text}`);
+    marker.title = comment.ask
+      ? `${spanText(comment, fps)} · From ${agentName()}`
+      : `${spanText(comment, fps)} · ${comment.kind}`;
     marker.style.setProperty('--position', `${Math.max(0, Math.min(100, time / length * 100))}%`);
     marker.addEventListener('pointerdown', (event) => event.stopPropagation());
     el.markers.append(marker);
@@ -2504,10 +2540,16 @@ function renderMarkers() {
   el.scrubber.style.setProperty('--lane-height', `${count * 15}px`);
   for (const range of placed) {
     const {comment} = range;
-    const bar = makeButton('', `range-bar ${comment.kind}${comment.done ? ' done' : ''}`,
+    const folded = !isOpenComment(comment);
+    const kindClass = comment.ask ? 'ask' : comment.kind;
+    const bar = makeButton('', `range-bar ${kindClass}${folded ? ' done' : ''}`,
       () => seekComment(comment));
-    bar.setAttribute('aria-label', `${spanText(comment, fps)} ${comment.kind}: ${comment.text}`);
-    bar.title = `${spanText(comment, fps)} · ${comment.kind}`;
+    bar.setAttribute('aria-label', comment.ask
+      ? `${spanText(comment, fps)} Question from ${agentName()}: ${comment.text}`
+      : `${spanText(comment, fps)} ${comment.kind}: ${comment.text}`);
+    bar.title = comment.ask
+      ? `${spanText(comment, fps)} · From ${agentName()}`
+      : `${spanText(comment, fps)} · ${comment.kind}`;
     bar.style.setProperty('--start', `${timelinePercent(range.start)}%`);
     bar.style.setProperty('--end', `${timelinePercent(range.end)}%`);
     bar.style.setProperty('--lane-top', `${range.lane * 15}px`);
@@ -2714,29 +2756,371 @@ function openEdit(comment, row) {
   textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
 
+function askClipUrl(commentId, side) {
+  return versionUrl(
+    `api/ask-clip?comment=${encodeURIComponent(commentId)}&side=${encodeURIComponent(side)}`,
+    selectedVersion,
+    token,
+  );
+}
+
+function askAnswerDisabled(comment) {
+  const sendLocked = ['sending', 'sent'].includes(comment.send?.state);
+  return Boolean(review?.media_changed) || switchingVersion || sendLocked
+    || notesLocked() || askSaving.has(comment.id);
+}
+
+function updateAskControls() {
+  if (!review) return;
+  const byId = new Map((review.comments ?? []).map((item) => [item.id, item]));
+  for (const row of [...(el.list.querySelectorAll?.('.comment.ask') ?? []),
+    ...(el.doneList.querySelectorAll?.('.comment.ask') ?? [])]) {
+    const comment = byId.get(row.dataset.commentId);
+    if (!comment?.ask) continue;
+    const disabled = askAnswerDisabled(comment);
+    for (const button of row.querySelectorAll?.('.question-options button, .ask-change, .ask-conflict-use') ?? []) {
+      button.disabled = disabled;
+    }
+    for (const button of row.querySelectorAll?.('.ask-conflict-keep') ?? []) {
+      button.disabled = askSaving.has(comment.id);
+    }
+  }
+}
+
+function commentUrl(id) {
+  return new URL(versionUrl(`api/comments/${encodeURIComponent(id)}`, selectedVersion), location.href).href;
+}
+
+function applyAskConflict(commentId, body, error) {
+  if (review && error.comment && error.comment.id === commentId) {
+    const index = review.comments.findIndex((item) => item.id === commentId);
+    if (index !== -1) {
+      const existing = review.comments[index];
+      review.comments[index] = existing.send && !error.comment.send
+        ? {...error.comment, send: existing.send}
+        : error.comment;
+    }
+  }
+  askConflicts.set(commentId, {
+    body,
+    error: errorMessage(error),
+    conflict: true,
+  });
+  renderMarkers();
+  renderComments();
+  renderSendBar();
+}
+
+async function removeAskConflictItems(commentId) {
+  askConflicts.delete(commentId);
+  if (!outbox) return;
+  const url = commentUrl(commentId);
+  const existing = await outbox.all().catch(() => []);
+  for (const entry of existing) {
+    if (entry.conflict && entry.answer_for === commentId
+      && entry.url === url && entry.token === token) {
+      await outbox.remove(entry.id).catch(() => {});
+    }
+  }
+}
+
+async function clearAskConflict(commentId) {
+  if (!review || askSaving.has(commentId)) return;
+  askSaving.add(commentId);
+  updateAskControls();
+  renderSendBar();
+  try {
+    await removeAskConflictItems(commentId);
+    if (outbox) await loadPendingNotes();
+    else {
+      renderMarkers();
+      renderComments();
+    }
+  } finally {
+    askSaving.delete(commentId);
+    updateAskControls();
+    renderSendBar();
+  }
+}
+
+function newAskRequestId() {
+  return offlineKit?.newClientId?.()
+    ?? Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function answerAsk(comment, choice, {clearConflicts = false} = {}) {
+  if (!review || !comment?.ask || askAnswerDisabled(comment)) return;
+  const path = versionUrl(`api/comments/${encodeURIComponent(comment.id)}`, selectedVersion);
+  askSaving.add(comment.id);
+  updateAskControls();
+  renderSendBar();
+  try {
+    if (clearConflicts) await removeAskConflictItems(comment.id);
+    const fresh = review.comments.find((item) => item.id === comment.id) ?? comment;
+    const loadedRev = Number.isInteger(fresh?.ask?.rev) && fresh.ask.rev >= 0 ? fresh.ask.rev : 0;
+    const answer = choice === null ? null : {choice, by: review.reviewer || 'Reviewer'};
+    if (!outbox) {
+      const body = {answer, base: loadedRev, request_id: newAskRequestId()};
+      try {
+        await api(path, {method: 'PATCH', body});
+      } catch (error) {
+        if (error?.status === 409 && error?.code === 'answer_conflict') {
+          applyAskConflict(fresh.id, body, error);
+          return;
+        }
+        throw error;
+      }
+      askConflicts.delete(fresh.id);
+      await loadReview();
+      return;
+    }
+    const url = commentUrl(fresh.id);
+    const existing = await outbox.all().catch(() => []);
+    const waitingForAsk = existing
+      .filter((entry) => !entry.error && entry.answer_for === fresh.id
+        && entry.url === url && entry.token === token)
+      .sort((a, b) => a.created - b.created);
+    const lastWaiting = waitingForAsk.at(-1);
+    const base = Number.isInteger(lastWaiting?.body?.base) && lastWaiting.body.base >= 0
+      ? lastWaiting.body.base + 1
+      : loadedRev;
+    const id = offlineKit.newClientId();
+    const body = {answer, base, request_id: id};
+    const maxCreated = existing.reduce((max, entry) => Math.max(max, Number(entry.created) || 0), 0);
+    const item = {id, method: 'PATCH', url, token, answer_for: fresh.id,
+      body, created: Math.max(Date.now(), maxCreated + 1), error: null};
+    const kept = await outbox.put(item).then(() => true, () => false);
+    if (!kept) {
+      if (!offline) {
+        try {
+          await api(path, {method: 'PATCH', body});
+        } catch (error) {
+          if (error?.status === 409 && error?.code === 'answer_conflict') {
+            applyAskConflict(fresh.id, body, error);
+            return;
+          }
+          throw error;
+        }
+        askConflicts.delete(fresh.id);
+        await loadReview();
+        return;
+      }
+      throw new Error('This device has no room to keep the answer offline. Try again when connected.');
+    }
+    if (offline) {
+      await loadPendingNotes();
+      showToast('Answer saved on this device. It syncs when the review server is back.');
+      return;
+    }
+    if (flushOutbox) {
+      // keepSyncing returns an already-running sync, so flush again if this item still waits.
+      await flushOutbox();
+      const stillQueued = (await outbox.all().catch(() => [])).find((entry) => entry.id === id);
+      if (stillQueued && !stillQueued.error && !offline) await flushOutbox();
+    }
+    const remaining = (await outbox.all().catch(() => [])).find((entry) => entry.id === id);
+    await loadPendingNotes();
+    if (remaining && !remaining.error) {
+      showToast('Answer saved on this device. It syncs when the review server is back.');
+      return;
+    }
+    await loadReview();
+  } catch (error) {
+    showStatus(errorMessage(error));
+  } finally {
+    askSaving.delete(comment.id);
+    updateAskControls();
+    renderSendBar();
+  }
+}
+
+function buildAskRow(row, comment, top) {
+  const {done, ask} = comment;
+  const answered = Boolean(ask.answer);
+  const sendLocked = ['sending', 'sent'].includes(comment.send?.state);
+  const disabled = askAnswerDisabled(comment);
+  const pendingAnswer = pendingAnswers.get(comment.id) ?? null;
+  const conflict = askConflictFor(comment);
+
+  const card = document.createElement('section');
+  card.className = 'question-card';
+  card.setAttribute('aria-label', `Question from ${agentName()}`);
+  const from = document.createElement('strong');
+  from.className = 'ask-from';
+  from.textContent = `From ${agentName()}`;
+  const question = document.createElement('p');
+  question.className = 'comment-text ask-question';
+  question.textContent = comment.text;
+  card.append(from, question);
+
+  const sides = [['before', 'Before'], ['after', 'After']].filter(([side]) => Boolean(ask[side]));
+  if (sides.length) {
+    const clipBox = document.createElement('div');
+    clipBox.className = 'ask-clip';
+    const stored = askClipSides.get(comment.id);
+    let activeSide = sides.some(([side]) => side === stored) ? stored : sides[0][0];
+    askClipSides.set(comment.id, activeSide);
+    const clipVideo = document.createElement('video');
+    clipVideo.className = 'ask-clip-video';
+    clipVideo.controls = true;
+    clipVideo.playsInline = true;
+    clipVideo.setAttribute('playsinline', '');
+    clipVideo.preload = 'auto';
+    const toggle = document.createElement('div');
+    toggle.className = 'ask-clip-toggle';
+    toggle.setAttribute('role', 'group');
+    toggle.setAttribute('aria-label', 'Compare clip');
+    const sideButtons = [];
+    const setSide = (side) => {
+      activeSide = side;
+      askClipSides.set(comment.id, side);
+      clipVideo.pause?.();
+      clipVideo.src = askClipUrl(comment.id, side);
+      clipVideo.setAttribute('aria-label', `${side === 'before' ? 'Before' : 'After'} clip`);
+      for (const [key, button] of sideButtons) {
+        button.setAttribute('aria-pressed', String(key === side));
+      }
+    };
+    for (const [side, labelText] of sides) {
+      const button = makeButton(labelText, '', () => {
+        if (activeSide !== side) setSide(side);
+      });
+      button.dataset.side = side;
+      button.setAttribute('aria-pressed', String(side === activeSide));
+      sideButtons.push([side, button]);
+      toggle.append(button);
+    }
+    clipVideo.src = askClipUrl(comment.id, activeSide);
+    clipVideo.setAttribute('aria-label', `${activeSide === 'before' ? 'Before' : 'After'} clip`);
+    clipVideo.addEventListener('click', (event) => event.stopPropagation());
+    clipVideo.addEventListener('play', () => {
+      if (!review?.cover && !el.video.paused) el.video.pause();
+    });
+    clipBox.append(toggle, clipVideo);
+    card.append(clipBox);
+  }
+
+  if (conflict) {
+    const conflictLine = document.createElement('p');
+    conflictLine.className = 'send-state failed ask-conflict';
+    conflictLine.textContent = `${conflict.error} Change it?`;
+    card.append(conflictLine);
+    const conflictActions = document.createElement('div');
+    conflictActions.className = 'ask-answer-actions ask-conflict-actions';
+    const myChoice = conflict.body?.answer?.choice ?? null;
+    const useLabel = myChoice === null ? 'Clear answer' : `Change to: ${myChoice}`;
+    const useMine = makeButton(useLabel, 'ask-conflict-use',
+      () => answerAsk(comment, myChoice, {clearConflicts: true}));
+    useMine.disabled = disabled;
+    const keepTheirs = makeButton('Keep theirs', 'ask-conflict-keep',
+      () => clearAskConflict(comment.id));
+    keepTheirs.disabled = askSaving.has(comment.id);
+    conflictActions.append(useMine, keepTheirs);
+    card.append(conflictActions);
+  } else if (answered) {
+    const answerLine = document.createElement('p');
+    answerLine.className = 'ask-answer';
+    answerLine.textContent = askAnswerText(ask);
+    card.append(answerLine);
+    if (!sendLocked) {
+      const answerActions = document.createElement('div');
+      answerActions.className = 'ask-answer-actions';
+      const change = makeButton('Change answer', 'ask-change', () => answerAsk(comment, null));
+      change.disabled = disabled;
+      answerActions.append(change);
+      card.append(answerActions);
+    }
+  } else {
+    const choices = document.createElement('div');
+    choices.className = 'question-options';
+    for (const option of ask.options) {
+      const button = makeButton(option, '', () => answerAsk(comment, option));
+      button.disabled = disabled;
+      choices.append(button);
+    }
+    card.append(choices);
+  }
+
+  if (pendingAnswer && !conflict) {
+    const pendingLine = document.createElement('p');
+    pendingLine.className = `send-state ${pendingAnswer.error ? 'failed' : 'pending'}`;
+    pendingLine.textContent = pendingAnswer.error
+      ? `Answer not saved: ${pendingAnswer.error}`
+      : pendingAnswer.body?.answer?.choice
+        ? `Answer waiting on this device: ${pendingAnswer.body.answer.choice}`
+        : 'Answer change waiting on this device';
+    card.append(pendingLine);
+    if (pendingAnswer.error) {
+      const pendingActions = document.createElement('div');
+      pendingActions.className = 'ask-answer-actions';
+      pendingActions.append(
+        makeButton('Retry', '', async () => {
+          await outbox.put({...pendingAnswer, error: null});
+          await flushOutbox?.();
+        }),
+        makeButton('Discard', '', async () => {
+          await outbox.remove(pendingAnswer.id);
+          await loadPendingNotes();
+        }),
+      );
+      card.append(pendingActions);
+    }
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'comment-actions';
+  if (!review.cover && (comment.end_frame !== null || comment.end_s !== null)) {
+    const play = makeButton('Play range', '', () => playRange(comment));
+    play.setAttribute('aria-label', 'Play this range');
+    actions.append(play);
+  }
+  actions.append(done ? makeButton('Reopen', '', () => changeComment(comment.id, {done: null}))
+    : makeButton('Done', '', () => changeComment(comment.id,
+      {done: {by: review.reviewer || 'Reviewer'}})));
+
+  row.append(top);
+  if (comment.pin) {
+    const spot = document.createElement('p');
+    spot.className = 'pin-text';
+    spot.textContent = pinText(comment.pin);
+    row.append(spot);
+  }
+  row.append(card);
+  if (done || (answered && comment.send && (!conflict || sendLocked))) {
+    const sendState = document.createElement('p');
+    sendState.className = `send-state ${done ? 'done' : comment.send.state}`;
+    sendState.textContent = done ? doneText(done) : sendStateLabel(comment.send);
+    row.append(sendState);
+  }
+  row.append(actions);
+}
+
 function renderComments() {
   if (!review) return;
   const comments = sortComments(review.comments);
   const editFocus = editState && [editState.textarea, editState.spelling.wrong,
     editState.spelling.right].includes(document.activeElement) ? document.activeElement : null;
   if (editState && !comments.some((comment) => comment.id === editState.id && !comment.done
-    && !['sending', 'sent'].includes(comment.send?.state))) {
+    && !comment.ask && !['sending', 'sent'].includes(comment.send?.state))) {
     editState = null;
     clearSelection();
   }
-  const doneCount = comments.filter((comment) => comment.done).length;
-  el.doneToggle.hidden = doneCount === 0;
-  el.doneToggle.textContent = showDone ? `Hide ${doneCount} done` : `Show ${doneCount} done`;
+  const foldedCount = comments.filter((comment) => !isOpenComment(comment)).length;
+  el.doneToggle.hidden = foldedCount === 0;
+  el.doneToggle.textContent = showDone ? `Hide ${foldedCount} done` : `Show ${foldedCount} done`;
   el.doneToggle.setAttribute('aria-expanded', String(showDone));
-  el.doneList.hidden = !showDone || doneCount === 0;
+  el.doneList.hidden = !showDone || foldedCount === 0;
   el.list.replaceChildren();
   el.doneList.replaceChildren();
   const coverPins = review.cover ? coverPinNumbers(review.comments) : null;
   for (const comment of comments) {
     const {done} = comment;
+    const conflict = Boolean(askConflictFor(comment));
+    const folded = !isOpenComment(comment);
     const locked = ['sending', 'sent'].includes(comment.send?.state) || Boolean(done);
     const row = document.createElement('li');
-    row.className = `comment${done ? ' done' : ''}${selectedId === comment.id ? ' selected' : ''}`;
+    row.className = `comment${comment.ask ? ' ask' : ''}${done ? ' done' : ''}${comment.ask?.answer && !conflict ? ' answered' : ''}${conflict ? ' conflict' : ''}${selectedId === comment.id ? ' selected' : ''}`;
     row.dataset.commentId = comment.id;
     const top = document.createElement('div');
     top.className = 'comment-top';
@@ -2744,14 +3128,26 @@ function renderComments() {
     if (review.cover) {
       const number = coverPins.get(comment.id);
       if (number !== undefined) {
-        lead = makeButton(String(number), 'cover-pin-badge', () => seekComment(comment));
-        lead.setAttribute('aria-label', `Note ${number} pin`);
+        lead = makeButton(String(number), `cover-pin-badge${comment.ask ? ' ask' : ''}`, () => seekComment(comment));
+        lead.setAttribute('aria-label', comment.ask
+          ? `Question ${number} from ${agentName()} pin`
+          : `Note ${number} pin`);
       } else {
-        lead = makeButton(comment.pin ? 'Pinned' : 'General', 'cover-pin-badge general',
+        lead = makeButton(comment.pin ? 'Pinned' : 'General',
+          `cover-pin-badge general${comment.ask ? ' ask' : ''}`,
           () => seekComment(comment));
       }
     } else {
       lead = makeButton(spanText(comment, fps), 'timestamp', () => seekComment(comment));
+    }
+    if (comment.ask) {
+      top.append(lead);
+      buildAskRow(row, comment, top);
+      row.addEventListener('click', (event) => {
+        if (!event.target.closest('button, textarea, input, select, label, video')) seekComment(comment);
+      });
+      (folded ? el.doneList : el.list).append(row);
+      continue;
     }
     const kind = makeButton(comment.kind === 'keep' ? 'Keep' : 'Fix',
       `kind-button ${comment.kind}`,
@@ -2813,9 +3209,9 @@ function renderComments() {
     }
     appendQuestions(row, selectedVersion, comment.id);
     row.addEventListener('click', (event) => {
-      if (!event.target.closest('button, textarea, input, select, label')) seekComment(comment);
+      if (!event.target.closest('button, textarea, input, select, label, video')) seekComment(comment);
     });
-    (done ? el.doneList : el.list).append(row);
+    (folded ? el.doneList : el.list).append(row);
     if (editState?.id === comment.id) mountEdit(row, editState);
   }
   renderPendingNotes();
@@ -2900,6 +3296,8 @@ function renderReview(fresh, preserveStatus = false) {
     editState = null;
     composePin = null;
     pinDrag = null;
+    askClipSides.clear();
+    askConflicts.clear();
     el.pinLayer.hidden = true;
     el.compose.hidden = true;
     el.composeText.value = '';
@@ -3005,6 +3403,7 @@ async function refreshReview() {
   if (approvedVersion !== null) return;
   if ((!offline && document.visibilityState !== 'visible') || composeBusy
     || editState?.busy || answerBusy || tasteSaving.size > 0 || voiceFixSaving.size > 0
+    || askSaving.size > 0
     || refreshPending || switchingVersion
     || tasteWordingFocused() || document.activeElement?.closest('.text-hook-panel')
     || (!offline && document.activeElement?.closest('.question-card'))) return;
@@ -3016,7 +3415,8 @@ async function refreshReview() {
     const fresh = await api(versionUrl('api/review', selectedVersion));
     if (version !== loadVersion || (!reconnecting && document.visibilityState !== 'visible')
       || voiceFixes !== review?.series?.voice_fixes
-      || composeBusy || answerBusy || tasteSaving.size > 0 || voiceFixSaving.size > 0 || editState?.busy
+      || composeBusy || answerBusy || tasteSaving.size > 0 || voiceFixSaving.size > 0
+      || askSaving.size > 0 || editState?.busy
       || tasteWordingFocused() || document.activeElement?.closest('.text-hook-panel')
       || (!offline && document.activeElement?.closest('.question-card'))) return;
     if (refreshStatusError) showStatus('');
@@ -3149,13 +3549,37 @@ async function postNote(fields) {
 async function loadPendingNotes() {
   if (!outbox) return;
   const url = review ? notesUrl() : null;
+  const nextNotes = [];
+  const nextAnswers = new Map();
   try {
-    pendingNotes = (await outbox.all()).filter((item) => item.url === url && item.token === token)
-      .sort((a, b) => a.created - b.created);
+    const items = (await outbox.all()).sort((a, b) => a.created - b.created);
+    for (const item of items) {
+      if (item.token !== token) continue;
+      if (item.answer_for) {
+        if (review && item.url === commentUrl(item.answer_for)) {
+          nextAnswers.set(item.answer_for, item);
+        }
+      } else if ((item.method ?? 'POST') === 'POST' && item.url === url) {
+        nextNotes.push(item);
+      }
+    }
   } catch {
-    pendingNotes = [];
+    nextNotes.length = 0;
+    nextAnswers.clear();
   }
-  renderPendingNotes();
+  const answersChanged = nextAnswers.size !== pendingAnswers.size
+    || [...nextAnswers.entries()].some(([id, item]) => {
+      const prev = pendingAnswers.get(id);
+      return !prev || prev.id !== item.id || prev.error !== item.error
+        || Boolean(prev.conflict) !== Boolean(item.conflict);
+    });
+  pendingNotes = nextNotes;
+  pendingAnswers = nextAnswers;
+  if (answersChanged && review) {
+    renderMarkers();
+    renderComments();
+    renderSendBar();
+  } else renderPendingNotes();
 }
 
 function renderOpenCount() {
@@ -3224,9 +3648,14 @@ async function setupOffline() {
   el.offlineQueue.hidden = false;
   el.newComment.disabled = notesLocked() || !review || Boolean(review?.media_changed);
   updateComposeSubmit();
+  updateAskControls();
   flushOutbox = offlineKit.keepSyncing(outbox, async (result) => {
+    const prevConflicts = new Set([...pendingAnswers.values()]
+      .filter((item) => item.conflict).map((item) => item.id));
     await loadPendingNotes();
-    if (result.sent > 0) await loadReview().catch(() => {});
+    const newConflict = [...pendingAnswers.values()]
+      .some((item) => item.conflict && !prevConflicts.has(item.id));
+    if (result.sent > 0 || newConflict) await loadReview().catch(() => {});
   });
   await offlineKit.refreshWorker().catch(() => false);
   // The address changes when a version is chosen, so read it when it is needed.
@@ -3412,7 +3841,7 @@ function handleKey(event) {
   if (event.altKey) return;
   if (event.code === 'Space') {
     if (event.target instanceof Element
-      && event.target.closest('button, a, [role="button"]')) return;
+      && event.target.closest('button, a, [role="button"], .ask-clip')) return;
     event.preventDefault();
     togglePlayback();
   } else if (event.code === 'KeyC') {

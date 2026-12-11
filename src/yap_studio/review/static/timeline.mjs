@@ -345,9 +345,31 @@ export function doneText(done) {
   return `Done by ${done.by}${done.note ? `: ${done.note}` : ''}`;
 }
 
-/** Describe the number of saved drafts ready for a new round; a done note is not a draft. */
+/** Return whether a comment is an open agent ask still waiting for an answer. */
+export function awaitingAnswer(comment) {
+  return Boolean(comment?.ask) && !comment.done && !comment.ask.answer;
+}
+
+/** Return whether a note or ask still needs the reviewer's attention. */
+export function noteOpen(comment) {
+  return !comment?.done && !comment?.ask?.answer;
+}
+
+/** Return whether a note or answered ask can be sent to the agent. */
+export function noteSendable(comment) {
+  return !comment?.done && !awaitingAnswer(comment);
+}
+
+/** Say which option answered an ask and who picked it. */
+export function askAnswerText(ask) {
+  const answer = ask?.answer;
+  if (!answer) return '';
+  return `Answered: ${answer.choice}${answer.by ? ` · ${answer.by}` : ''}`;
+}
+
+/** Describe the number of saved drafts ready for a new round; done notes and unanswered asks are not drafts. */
 export function draftNotesText(comments, questions = []) {
-  const count = comments.filter((item) => !item.done
+  const count = comments.filter((item) => noteSendable(item)
     && (item.send?.state ?? 'draft') === 'draft').length;
   const answers = questions.filter((item) => item.state === 'answered').length;
   return `${count} draft ${count === 1 ? 'note' : 'notes'}${answers ? `, ${answers} ${answers === 1 ? 'answer' : 'answers'}` : ''}`;
@@ -597,7 +619,7 @@ export function storyCutStep(series, selected, home) {
 export function coverPinNumbers(comments) {
   const numbers = new Map();
   let next = 1;
-  for (const comment of sortComments((comments ?? []).filter((item) => !item.done))) {
+  for (const comment of sortComments((comments ?? []).filter(noteOpen))) {
     if (comment.pin) numbers.set(comment.id, next++);
   }
   return numbers;

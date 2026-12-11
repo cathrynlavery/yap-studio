@@ -87,6 +87,7 @@ a new request; the seed stays fixed per fix.
 ## Procedure
 
 Reviews use `--detach` and the phone link exactly as in edit-video.
+Review asks work as in edit-video.
 
 1. Media in.
    - Use only this video's B-roll sources: `yap-studio video-type show --json` before DIR exists,

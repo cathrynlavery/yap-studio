@@ -64,9 +64,12 @@ from yap_studio.review.export import (
 from yap_studio.review.findings import findings_for_media
 from yap_studio.review.media import KnownMedia, ReviewMedia, file_identity
 from yap_studio.review.model import (
+    awaiting_answer,
     conform_comment,
     frame_at,
     frame_start,
+    normalize_ask_request_id,
+    normalize_ask_rev,
     normalize_input,
     sorted_comments,
 )
@@ -75,6 +78,7 @@ from yap_studio.review.rounds import comment_states
 from yap_studio.review.send import send_round
 from yap_studio.review.series import thread_to_dict
 from yap_studio.review.store import (
+    AnswerConflictError,
     ReviewStore,
     RoundConflictError,
     UnknownCommentError,
@@ -777,7 +781,8 @@ class ReviewServer:
                     record_cover_decision(
                         media_path=self._selected.media.path, media_sha256=self._selected.sha256,
                         decision=decision,
-                        comments=(review.store.comments(self._selected.sha256)
+                        comments=([item for item in review.store.comments(self._selected.sha256)
+                                   if not awaiting_answer(item)]
                                   if decision == "notes" else ()),
                         video=getattr(self._video, "cover_for", None),
                     )
@@ -1353,6 +1358,55 @@ class ReviewServer:
                         review._thumbnails[video.sha256] = result.stdout
                     self._bytes(200, review._thumbnails[video.sha256], "image/jpeg")
 
+            def _stream_file(
+                self,
+                stream,
+                content_type: str,
+                *,
+                extra: dict[str, str] | None = None,
+                changed: Callable[[], bool] | None = None,
+            ) -> None:
+                size = os.fstat(stream.fileno()).st_size
+                requested = self.headers.get("Range")
+                start, end = 0, size - 1
+                if requested is not None:
+                    match = _RANGE.fullmatch(requested)
+                    if match is None or (not match.group(1) and not match.group(2)):
+                        self._range_error(size)
+                        return
+                    first, last = match.groups()
+                    if first:
+                        start = int(first)
+                        end = min(int(last), size - 1) if last else size - 1
+                    else:
+                        count = int(last)
+                        start = max(0, size - count)
+                    if start >= size or end < start or (not first and int(last) == 0):
+                        self._range_error(size)
+                        return
+                length = end - start + 1
+                headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
+                headers.update(extra or {})
+                if requested is not None:
+                    headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+                self._headers(206 if requested is not None else 200, content_type, length, headers)
+                if self.command == "HEAD":
+                    return
+                try:
+                    stream.seek(start)
+                    remaining = length
+                    while remaining:
+                        chunk = stream.read(min(remaining, 256 * 1024))
+                        if changed is not None and changed():
+                            self.close_connection = True
+                            return
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                except OSError:
+                    self.close_connection = True
+
             def _media(self, attachment: dict[str, str] | None = None) -> None:
                 try:
                     stream = self._selected.media.path.open("rb")
@@ -1360,53 +1414,38 @@ class ReviewServer:
                     self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
                     return
                 with stream:
-                    stat = os.fstat(stream.fileno())
                     if self._selected._media_changed(stream):
                         self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
                         return
-                    size = stat.st_size
-                    requested = self.headers.get("Range")
-                    start, end = 0, size - 1
-                    if requested is not None:
-                        match = _RANGE.fullmatch(requested)
-                        if match is None or (not match.group(1) and not match.group(2)):
-                            self._range_error(size)
-                            return
-                        first, last = match.groups()
-                        if first:
-                            start = int(first)
-                            end = min(int(last), size - 1) if last else size - 1
-                        else:
-                            count = int(last)
-                            start = max(0, size - count)
-                        if start >= size or end < start or (not first and int(last) == 0):
-                            self._range_error(size)
-                            return
-                    length = end - start + 1
-                    extra = {"Accept-Ranges": "bytes", "Cache-Control": "no-cache"}
-                    extra.update(attachment or {})
-                    if requested is not None:
-                        extra["Content-Range"] = f"bytes {start}-{end}/{size}"
                     kind = _MEDIA_TYPES.get(
                         self._selected.media.path.suffix.lower(), "application/octet-stream"
                     )
-                    self._headers(206 if requested is not None else 200, kind, length, extra)
-                    if self.command == "HEAD":
+                    self._stream_file(
+                        stream,
+                        kind,
+                        extra=attachment,
+                        changed=lambda: self._selected._media_changed(stream),
+                    )
+
+            def _ask_clip(self, query: dict[str, list[str]]) -> None:
+                comments = query.get("comment", [])
+                sides = query.get("side", [])
+                if len(comments) != 1 or not comments[0]:
+                    raise ValidationError("comment", "must name a comment id")
+                if len(sides) != 1 or sides[0] not in {"before", "after"}:
+                    raise ValidationError("side", "must be 'before' or 'after'")
+                try:
+                    clip = review.store.ask_clip(self._selected.sha256, comments[0], sides[0])
+                    stream = clip.open("rb")
+                except (UnknownCommentError, FileNotFoundError, OSError):
+                    self._error(404, "not_found", "ask clip not found")
+                    return
+                with stream:
+                    if self._selected._media_changed():
+                        self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
                         return
-                    try:
-                        stream.seek(start)
-                        remaining = length
-                        while remaining:
-                            chunk = stream.read(min(remaining, 256 * 1024))
-                            if self._selected._media_changed(stream):
-                                self.close_connection = True
-                                return
-                            if not chunk:
-                                break
-                            self.wfile.write(chunk)
-                            remaining -= len(chunk)
-                    except OSError:
-                        self.close_connection = True
+                    kind = _MEDIA_TYPES.get(clip.suffix.lower(), "application/octet-stream")
+                    self._stream_file(stream, kind, changed=self._selected._media_changed)
 
             def _range_error(self, size: int) -> None:
                 self._error(
@@ -1501,7 +1540,8 @@ class ReviewServer:
                               if item.version == self._version_number]
                     states = comment_states(comments, rounds)
                     drafts = [item for item in comments
-                              if states[item.id]["state"] == "draft" and item.done is None]
+                              if states[item.id]["state"] == "draft" and item.done is None
+                              and not awaiting_answer(item)]
                     answers = [{"batch": item["batch"], "comment": {
                         "version": item["comment_version"], "id": item["comment"]["id"],
                     }} for item in self._questions() if item["state"] == "answered"]
@@ -1763,7 +1803,8 @@ class ReviewServer:
                     return
                 match = _COMMENT_PATH.fullmatch(path)
                 retry = _RETRY_PATH.fullmatch(path)
-                if path in {"/media", "/voice-fix-audio", "/api/download", "/api/download/report"}:
+                if path in {"/media", "/voice-fix-audio", "/api/ask-clip", "/api/download",
+                            "/api/download/report"}:
                     allowed = {"GET", "HEAD"}
                 elif path in {"/api/approve", "/api/scrap"}:
                     allowed = {"POST", "DELETE"}
@@ -1812,8 +1853,8 @@ class ReviewServer:
                     return
                 if path in {"/media", "/voice-fix-audio"} or path.startswith("/api/"):
                     self._select_version(path, query)
-                guarded = (path in {"/media", "/voice-fix-audio", "/api/voice-fixes",
-                                    "/api/comments", "/api/rounds",
+                guarded = (path in {"/media", "/voice-fix-audio", "/api/ask-clip",
+                                    "/api/voice-fixes", "/api/comments", "/api/rounds",
                                     "/api/questions/answer", "/api/restore", "/api/cut",
                                     "/api/captions", "/api/caption-fixes", "/api/thumbnail",
                                     "/api/cover-mockup"}
@@ -1832,6 +1873,8 @@ class ReviewServer:
                     self._cover_mockup(query)
                 elif path == "/media":
                     self._media()
+                elif path == "/api/ask-clip":
+                    self._ask_clip(query)
                 elif path == "/voice-fix-audio":
                     self._voice_fix_audio(query)
                 elif path == "/api/review":
@@ -1900,6 +1943,30 @@ class ReviewServer:
                         self._json(200, comment_to_dict(review.store.set_comment_done(
                             self._selected.sha256, comment_id, body["done"])))
                         return
+                    if body is not None and "answer" in body:
+                        if not set(body) <= {"answer", "base", "request_id"}:
+                            raise ValidationError(
+                                "answer",
+                                "must contain only answer, optional base and optional request_id",
+                            )
+                        base = None
+                        if "base" in body:
+                            base = normalize_ask_rev(body["base"], "base")
+                        request_id = None
+                        if "request_id" in body:
+                            if body["request_id"] is None:
+                                raise ValidationError(
+                                    "request_id", "must be 8 to 64 letters, digits, - or _"
+                                )
+                            request_id = normalize_ask_request_id(body["request_id"], "request_id")
+                        self._json(200, comment_to_dict(review.store.answer_ask(
+                            self._selected.sha256,
+                            comment_id,
+                            body["answer"],
+                            base=base,
+                            request_id=request_id,
+                        )))
+                        return
                     note = next((note for note in review.store.comments(self._selected.sha256)
                                  if note.id == comment_id), None)
                     if note is not None and (note.request or {}).get("type") == "caption_fix":
@@ -1955,6 +2022,11 @@ class ReviewServer:
                                    {"error": exc.to_dict()})
                     except CarriedQuestionError as exc:
                         self._json(409, {"error": exc.to_dict()})
+                    except AnswerConflictError as exc:
+                        self._json(
+                            409,
+                            {"error": exc.to_dict(), "comment": comment_to_dict(exc.comment)},
+                        )
                     except RoundConflictError as exc:
                         self._json(409, {"error": exc.to_dict()})
                     except home_bridge.ConflictError as exc:

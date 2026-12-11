@@ -88,7 +88,7 @@ function pageFixture() {
     editState: null, answerBusy: false, cutError: '', marked: {start_frame: 33, end_frame: 35},
     completeSelection: () => context.marked,
     switchingVersion: false, loadVersion: 0, voiceFixSaving: new Set(), voiceFixErrors: new Map(),
-    tasteSaving: new Set(), releaseBusy: false, roundBusy: false,
+    tasteSaving: new Set(), askSaving: new Set(), releaseBusy: false, roundBusy: false,
     voiceFixRendered: null, approvedVersion: null, refreshPending: false, refreshStatusError: false,
     document: {visibilityState: 'visible', createElement: (tag) => new Node(tag),
       get activeElement() { return active; }},

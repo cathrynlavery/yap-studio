@@ -41,7 +41,7 @@ from yap_studio.project.model import load_cut_words
 from yap_studio.project.receipts import read_receipt
 from yap_studio.receipt import sha256_file
 from yap_studio.review.export import comment_from_dict
-from yap_studio.review.model import TARGETS, Comment
+from yap_studio.review.model import TARGETS, Comment, awaiting_answer
 
 BATCH_SCHEMA = "yap-studio/feedback@1"
 _BATCH_ID = re.compile(r"b([1-9][0-9]*)\Z")
@@ -422,6 +422,8 @@ def build_batch(
                 items[-1]["pin"] = pins.pin_spot(
                     comment, batch_id=batch_id, version_id=version_id, context=pin_context,
                 )
+            if comment.ask is not None:
+                items[-1]["comment"]["ask"] = copy.deepcopy(comment.ask)
 
         for old_batch in history:
             for item in old_batch["items"]:
@@ -460,6 +462,8 @@ def build_batch(
                 consumed.append((old_batch, clarification))
 
         for comment in comments:
+            if awaiting_answer(comment):
+                continue
             add(comment, base.id if base else None, False,
                 locate(comment, fps=fps, duration_s=duration, words=words, pieces=pieces,
                        layers=layer_windows), own_envelope=envelope,
@@ -475,6 +479,8 @@ def build_batch(
                                     if key not in ("version", "reply", "state")}, legacy=False)
             except (KeyError, TypeError, ValueError, OverflowError) as exc:
                 raise InputError("review export", f"invalid thread: {exc}") from exc
+            if awaiting_answer(comment):
+                continue
             entry = entries[number]
             saved = next((version for version in versions if version.id == entry.get("version_id")
                           and version.media["sha256"] == entry["sha256"]), None)
