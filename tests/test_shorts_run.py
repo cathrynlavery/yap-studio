@@ -10,12 +10,14 @@ import synth
 from test_assemble import refuse_unexpected_matte_work  # noqa: F401
 from test_cli_captions import fake_layers  # noqa: F401
 from test_cut import make_project, time_segment, write_edit, write_json
+from voice_helpers import linked
 
-from yap_studio import ffmpeg, shorts
+from yap_studio import ffmpeg, shorts, voice
 from yap_studio.project.receipts import StageRun, read_receipt
 from yap_studio.project.status import ProjectContext, ingest_inputs
 from yap_studio.stages.cut import cut
 from yap_studio.stages.run import run
+from yap_studio.voice.store import approved_fixes
 
 
 def test_horizontal_parent_make_short_and_run_verified_vertical(
@@ -105,3 +107,72 @@ def test_horizontal_parent_make_short_and_run_verified_vertical(
     assert final_media.is_file()
     info = ffmpeg.probe(final_media)
     assert (info.width, info.height) == (1080, 1920)
+
+
+def test_make_short_carries_approved_voice_fix(
+    tmp_path: Path, fake_voice: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    words = [
+        "Bright", "morning", "starts.",
+        "The", "coal", "flunge", "works!",
+        "Quiet", "garden", "home.",
+    ]
+    source = synth.voiced_source(
+        tmp_path / "source.mov",
+        [(i + 0.2, i + 0.8) for i in range(len(words))],
+        seconds=len(words),
+    )
+    parent = make_project(
+        tmp_path / "parent",
+        [source],
+        word_rows=[[(word, i + 0.2, i + 0.8) for i, word in enumerate(words)]],
+    )
+    data = json.loads((parent / "project.json").read_text(encoding="utf-8"))
+    data["takes"][0]["voiceover"] = True
+    write_json(parent / "project.json", data)
+    write_edit(parent, [time_segment("s1", "t1", 0, len(words))])
+
+    linked(parent, monkeypatch)
+    voice.propose(parent, "t1:4", "t1:5", "cold plunge")
+    voice.make(parent, ["f1"], yes=True, max_credits=20)
+    approved = voice.decide(parent, "f1", "approve", via="review")
+
+    parent_cut = cut(parent)
+    assert parent_cut["status"] == "verified", parent_cut
+
+    monkeypatch.setattr(shorts, "MIN_S", 2.0)
+    monkeypatch.setattr(shorts, "MAX_S", 5.0)
+    proposed = shorts.propose(parent)
+    proposals_path = Path(proposed["proposals"])
+    proposals_doc = json.loads(proposals_path.read_text(encoding="utf-8"))
+    proposals_doc["moments"] = [{
+        "id": "cold-plunge",
+        "from": "s2",
+        "to": "s2",
+        "hook": "The cold plunge works",
+        "reason": "Lands the corrected phrase cleanly in one punchy sentence.",
+        "accepted": True,
+    }]
+    proposals_path.write_text(json.dumps(proposals_doc, indent=2) + "\n", encoding="utf-8")
+
+    made = shorts.make(parent)
+    assert len(made["children"]) == 1
+    child = Path(made["children"][0]["dir"])
+
+    child_fixes_path = child / "voice/fixes.json"
+    assert child_fixes_path.is_file()
+    assert (child / "voice/consent.json").is_file()
+    child_fixes_doc = json.loads(child_fixes_path.read_text(encoding="utf-8"))
+    assert child_fixes_doc["fixes"] == [approved]
+    assert [fix["id"] for fix in approved_fixes(child)] == ["f1"]
+    for row in (approved["patch"], approved["clips"]["before"], approved["clips"]["after"]):
+        assert (child / row["path"]).read_bytes() == (parent / row["path"]).read_bytes()
+
+    child_cut = cut(child)
+    assert child_cut["status"] == "verified", child_cut
+    record = json.loads((child / "cut/receipt.json").read_text(encoding="utf-8"))
+    assert [row["id"] for row in record["voice_fixes"]] == ["f1"]
+    cut_words = json.loads((child / "cut/cut-words.json").read_text(encoding="utf-8"))["words"]
+    assert [row["text"] for row in cut_words if row["id"] in ("t1:4", "t1:5")] == [
+        "cold", "plunge",
+    ]

@@ -42,6 +42,8 @@ from yap_studio.project.status import STAGES, ProjectContext, _stage_state, inge
 from yap_studio.style.loader import resolve_style_data
 from yap_studio.text_hook import fit_text_hook
 from yap_studio.transcript.words import norm_words
+from yap_studio.voice import model as voice_model
+from yap_studio.voice import store as voice_store
 
 MIN_S = 30.0
 MAX_S = 60.0
@@ -591,14 +593,11 @@ def _build_child_segments(
     return segments
 
 
-def _filter_removals(
-    parent_removals_raw: dict[str, Any] | None,
+def _segment_source_ranges(
     child_segments: Sequence[dict[str, Any]],
     source_words_by_take: dict[str, Words],
-) -> list[dict[str, Any]]:
-    """Keep parent applied removals that intersect a child segment's source range."""
-    if parent_removals_raw is None:
-        return []
+) -> dict[str, list[tuple[Fraction, Fraction]]]:
+    """Compute each child segment's nominal source range, grouped by take."""
     ranges: dict[str, list[tuple[Fraction, Fraction]]] = {}
     for raw_seg in child_segments:
         take = raw_seg["take"]
@@ -613,12 +612,21 @@ def _filter_removals(
         hi = nominal_edge(segment, segment.to, words, start=False)
         if hi > lo:
             ranges.setdefault(take, []).append((lo, hi))
+    return ranges
 
+
+def _filter_removals(
+    parent_removals_raw: dict[str, Any] | None,
+    segment_ranges: dict[str, list[tuple[Fraction, Fraction]]],
+) -> list[dict[str, Any]]:
+    """Keep parent applied removals that intersect a child segment's source range."""
+    if parent_removals_raw is None:
+        return []
     kept: list[dict[str, Any]] = []
     for item in parent_removals_raw.get("removals", []):
         if item.get("status") != "applied":
             continue
-        take_ranges = ranges.get(item.get("take", ""))
+        take_ranges = segment_ranges.get(item.get("take", ""))
         if not take_ranges:
             continue
         start = Fraction(str(item["start"]))
@@ -626,6 +634,74 @@ def _filter_removals(
         if any(start < hi and end > lo for lo, hi in take_ranges):
             kept.append(copy.deepcopy(item))
     return kept
+
+
+def _select_voice_fixes(
+    parent_fixes: Sequence[dict[str, Any]],
+    segment_ranges: dict[str, list[tuple[Fraction, Fraction]]],
+) -> list[dict[str, Any]]:
+    """Select parent approved voice fixes whose source range intersects a child segment."""
+    selected: list[dict[str, Any]] = []
+    for fix in parent_fixes:
+        take_ranges = segment_ranges.get(fix["take"])
+        if not take_ranges:
+            continue
+        start = Fraction(str(fix["source"]["start_s"]))
+        end = Fraction(str(fix["source"]["end_s"]))
+        if any(start < hi and end > lo for lo, hi in take_ranges):
+            selected.append(copy.deepcopy(fix))
+    return selected
+
+
+def _copy_voice_fixes(
+    root: Path,
+    child_dir: Path,
+    selected_fixes: Sequence[dict[str, Any]],
+    parent_consent: dict[str, Any] | None,
+    quoted: str,
+) -> None:
+    """Carry selected approved voice fixes, audio files, and consent into a child project."""
+    for fix in selected_fixes:
+        for row in (fix["patch"], fix["clips"]["before"], fix["clips"]["after"]):
+            # approved_fixes only checks patch; verify clip files before copying too.
+            src = paths.validate_input(voice_model.checked_file(root, row))
+            dst = voice_model.local_path(child_dir, row["path"])
+            paths.validate_output_dir(dst.parent)
+            with paths.atomic_output(dst) as staged:
+                shutil.copyfile(src, staged)
+    with project_lock(child_dir):
+        if parent_consent is not None:
+            voice_model.write(child_dir, "consent", copy.deepcopy(parent_consent))
+        voice_model.write(
+            child_dir,
+            "fixes",
+            {
+                "schema": "yap-studio/voice-fixes@1",
+                "fixes": [copy.deepcopy(fix) for fix in selected_fixes],
+            },
+        )
+    expected_ids = [fix["id"] for fix in selected_fixes]
+    try:
+        actual_ids = [fix["id"] for fix in voice_store.approved_fixes(child_dir)]
+    except voice_model.VoiceError as exc:
+        ids = ", ".join(expected_ids)
+        raise _refusal(
+            f"Carried voice fixes ({ids}) failed verification in the short: {exc.message}",
+            code="shorts_voice_fix",
+            suggested_action=(
+                f"Check voice/fixes.json and voice/consent.json in {quoted} and retry."
+            ),
+        ) from exc
+    if actual_ids != expected_ids:
+        ids = ", ".join(expected_ids)
+        got = ", ".join(actual_ids) if actual_ids else "none"
+        raise _refusal(
+            f"Carried voice fixes ({ids}) did not stay approved in the short (got {got}).",
+            code="shorts_voice_fix",
+            suggested_action=(
+                f"Check voice/fixes.json and voice/consent.json in {quoted} and retry."
+            ),
+        )
 
 
 def _child_ingest_manifest(
@@ -793,6 +869,8 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
         parent_ingest_outputs: dict[str, list[str]] = {}
         parent_manifest: dict[str, Any] | None = None
         parent_removals_raw: dict[str, Any] | None = None
+        parent_voice_fixes: list[dict[str, Any]] = []
+        parent_voice_consent: dict[str, Any] | None = None
         parent_cut_receipt: dict[str, Any] | None = None
         child_style_doc: dict[str, Any] = {}
         style_rel = ""
@@ -890,6 +968,10 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
             if removals_path.is_file():
                 parent_removals_raw = json.loads(paths.validate_input(removals_path).read_bytes())
                 parse_document("removals", parent_removals_raw, filename="removals.json")
+
+            parent_voice_fixes = voice_store.approved_fixes(root)
+            if parent_voice_fixes:
+                parent_voice_consent = voice_model.read(root, "consent", optional=True)
 
             if (root / "cut/receipt.json").is_file():
                 parent_cut_receipt = read_receipt(root / "cut")
@@ -1020,9 +1102,9 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
             child_project_doc["takes"] = child_takes_entries
             parse_document("project", child_project_doc, filename="project.json")
 
-            kept_removals = _filter_removals(
-                parent_removals_raw, child_segments, source_words_by_take
-            )
+            segment_ranges = _segment_source_ranges(child_segments, source_words_by_take)
+            kept_removals = _filter_removals(parent_removals_raw, segment_ranges)
+            selected_voice_fixes = _select_voice_fixes(parent_voice_fixes, segment_ranges)
             removals_doc = (
                 {"schema": "yap-studio/removals@1", "removals": kept_removals}
                 if kept_removals
@@ -1117,6 +1199,14 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
                 paths.atomic_write_text(child_dir / "edit.json", _json_dumps(child_edit_doc))
                 if removals_doc is not None:
                     paths.atomic_write_text(child_dir / "removals.json", _json_dumps(removals_doc))
+                if selected_voice_fixes:
+                    _copy_voice_fixes(
+                        root,
+                        child_dir,
+                        selected_voice_fixes,
+                        parent_voice_consent,
+                        quoted,
+                    )
                 paths.atomic_write_text(
                     child_dir / "plans/text-hook.json", _json_dumps(text_hook_doc)
                 )

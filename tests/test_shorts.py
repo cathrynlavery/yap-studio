@@ -24,6 +24,8 @@ from yap_studio.project.status import (
     ingest_inputs,
 )
 from yap_studio.taste import add_proposals, approve
+from yap_studio.voice import model as voice_model
+from yap_studio.voice import store as voice_store
 
 
 def _make_words(
@@ -1464,3 +1466,260 @@ def test_make_cli_flag_conflicts_and_cleanup_on_failure(
     err = json.loads(capsys.readouterr().err)["error"]
     assert err["code"] == "unsafe_path"
     assert blocker.read_text(encoding="utf-8") == "not a dir"
+
+
+def _add_voice_fixes(
+    root: Path,
+    fixes: list[dict[str, Any]],
+    *,
+    with_consent: bool = True,
+) -> list[dict[str, Any]]:
+    """Write validated voice records, audio files, and refresh the parent cut receipt."""
+    built: list[dict[str, Any]] = []
+    for spec in fixes:
+        fix_id = spec["id"]
+        folder = f"voice/fixes/{fix_id}"
+        file_rows: dict[str, dict[str, Any]] = {}
+        for name in ("patch", "before", "after"):
+            rel = f"{folder}/{name}.wav"
+            payload = f"fake-{fix_id}-{name}".encode()
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+            file_rows[name] = {
+                "path": rel,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        fix: dict[str, Any] = {
+            "id": fix_id,
+            "take": spec["take"],
+            "words": spec["words"],
+            "said": spec["said"],
+            "say": spec["say"],
+            "why": "",
+            "status": "approved",
+            "source": {"start_s": spec["start_s"], "end_s": spec["end_s"]},
+            "picture": {"kind": "voiceover"},
+            "estimate": {
+                "characters": len(spec["say"]),
+                "credits": 0 if spec.get("own") else len(spec["say"]),
+                "model": "own" if spec.get("own") else "eleven_multilingual_v2",
+                "multiplier": 0 if spec.get("own") else 1,
+            },
+            "patch": {
+                **file_rows["patch"],
+                "start_sample": 0,
+                "samples": 4800,
+                "channels": 1,
+                "fade_in_samples": 120,
+                "fade_out_samples": 120,
+                "stretch": 1.0,
+                "gain_db": 0.0,
+            },
+            "clips": {"before": file_rows["before"], "after": file_rows["after"]},
+            "checks": {
+                "status": "pass",
+                "items": [
+                    {"id": "splice.click", "status": "pass", "edges": []},
+                    {
+                        "id": "splice.level",
+                        "status": "pass",
+                        "reference_lufs": -18.0,
+                        "reference_rms_db": -20.0,
+                    },
+                    {"id": "splice.room_tone", "status": "pass", "source_floor_db": -55.0},
+                    {"id": "splice.pace", "status": "pass", "gap_s": 0.0, "stretch": 1.0},
+                    {"id": "splice.heard", "status": "skipped"},
+                ],
+            },
+            "generation": {
+                "request_sha256": "c" * 64,
+                "output_sha256": "d" * 64,
+                "seed": 1,
+                "model": "own" if spec.get("own") else "eleven_multilingual_v2",
+                "at": "2026-01-01T00:00:00Z",
+                "cost": {
+                    "credits": 0 if spec.get("own") else len(spec["say"]),
+                    "source": "own" if spec.get("own") else "estimate",
+                },
+            },
+            "decision": {"action": "approve", "via": "review", "at": "2026-01-01T00:00:00Z"},
+        }
+        if spec.get("own"):
+            donor_take = spec.get("donor_take", spec["take"])
+            fix["from"] = {
+                "kind": "own",
+                "take": donor_take,
+                "words": [f"{donor_take}:0"],
+                "start_s": 0.0,
+                "end_s": 1.0,
+                "text": spec["say"],
+                "take_sha256": "b" * 64,
+            }
+        built.append(fix)
+
+    if with_consent:
+        voice_model.write(
+            root,
+            "consent",
+            {
+                "schema": "yap-studio/voice-consent@1",
+                "status": "given",
+                "statement": voice_model.STATEMENT,
+                "given_by": "Creator",
+                "given_at": "2026-01-01T00:00:00Z",
+                "voice": {
+                    "name": "My voice",
+                    "id_sha256": "a" * 64,
+                    "made": "linked",
+                    "at": "2026-01-01T00:00:00Z",
+                },
+                "samples": [],
+                "withdrawn_at": None,
+            },
+        )
+    voice_model.write(root, "fixes", {"schema": "yap-studio/voice-fixes@1", "fixes": built})
+
+    previous = read_receipt(root / "cut")
+    assert previous is not None
+    with StageRun(root, "cut") as stage_run:
+        for key, digest in cut_inputs(ProjectContext(root)).items():
+            stage_run.record_inputs(key, digest)
+        stage_run.outputs.update({item["path"]: item for item in previous["outputs"]})
+        stage_run.finish()
+    return built
+
+
+def test_make_omits_voice_folder_when_fix_outside_moment(tmp_path: Path) -> None:
+    root = _build_full_parent(tmp_path / "outside_fix", shape="vertical")
+    _add_voice_fixes(
+        root,
+        [{
+            "id": "f1",
+            "take": "t1",
+            "words": ["t1:16", "t1:17"],
+            "said": "Fifth line",
+            "say": "Next line",
+            "start_s": 37.22,
+            "end_s": 41.72,
+        }],
+        with_consent=True,
+    )
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="early-only", from_id="s1", to_id="s4")])
+
+    result = shorts.make(root)
+    child = Path(result["children"][0]["dir"])
+    assert not (child / "voice").exists()
+    assert voice_store.approved_fixes(child) == []
+
+
+def test_make_carries_own_voice_fixes_without_consent_in_parent_order(tmp_path: Path) -> None:
+    root = _build_full_parent(tmp_path / "own_fixes", shape="vertical")
+    built = _add_voice_fixes(
+        root,
+        [
+            {
+                "id": "f1",
+                "take": "t1",
+                "words": ["t1:0", "t1:1"],
+                "said": "First line",
+                "say": "Opening line",
+                "start_s": 0.12,
+                "end_s": 4.62,
+                "own": True,
+                "donor_take": "t2",
+            },
+            {
+                "id": "f2",
+                "take": "t1",
+                "words": ["t1:16", "t1:17"],
+                "said": "Fifth line",
+                "say": "Later line",
+                "start_s": 37.22,
+                "end_s": 41.72,
+                "own": True,
+            },
+            {
+                "id": "f3",
+                "take": "t1",
+                "words": ["t1:12", "t1:13"],
+                "said": "Fourth line",
+                "say": "Final line",
+                "start_s": 28.02,
+                "end_s": 32.52,
+                "own": True,
+            },
+        ],
+        with_consent=False,
+    )
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="opening", from_id="s1", to_id="s4")])
+
+    result = shorts.make(root)
+    child = Path(result["children"][0]["dir"])
+    assert not (child / "voice/consent.json").exists()
+    child_doc = json.loads((child / "voice/fixes.json").read_text(encoding="utf-8"))
+    assert child_doc["fixes"] == [built[0], built[2]]
+    assert [fix["id"] for fix in voice_store.approved_fixes(child)] == ["f1", "f3"]
+    for fix in (built[0], built[2]):
+        for row in (fix["patch"], fix["clips"]["before"], fix["clips"]["after"]):
+            assert (child / row["path"]).read_bytes() == (root / row["path"]).read_bytes()
+    assert not (child / "voice/fixes/f2").exists()
+
+
+def test_make_voice_fix_verify_refusal_cleans_up_and_skips_load_when_existing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _build_full_parent(tmp_path / "verify_fail", shape="vertical")
+    _add_voice_fixes(
+        root,
+        [{
+            "id": "f1",
+            "take": "t1",
+            "words": ["t1:0", "t1:1"],
+            "said": "First line",
+            "say": "Opening line",
+            "start_s": 0.12,
+            "end_s": 4.62,
+        }],
+        with_consent=True,
+    )
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="with-fix", from_id="s1", to_id="s4")])
+
+    real_approved = voice_store.approved_fixes
+
+    def drop_child_fixes(project_dir: Path) -> list[dict[str, Any]]:
+        if Path(project_dir).resolve() != root.resolve():
+            return []
+        return real_approved(project_dir)
+
+    monkeypatch.setattr(voice_store, "approved_fixes", drop_child_fixes)
+    with pytest.raises(YapError) as exc_info:
+        shorts.make(root)
+    assert exc_info.value.code == "shorts_voice_fix"
+    assert "f1" in exc_info.value.message
+    assert exc_info.value.suggested_action
+    assert not (root / "shorts/with-fix").exists()
+
+    # After creating normally, a re-run with no pending moments skips approved_fixes.
+    monkeypatch.setattr(voice_store, "approved_fixes", real_approved)
+    shorts.make(root)
+    assert (root / "shorts/with-fix/voice/fixes.json").is_file()
+
+    called = False
+
+    def fail_if_called(project_dir: Path) -> list[dict[str, Any]]:
+        nonlocal called
+        called = True
+        return real_approved(project_dir)
+
+    monkeypatch.setattr(shorts.voice_store, "approved_fixes", fail_if_called)
+    # _stage_state calls voice_store.projection -> approved_fixes; verify make's own call only
+    # runs when pending_moments is non-empty by pre-checking state before the second call.
+    called = False
+    monkeypatch.setattr(shorts, "_stage_state", lambda *args, **kwargs: {"state": "done"})
+    res = shorts.make(root)
+    assert res["children"][0]["state"] == "exists"
+    assert not called
