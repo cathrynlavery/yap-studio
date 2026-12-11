@@ -16,7 +16,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
-from yap_studio import ffmpeg, paths
+from yap_studio import ffmpeg, paths, receipt
 from yap_studio.canvas import canvas
 from yap_studio.errors import OutputPathError, ValidationError, YapError
 from yap_studio.faces.clearance import head_box
@@ -745,6 +745,38 @@ def _abs_from_parent(root: Path, value: str) -> str:
     return str(candidate.resolve())
 
 
+def _parent_generated_music(root: Path, quoted: str) -> str:
+    """Return the parent's verified cached ElevenLabs track or refuse before creating shorts."""
+    music_receipt = read_receipt(root / "music")
+    elevenlabs = (
+        music_receipt.get("elevenlabs")
+        if music_receipt is not None and music_receipt.get("status") == "verified"
+        else None
+    )
+    request_sha = elevenlabs.get("request_sha256") if isinstance(elevenlabs, dict) else None
+    output_sha = elevenlabs.get("output_sha256") if isinstance(elevenlabs, dict) else None
+    if (
+        isinstance(request_sha, str)
+        and re.fullmatch(r"[0-9a-f]{64}", request_sha)
+        and isinstance(output_sha, str)
+        and re.fullmatch(r"[0-9a-f]{64}", output_sha)
+    ):
+        track = root / ".yap/cache/music" / f"{request_sha}.mp3"
+        if track.is_file():
+            resolved = paths.validate_input(track)
+            if receipt.sha256_file(resolved) == output_sha:
+                return str(resolved)
+    raise _refusal(
+        "The long video's generated music is not finished, so a short would buy a new track.",
+        code="shorts_music_choice",
+        suggested_action=(
+            f"Run yap-studio music {quoted} on the long video first, or set music.mode to "
+            f'"file" or "none" in its project.json, then run '
+            f"yap-studio shorts {quoted} --make again."
+        ),
+    )
+
+
 def _existing_crop_x(child_dir: Path) -> dict[str, float]:
     project_path = child_dir / "project.json"
     if not project_path.is_file():
@@ -879,6 +911,7 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
         source_words_by_take: dict[str, Words] = {}
         probed_sizes: dict[str, tuple[int, int]] = {}
         parent_takes_by_id = {take.id: take for take in parent_project.takes}
+        generated_music_file: str | None = None
 
         if pending_moments:
             edit_path = root / "edit.json"
@@ -976,6 +1009,10 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
             if (root / "cut/receipt.json").is_file():
                 parent_cut_receipt = read_receipt(root / "cut")
 
+            parent_music = parent_raw.get("music")
+            if isinstance(parent_music, dict) and parent_music.get("mode") == "elevenlabs":
+                generated_music_file = _parent_generated_music(root, quoted)
+
             parent_resolved_style = parent_context.render_style()
             assert parent_context._style_path is not None
             base_style_path = parent_context._style_path
@@ -1071,7 +1108,13 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
             if isinstance(creator, str) and creator:
                 child_project_doc["creator"] = _abs_from_parent(root, creator)
             music = child_project_doc.get("music")
-            if isinstance(music, dict) and isinstance(music.get("file"), str) and music["file"]:
+            if generated_music_file is not None and isinstance(music, dict):
+                child_project_doc["music"] = {
+                    **music,
+                    "mode": "file",
+                    "file": generated_music_file,
+                }
+            elif isinstance(music, dict) and isinstance(music.get("file"), str) and music["file"]:
                 child_project_doc["music"] = {
                     **music,
                     "file": _abs_from_parent(root, music["file"]),

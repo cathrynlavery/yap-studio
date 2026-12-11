@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from yap_studio import cli, shorts
+from yap_studio import cli, elevenlabs, shorts
 from yap_studio.errors import OutputPathError, ValidationError, YapError
 from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
 from yap_studio.grade import GradeSpec
@@ -1755,3 +1755,108 @@ def test_make_voice_fix_verify_refusal_cleans_up_and_skips_load_when_existing(
     res = shorts.make(root)
     assert res["children"][0]["state"] == "exists"
     assert not called
+
+
+def _forbid_elevenlabs(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fail(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("ElevenLabs must not be called")
+
+    monkeypatch.setattr(elevenlabs, "generate_music", _fail)
+    monkeypatch.setattr(elevenlabs, "compose_plan", _fail)
+
+
+def test_make_reuses_parent_generated_music(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_elevenlabs(monkeypatch)
+    root = _build_full_parent(
+        tmp_path / "gen_music",
+        shape="vertical",
+        project_extra={
+            "music": {
+                "mode": "elevenlabs",
+                "description": "Warm ambient bed",
+                "loop": True,
+            },
+        },
+    )
+    request_sha = hashlib.sha256(b"music-request").hexdigest()
+    track_bytes = b"synthetic-mp3-bytes"
+    output_sha = hashlib.sha256(track_bytes).hexdigest()
+    cached_track = root / ".yap/cache/music" / f"{request_sha}.mp3"
+    cached_track.parent.mkdir(parents=True, exist_ok=True)
+    cached_track.write_bytes(track_bytes)
+
+    with StageRun(root, "music") as run:
+        run.finish(
+            extra={
+                "mode": "elevenlabs",
+                "elevenlabs": {
+                    "account": "paid",
+                    "model": elevenlabs.MUSIC_MODEL,
+                    "request_sha256": request_sha,
+                    "output_sha256": output_sha,
+                    "reused": False,
+                },
+            },
+            asserts=[
+                {"id": "music.samples", "pass": True},
+                {"id": "music.silent_hold", "pass": True},
+            ],
+        )
+
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="opening-hook")])
+    result = shorts.make(root)
+
+    child = Path(result["children"][0]["dir"])
+    child_doc = json.loads((child / "project.json").read_text(encoding="utf-8"))
+    assert child_doc["music"] == {
+        "mode": "file",
+        "file": str(cached_track.resolve()),
+        "description": "Warm ambient bed",
+        "loop": True,
+    }
+
+
+def test_make_refuses_unfinished_generated_music(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_elevenlabs(monkeypatch)
+    root = _build_full_parent(
+        tmp_path / "unfinished_music",
+        shape="vertical",
+        project_extra={"music": {"mode": "elevenlabs", "description": "Warm ambient bed"}},
+    )
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="opening-hook")])
+
+    with pytest.raises(YapError) as exc_info:
+        shorts.make(root)
+    assert exc_info.value.code == "shorts_music_choice"
+    assert "yap-studio music" in (exc_info.value.suggested_action or "")
+    assert "--make" in (exc_info.value.suggested_action or "")
+    assert not (root / "shorts/opening-hook").exists()
+
+    # A verified receipt whose cached track has a mismatched hash must still refuse.
+    request_sha = hashlib.sha256(b"music-request").hexdigest()
+    cached_track = root / ".yap/cache/music" / f"{request_sha}.mp3"
+    cached_track.parent.mkdir(parents=True, exist_ok=True)
+    cached_track.write_bytes(b"corrupted-mp3-bytes")
+    with StageRun(root, "music") as run:
+        run.finish(
+            extra={
+                "mode": "elevenlabs",
+                "elevenlabs": {
+                    "account": "paid",
+                    "model": elevenlabs.MUSIC_MODEL,
+                    "request_sha256": request_sha,
+                    "output_sha256": "0" * 64,
+                    "reused": False,
+                },
+            },
+        )
+    with pytest.raises(YapError) as exc_info2:
+        shorts.make(root)
+    assert exc_info2.value.code == "shorts_music_choice"
+    assert not (root / "shorts/opening-hook").exists()
