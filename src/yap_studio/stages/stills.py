@@ -21,6 +21,7 @@ from yap_studio import ffmpeg, paths, receipt
 from yap_studio.canvas import Canvas, canvas
 from yap_studio.checks.caption_layout import LayoutRecord
 from yap_studio.checks.safe_area import check_safe_area, is_vertical
+from yap_studio.errors import YapError
 from yap_studio.faces.clearance import (
     DEFAULT_CAPTION_GAP_PX,
     DEFAULT_FACE_CLEARANCE_PX,
@@ -30,7 +31,7 @@ from yap_studio.faces.clearance import (
     gap_px,
 )
 from yap_studio.faces.model import Box, FacesData
-from yap_studio.faces.project import cached_cut_faces
+from yap_studio.faces.project import cached_cut_faces, picture_faces
 from yap_studio.stages.assemble_picture import (
     FPS,
     _Graph,
@@ -900,12 +901,30 @@ def _strictly_overlaps(a: Box, b: Box) -> bool:
     return a.w > 0 and a.h > 0 and b.w > 0 and b.h > 0 and gap_px(a, b) < 0
 
 
+def _mapped_faces(
+    root: Path, retained: Path, timeline: ResolvedTimeline,
+) -> tuple[FacesData | None, str | None]:
+    """Read cached cut faces read-only and map them through the finished picture."""
+    cached = cached_cut_faces(root, retained / "cut/cut.mp4")
+    if cached is None or cached.status != "measured":
+        return None, None
+    try:
+        mapped = picture_faces(root, timeline, cut=cached)
+    except (YapError, OSError, ValueError, KeyError, TypeError) as exc:
+        return None, str(exc) or type(exc).__name__
+    if mapped.status != "measured":
+        return None, mapped.reason
+    return mapped, None
+
+
 def _check_face(
     graphic: _Graphic,
     boxes: Sequence[Box],
     frame: Canvas,
     faces: FacesData | None,
     subject: str,
+    *,
+    faces_reason: str | None = None,
 ) -> dict[str, str]:
     if graphic.kind == "insert":
         return {
@@ -920,10 +939,12 @@ def _check_face(
             "message": f"{subject} is on the behind layer; face check skipped.",
         }
     if faces is None or faces.status != "measured" or not faces.frames:
+        reason = faces_reason or (faces.reason if faces is not None else None)
+        message = f"faces not measured: {reason}" if reason else "faces not measured"
         return {
             "check": "stills.face",
             "status": "skipped",
-            "message": "faces not measured",
+            "message": message,
         }
     check_boxes = list(boxes)
     if (
@@ -1107,7 +1128,7 @@ def make_stills(
             if planned and snapshot.caption_layer is not None
             else None
         )
-        faces = cached_cut_faces(root, retained / "cut/cut.mp4") if planned else None
+        faces, faces_reason = _mapped_faces(root, retained, timeline) if planned else (None, None)
 
         stills: list[dict[str, Any]] = []
         thumbnails: list[np.ndarray] = []
@@ -1152,7 +1173,9 @@ def make_stills(
                         graphic, frame=frame, media_source=media_source,
                         window_media=window_media, subject=subject,
                     ),
-                    _check_face(graphic, boxes, frame, faces, subject),
+                    _check_face(
+                        graphic, boxes, frame, faces, subject, faces_reason=faces_reason,
+                    ),
                 ]
                 status = _still_status(checks)
                 stills.append({

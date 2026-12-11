@@ -710,3 +710,127 @@ def test_assemble_refuses_stills_with_frames(
 
     assert cli.main(["assemble", str(project), "--stills", "--frames", "0-30"]) == 2
     assert "cannot combine --stills with --frames" in capsys.readouterr().err
+
+
+def test_face_check_maps_faces_through_zoom(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_elements(project, graphic(start={"time": 1.6}, hold_s=0.8))
+    captions(project)
+    graphics(project)
+    music(project)
+
+    cut_sha = receipt.sha256_file(project / "cut/cut.mp4")
+    # Raw face sits at y in [1000, 1140]; at card midpoint (frame 60, peak of zoom
+    # [15, 105) with peak_scale=1.10 around y=0), the mapped face shifts to y in [1100, 1254].
+    raw_frame = (FaceBox(Box(480, 1000, 120, 140), 0.95, "detected"),)
+    raw_faces = FacesData(
+        "measured", None,
+        VideoIdentity("cut.mp4", cut_sha, 120, Fraction(30), 1080, 1920),
+        {"name": "fake"}, {"every": 2}, (raw_frame,) * 120, (),
+    )
+    monkeypatch.setattr(stills, "cached_cut_faces", lambda root, cut: raw_faces)
+
+    zoom_el = ResolvedElement(
+        "agent-zoom", "zoom", "agent", 15, 105, "front",
+        {"peak_scale": 1.10, "center": [0.5, 0.0]},
+    )
+    base_snapshot = stage.assembly_snapshot(ProjectContext(project))
+    snapshot = replace(
+        base_snapshot,
+        timeline=replace(
+            base_snapshot.timeline,
+            elements=(*base_snapshot.timeline.elements, zoom_el),
+        ),
+    )
+    card = next(item for item in snapshot.title_layers if item["id"] == "agent-tag")
+    center_x = (1080 - card["width"]) // 2
+
+    # Overlaps raw face (y1=1030 > 1000) but clears the zoomed face (y1=1030 < 1100).
+    clear_after_zoom = {**card, "x": center_x, "y": 1030 - card["height"]}
+    doc_clear = _run_stills(
+        project,
+        snapshot=replace(snapshot, title_layers=[clear_after_zoom]),
+        retained_name="retained-zoom-clear",
+    )
+    assert _check_map(doc_clear["stills"][0])["stills.face"]["status"] == "pass"
+    assert doc_clear["failed"] == 0
+
+    # Clears raw face (y=1180 > 1140) but overlaps the zoomed face (y=1180 < 1254).
+    hit_after_zoom = {**card, "x": center_x, "y": 1180}
+    doc_hit = _run_stills(
+        project,
+        snapshot=replace(snapshot, title_layers=[hit_after_zoom]),
+        retained_name="retained-zoom-hit",
+    )
+    face_hit = _check_map(doc_hit["stills"][0])["stills.face"]
+    assert face_hit["status"] == "fail"
+    assert "covers the face at" in face_hit["message"]
+    assert doc_hit["failed"] == 1
+
+
+def test_face_check_skips_insert_empty_frames_and_mapping_errors(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    set_elements(project, graphic(start={"time": 0.7}, hold_s=0.6))
+    captions(project)
+    graphics(project)
+    music(project)
+
+    cut_sha = receipt.sha256_file(project / "cut/cut.mp4")
+    raw_frame = (FaceBox(Box(480, 800, 120, 140), 0.95, "detected"),)
+    raw_faces = FacesData(
+        "measured", None,
+        VideoIdentity("cut.mp4", cut_sha, 120, Fraction(30), 1080, 1920),
+        {"name": "fake"}, {"every": 2}, (raw_frame,) * 120, (),
+    )
+    monkeypatch.setattr(stills, "cached_cut_faces", lambda root, cut: raw_faces)
+
+    snapshot = stage.assembly_snapshot(ProjectContext(project))
+    card = next(item for item in snapshot.title_layers if item["id"] == "agent-tag")
+    on_raw_face = {**card, "x": (1080 - card["width"]) // 2, "y": 800}
+
+    # Add a full-frame insert covering frames 15..45 onto the timeline so the card's
+    # midpoint (frame 30) lands on a mapped frame with no faces; must not fail.
+    image = overlay_image(project / "insert-cover.png", "color=green:s=1080x1920")
+    insert_el = ResolvedElement(
+        "broll-insert", "insert", "broll", 15, 45, "front",
+        {"media": {"path": image.name, "sha256": receipt.sha256_file(image), "fit": "cover"},
+         "motion": "still"},
+    )
+    snap_with_insert = replace(
+        snapshot,
+        title_layers=[on_raw_face],
+        timeline=replace(snapshot.timeline, elements=(*snapshot.timeline.elements, insert_el)),
+    )
+    retained = project / "retained-insert-clear"
+    tl_with_insert = replace(
+        stage._retained(snapshot, retained),
+        elements=(*stage._retained(snapshot, retained).elements, replace(
+            insert_el,
+            payload={**insert_el.payload,
+                     "media": {**insert_el.payload["media"], "path": str(image)}},
+        )),
+    )
+    doc_insert = stills.make_stills(project, snap_with_insert, retained, tl_with_insert)
+    by_id = {item["id"]: item for item in doc_insert["stills"]}
+    assert _check_map(by_id["agent-tag"])["stills.face"]["status"] == "pass"
+    assert doc_insert["failed"] == 0
+
+    # If picture_faces raises (e.g. stale captions for camera_3d), fall back to skipped
+    # with the reason included instead of failing the stills step.
+    def stale_captions(*args, **kwargs):
+        raise stage.StaleStageError("captions")
+
+    monkeypatch.setattr(stills, "picture_faces", stale_captions)
+    doc_fallback = _run_stills(
+        project,
+        snapshot=replace(snapshot, title_layers=[on_raw_face]),
+        retained_name="retained-map-error",
+    )
+    by_id_fb = {item["id"]: item for item in doc_fallback["stills"]}
+    face_fb = _check_map(by_id_fb["agent-tag"])["stills.face"]
+    assert face_fb["status"] == "skipped"
+    assert "faces not measured" in face_fb["message"]
+    assert "captions" in face_fb["message"]
+    assert doc_fallback["failed"] == 0
