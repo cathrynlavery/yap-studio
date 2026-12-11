@@ -1,0 +1,2 @@
+- Mix cover looks and headline wordings in file review, preview the composition and Discover tiles, and save exact portrait and square picks on approval.
+- Include the selected cover parts in new notes, decision records and approval hooks, and queue separate look and wording taste proposals.

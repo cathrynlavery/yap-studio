@@ -67,6 +67,66 @@ Only unconditional cover checks are enforced automatically. `check-covers` lists
 checks as skipped for judgement; they also do not block cover generation. Coral share counts
 pixels with alpha at least 128 against all pixels; repeated-shot checks composite over white.
 
+### Mix and match covers
+
+To choose a visual style and headline separately, put `option.parts.json` beside
+`option.png` (also works with JPG, JPEG and WebP covers). Missing sidecars leave
+the usual flat-image review unchanged. An invalid sidecar falls back to that
+review and prints one warning to stderr.
+
+```json
+{
+  "schema": "yap-studio/cover-parts@1",
+  "looks": [
+    {"id": "a", "label": "Bold boxes", "template": "looks/a.html", "words": "w1"}
+  ],
+  "words": [{"id": "w1", "lines": ["A better way", "to get started"]}],
+  "feed": [{"image": "feed/feed-1.png", "tile": [403, 980, 802, 1515]}],
+  "selected": {"look": "a", "words": "w1"}
+}
+```
+
+Use 1–40 looks and 1–80 wordings. IDs contain 1–64 letters, digits, `.`, `_` or
+`-` and are unique in each list. Each look has a non-empty label of at most
+80 characters, an existing `.html` template, and optionally a default words ID.
+Each wording has 1–4 non-empty lines, trimmed to at most 80 characters each,
+without control characters. `selected` is optional and names a look and wording;
+otherwise the first look uses its default wording or the first words entry.
+
+Templates are HTML pages designed at 1080×1920 with exactly one element bearing
+`data-cover-words`. The composer replaces its contents with one text span per
+line, separated by line breaks. It reduces the computed font size in 3% steps,
+down to 24px, until no line wraps and every line fits `data-fit-width` (integer
+pixels, default 960), and the headline fits optional `data-fit-height`.
+A base URL pointing to the template's
+directory makes relative assets work. Template and feed paths can be absolute
+or relative to the sidecar's directory. Use trusted local HTML templates.
+
+Rendering needs Chrome or Chromium. Set `YAP_STUDIO_CHROME` to its executable
+if it is not in a standard location. Font fitting runs immediately and after
+web fonts load, with a 5-second virtual-time budget. Each render has a 60-second timeout;
+the server caches 1080×1920 PNGs under its data directory's `cover-parts/`
+folder and runs at most two Chrome processes at once.
+
+Pick a look, then a wording, or type up to four lines and press **Use these
+words**. The large preview and Discover tiles update together after rendering;
+an error keeps the previous image visible. The optional `feed` list has at most
+six existing PNG/JPG/JPEG images. Its `tile` is `[x0, y0, x1, y1]`, an integer
+pixel box fully inside the image. New notes include the displayed look and
+words as a prefix; existing notes keep their text.
+
+Approving saves the exact combination to
+`option.picks/<look-id>--<12-character-lines-hash>.png` and a centred 1080×1080
+crop named `...-square.png`. The approval's `cover_choice` records `look`,
+`look_label`, `words` (null for custom lines), `lines`, and absolute `png` and
+`square` paths. Approved hook events include this object; other events keep
+their existing shape. An empty approval request still approves the original
+flat image without a choice. Reloading a choice approval restores its selection.
+
+Choice approvals queue separate visual-style and wording taste proposals,
+with `cover_part: "look"` and `look_id`, or `cover_part: "words"` and `lines`
+on their decision sources.
+
 ## Several videos
 
 Pass several files or a directory to review them on one server:

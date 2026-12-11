@@ -425,3 +425,13 @@ def test_darwin_watch_wakes_on_decisions_and_stops_cleanly(tmp_path, command):
         finally:
             if process.poll() is None:
                 process.kill()
+
+
+def test_approval_event_includes_cover_choice(tmp_path, command):
+    assert hooks.watch(tmp_path, once=True) == 0
+    choice = {"look": "a", "look_label": "Bold boxes", "words": None,
+              "lines": ["Typed", "headline"], "png": str(tmp_path / "pick.png"),
+              "square": str(tmp_path / "pick-square.png")}
+    ReviewStore(tmp_path).approve_media(SHA, cover_choice=choice)
+    assert hooks.watch(tmp_path, once=True) == 0
+    assert _calls(tmp_path)[0]["event"]["cover_choice"] == choice
