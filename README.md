@@ -285,6 +285,14 @@ step yourself, see [docs/editing.md](https://github.com/cathrynlavery/yap-studio
 The full list, including card and layout limits and what Yap Studio never judges, is in
 [docs/limits.md](https://github.com/cathrynlavery/yap-studio/blob/main/docs/limits.md).
 
+## After you approve
+
+Approving a horizontal video can upload it to your own YouTube channel as a private video with
+its chapter list, ready for you to check and publish in YouTube Studio. Vertical and square
+videos can be handed to your own scheduler command instead. See
+[After you approve](https://github.com/cathrynlavery/yap-studio/blob/main/docs/review.md#after-you-approve)
+for setup and Google's upload limits.
+
 ## Docs
 
 - [Install](https://github.com/cathrynlavery/yap-studio/blob/main/docs/install.md): requirements, PyPI and source installs, the workspace zip, plugins, updates.

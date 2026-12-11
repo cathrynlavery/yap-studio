@@ -34,6 +34,8 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `review` | Review a render and leave timed comments. See [review.md](review.md). |
 | `hooks watch [--once] [--data-dir PATH]` | Run local hooks when someone approves a video or sends notes. See [review.md](review.md#run-a-command-when-you-decide). |
 | `hooks show [--data-dir PATH]` | Show the hook configuration and delivery counts. |
+| `hooks youtube-draft [--vertical PROGRAM [ARGS...]]` | Upload an approved horizontal video as a private YouTube video, or hand a vertical one to a scheduler. See [review.md](review.md#after-you-approve). |
+| `hooks youtube-draft --login CLIENT_SECRETS` | Sign in with a Google Desktop app client JSON and save YouTube credentials. See [review.md](review.md#after-you-approve). |
 | `home [--workspace DIR] [--phone] [--detach] [--stop] [--json]` | Open Yap Studio home, the guided page for a workspace. See [home.md](home.md). |
 | `home wait [--workspace DIR] [--timeout SECONDS] [--json]` | Wait for the next button press, sent notes or approval on Yap Studio home. |
 | `home ack ID --state claimed\|done\|failed [--project DIR] [--message TEXT] [--json]` | Tell Yap Studio home what happened to a request. |

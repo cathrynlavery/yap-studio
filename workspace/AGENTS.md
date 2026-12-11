@@ -138,7 +138,11 @@ do the editing. Setup starts it. When the creator comes back, reopen it this way
    - `notes`: the creator sent notes from the review page for `project`. Apply batch `batch` as in
      the edit skill (step 4 for the story cut, step 7 for a final).
    - `approved`: the creator approved `version` of `project`. Run `yap-studio review --stop DIR` and
-     say in one line that the finished video is on Yap Studio home, ready to download.
+     say in one line that the finished video is on Yap Studio home, ready to download. If the
+     creator asks for approved videos to go to YouTube or a scheduler, point them to
+     [After you approve](https://github.com/cathrynlavery/yap-studio/blob/main/docs/review.md#after-you-approve);
+     never upload, publish or schedule anything yourself, and never handle their Google credentials
+     in chat.
    - `timeout`: start the wait again.
    - A `request` with `redelivered` set came back because nobody claimed it within two minutes.
      If you are already working on it, ack it `claimed` and carry on; otherwise handle it as new.

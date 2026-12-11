@@ -163,7 +163,8 @@ no event.
 
 Create `hooks.json` in the [review data folder](#where-reviews-are-stored). Include
 `command`, `webhook`, or both. Give the command as a list with the program first and
-each argument as a separate string. The webhook must use HTTP or HTTPS on a loopback
+each argument as a separate string. Optional `timeout_s` sets the command timeout in
+whole seconds (default 120). The webhook must use HTTP or HTTPS on a loopback
 address such as `127.0.0.1`, `localhost`, or `[::1]`.
 
 ```json
@@ -235,6 +236,68 @@ the executable and log paths with absolute paths on your Mac.
 ```console
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.yap-studio.hooks.plist
 ```
+
+## After you approve
+
+On Approve, `yap-studio hooks youtube-draft` uploads a horizontal video to your own
+YouTube channel as a private video, titled with the project name and with the chapter
+list as its description. It never makes a video public or schedules it; you check it in
+YouTube Studio and publish it yourself. Vertical and square videos go to a scheduler
+command you choose instead. Notes and covers do nothing.
+
+Set up once in Google Cloud: create a project, enable YouTube Data API v3, configure
+the OAuth consent screen, add yourself as a test user, create an OAuth client of type
+"Desktop app", and download its JSON. Then run:
+
+```console
+yap-studio hooks youtube-draft --login ~/Downloads/client_secret.json
+```
+
+It opens Google sign-in in your browser and saves the credentials to `youtube-oauth.json`
+in the config folder (`~/Library/Application Support/yap-studio` on macOS, or
+`YAP_STUDIO_CONFIG`), readable only by you.
+
+Two Google limits apply:
+
+- While the consent screen's publishing status is Testing, Google expires the sign-in
+  after 7 days. Run `--login` again, or move the app to In production.
+- Google keeps videos uploaded through an API project that has not passed its YouTube
+  API audit private (this applies to projects created after 28 July 2020). Publishing
+  them needs the [YouTube API audit](https://developers.google.com/youtube/v3/guides/quota_and_compliance_audits);
+  otherwise upload the approved file from YouTube Studio by hand.
+
+Add the hook to `hooks.json` with absolute paths. Set `timeout_s` because an upload can
+take longer than the 120 second default; the watcher handles one delivery at a time:
+
+```json
+{
+  "on_decision": {
+    "command": ["/absolute/path/to/yap-studio", "hooks", "youtube-draft",
+                "--vertical", "/absolute/path/to/your-scheduler", "--draft"],
+    "timeout_s": 3600
+  }
+}
+```
+
+Then run `yap-studio hooks watch` as in the section above.
+
+Everything after `--vertical` is your scheduler command. It runs with the approved file's
+path added as its last argument and the decision event JSON on standard input, with the
+same `YAP_*` variables. Its exit code becomes the hook's result, so a failure is retried.
+It runs again for each retried or repeated approval, so use the event `id` to skip one
+you already handled. Leave out `--vertical` and vertical videos are skipped.
+
+The upload session is saved before sending, so a failed or timed out upload resumes on
+the next retry. Each file is uploaded once: the handler remembers uploaded files in
+`youtube-drafts.json` in the [review data folder](#where-reviews-are-stored), and
+approving the same file again prints the existing link. Exit codes: 0 done or skipped,
+1 a network or YouTube error (retried), 2 a setup problem such as missing credentials
+(nothing uploaded).
+
+The title comes from a saved version's project name or from `project.json` next to
+`final/`, otherwise the file name. Titles are cut to 100 characters and `<` and `>` are
+removed. The description is the chapter list from `<video>.chapters.txt` or the saved
+version's report, so only videos with chapters get one.
 
 ## On your phone
 
