@@ -260,3 +260,43 @@ def test_conditional_cover_taste_does_not_block_planned_coral_text() -> None:
     }})[0].id
     store.approve(identity)
     assert command.check_cover_taste([{"color": "#E8452C"}]) == [identity]
+
+
+def test_make_cover_returns_receipt_and_auto_covers_parser_registered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert cli.main(["auto-covers", "--help"]) == 0
+    assert "on,off" in capsys.readouterr().out.replace(" ", "")
+
+    (tmp_path / "project.json").write_text(json.dumps({"name": "sample"}))
+    (tmp_path / "final").mkdir()
+    (tmp_path / "cut").mkdir()
+    (tmp_path / "final/sample.mp4").write_bytes(b"final")
+    (tmp_path / "cut/cut.mp4").write_bytes(b"cut")
+    (tmp_path / "final/receipt.json").write_text(json.dumps({
+        "schema": "yap-studio/stage-receipt@1", "stage": "assemble", "status": "verified",
+        "inputs": {"media:cut/cut.mp4": hashlib.sha256(b"cut").hexdigest()},
+        "timeline": {"schema": "yap-studio/resolved-timeline@1", "total_frames": 90,
+                     "end_hold_frames": 0, "elements": []},
+    }))
+    context = SimpleNamespace(project=SimpleNamespace(name="sample"),
+                              render_style=lambda: resolve("preset:editorial_serif"))
+    monkeypatch.setattr(command, "ProjectContext", lambda _path: context)
+    monkeypatch.setattr(command, "cut_faces", lambda *_args: SimpleNamespace(frames=()))
+    monkeypatch.setattr(command, "pick_frame", lambda *_args, **_kwargs:
+                        Pick(12, "sharp", [{"frame": 12, "score": 1.5}]))
+    monkeypatch.setattr(command, "prepare_assets", lambda cut, *_args, **_kwargs: CoverAssets(cut))
+
+    def rendered(work: Path, *_args) -> RenderedCover:
+        png = work / "cover.png"
+        png.write_bytes(b"synthetic png")
+        return RenderedCover(png, {"geometry": {"passed": True}}, "test-pin")
+
+    monkeypatch.setattr(command, "render_cover", rendered)
+    report = command.make_cover(
+        tmp_path, look="photo", values={"headline": "A better night"}, name="v1-option-1",
+    )
+    assert report["schema"] == "yap-studio/cover@1"
+    assert report["frame"] == 12
+    assert (tmp_path / "covers/v1-option-1-photo.png").is_file()
+    assert (tmp_path / "covers/v1-option-1-photo.json").is_file()

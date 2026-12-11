@@ -27,19 +27,39 @@ Joins whose source edges no longer meet in the reviewed version are left out.
 
 ## Reviewing covers
 
-Open cover images with `yap-studio review option.png` (PNG, JPG, JPEG or WebP).
-You can pass covers alongside edits. The list groups covers by folder in a portrait grid;
-Start reviewing opens an undecided video first, then an undecided cover.
+When a video finishes, `run` and `versions save` make three cover options from your chosen text
+hook (option 1 is the current pick) and append them as image files right after the video in
+`yap-studio review --versions DIR`. Turn this off with `yap-studio auto-covers off` (or
+`YAP_STUDIO_NO_AUTO_COVERS=1`). Approving a cover option records it against that video.
+
+Open cover images directly with `yap-studio review option.png` (PNG, JPG, JPEG or WebP).
+Always put covers up for review as image files in this mode and never render a cover to `.mp4`
+for review. You can pass covers on their own or alongside edits. Directory expansion stays
+video-only so feed mockups beside covers never become review items.
+
+The review list adapts its heading and labels to what you passed: covers only, videos only, or
+both (with a visible Video or Cover label on every row when mixed). Items stay in argument
+order. Consecutive covers form a portrait grid directly after the item before them, headed
+"Covers for <video>" when a video precedes them, or "Covers: <folder>" otherwise. Covers keep
+their status label in place and never move into the collapsed Approved or Scrapped sections.
+Start reviewing still opens an undecided video first, then an undecided cover.
+
+A cover page says "Review this cover", hides video playback controls and timestamps, and shows
+the cover large inside a 9:16 phone frame. Tap or click anywhere on the cover to open a note
+pinned to that spot, or press Comment for a general note. Open pinned notes appear as numbered
+markers (1, 2, 3) over the image and on their matching comment rows; clicking a marker selects
+its note, and you can drag or remove a draft pin before saving. Copied and sent cover notes
+start with `Feedback on <name> (cover)`, omit timestamps, and list each pin as `(x%, y%)`.
 
 For `option.png`, name feed mockups `option-feed-1.png`, `option-feed-2.png`,
 `option-feed-3.png` and `option-grid.png`. PNG, JPG and JPEG mockups work. Put them in
 `feed-mockups/` beside the cover, or directly beside it; `feed-mockups/` takes priority.
-The **In your feed** strip opens each mockup full size in a new tab. Offline downloads
-include the cover and its mockups. Mockup links keep their view if another mockup is removed;
-a missing view returns 404.
+The **In your feed** strip appears under the phone frame and opens each mockup full size in a
+new tab. Offline downloads include the cover and its mockups. Mockup links keep their view if
+another mockup is removed; a missing view returns 404.
 
-Approve, scrap or send notes just as you would for an edit. Cover notes have no time range.
-These decisions become pending covers taste proposals. Review them with
+Approve, scrap, undo or send notes on a cover just as you would for an edit. Cover notes have
+no time range. These decisions become pending covers taste proposals. Review them with
 `yap-studio taste show --scope covers`, accept a rule with `yap-studio taste approve ID`,
 then check future options with `yap-studio taste check-covers IMAGE...`.
 Approved and scrapped examples include a short content ID, so same-named images stay separate.

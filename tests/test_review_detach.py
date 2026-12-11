@@ -453,3 +453,57 @@ def test_missing_media_and_invalid_stop_options(review_env: dict[str, str]) -> N
     invalid = command(review_env, "--stop", "--phone")
     assert invalid.returncode == 2
     assert "error:" in invalid.stderr
+
+
+def test_reusable_matches_series_video_and_saved_covers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+
+    video_sha = "1" * 64
+    cover_shas = ("2" * 64, "3" * 64, "4" * 64)
+    cmd = [sys.executable, "-m", "yap_studio", "review", str(tmp_path), "--versions", "--json"]
+    saved = {
+        "pid": 99999,
+        "command": cmd,
+        "document": {
+            "list": "http://127.0.0.1:4321/?t=list",
+            "videos": [
+                {"sha256": video_sha, "url": "http://127.0.0.1:4321/v/1/?t=v"},
+                {"sha256": cover_shas[0], "url": "http://127.0.0.1:4321/v/2/?t=c1"},
+                {"sha256": cover_shas[1], "url": "http://127.0.0.1:4321/v/3/?t=c2"},
+                {"sha256": cover_shas[2], "url": "http://127.0.0.1:4321/v/4/?t=c3"},
+            ],
+        },
+    }
+    monkeypatch.setattr(background, "command_matches", lambda _pid, _path: True)
+    changed_index: set[int] = set()
+    by_path = {
+        "/v/1/api/review": (0, video_sha),
+        "/v/2/api/review": (1, cover_shas[0]),
+        "/v/3/api/review": (2, cover_shas[1]),
+        "/v/4/api/review": (3, cover_shas[2]),
+    }
+
+    def fake_urlopen(url: str, *, timeout: int = 3):
+        idx, sha = by_path[urlsplit(url).path]
+        return io.BytesIO(json.dumps({
+            "media": {"sha256": sha},
+            "media_changed": idx in changed_index,
+        }).encode())
+
+    monkeypatch.setattr(detach, "urlopen", fake_urlopen)
+    record = tmp_path / "review-99999.json"
+
+    # Matching video + matching 3 covers -> reusable.
+    assert detach._reusable(record, saved, cmd, video_sha, cover_shas) is True
+
+    # Missing covers, extra covers, or different cover hash -> not reusable.
+    assert detach._reusable(record, saved, cmd, video_sha, ()) is False
+    bad_covers = (cover_shas[0], cover_shas[1], "9" * 64)
+    assert detach._reusable(record, saved, cmd, video_sha, bad_covers) is False
+    assert detach._reusable(record, saved, cmd, "9" * 64, cover_shas) is False
+
+    # Cover changed on disk -> not reusable.
+    changed_index.add(2)
+    assert detach._reusable(record, saved, cmd, video_sha, cover_shas) is False

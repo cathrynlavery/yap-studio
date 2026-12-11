@@ -197,11 +197,26 @@ def _sources(value: Any, location: str) -> None:
             except ValueError as exc:
                 raise TasteError(f"{item}.date", "expected a valid date") from exc
         elif kind == "decision":
-            data = _object(source, ("type", "media_sha256", "media_name", "decision"), item)
+            required = ("type", "media_sha256", "media_name", "decision")
+            video_keys = ("video_name", "video_sha256", "video_version")
+            present = tuple(key for key in video_keys if key in source)
+            data = _object(source, (*required, *present), item)
             _string(data["media_name"], f"{item}.media_name", minimum=1, maximum=255)
             if any(char in data["media_name"] for char in "/\\\x00"):
                 raise TasteError(f"{item}.media_name", "expected a file name without separators")
             _choice(data["decision"], ("approved", "scrapped"), f"{item}.decision")
+            if present:
+                if set(present) != set(video_keys):
+                    missing = next(key for key in video_keys if key not in source)
+                    raise TasteError(f"{item}.{missing}", "missing required field")
+                _string(data["video_name"], f"{item}.video_name", minimum=1, maximum=255)
+                if any(char in data["video_name"] for char in "/\\\x00"):
+                    raise TasteError(
+                        f"{item}.video_name", "expected a file name without separators"
+                    )
+                _pattern(data["video_sha256"], _HASH, f"{item}.video_sha256")
+                if data["video_version"] is not None:
+                    _string(data["video_version"], f"{item}.video_version", minimum=1, maximum=80)
         elif kind == "comment":
             data = _object(
                 source,

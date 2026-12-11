@@ -127,8 +127,38 @@ _MEDIA_CHANGED_MESSAGE = (
 )
 
 
+def _list_copy(*, has_videos: bool, has_covers: bool) -> dict[str, str]:
+    """Return kind-accurate headings, aria labels and summary text for the review list."""
+    if has_videos and has_covers:
+        return {
+            "heading": "Choose a video or cover",
+            "subtitle": "Open a video or cover to leave notes, approve, or scrap it.",
+            "list_aria": "Videos and covers to review",
+            "approved_aria": "Approved videos and covers",
+            "scrapped_aria": "Scrapped videos and covers",
+            "all_decided": "Every video and cover has a decision.",
+        }
+    if has_covers:
+        return {
+            "heading": "Choose a cover",
+            "subtitle": "Open a cover to leave notes, approve, or scrap it.",
+            "list_aria": "Covers to review",
+            "approved_aria": "Approved covers",
+            "scrapped_aria": "Scrapped covers",
+            "all_decided": "Every cover has a decision.",
+        }
+    return {
+        "heading": "Choose a video",
+        "subtitle": "Open a video to leave notes, approve, or scrap it.",
+        "list_aria": "Videos to review",
+        "approved_aria": "Approved videos",
+        "scrapped_aria": "Scrapped videos",
+        "all_decided": "Every video has a decision.",
+    }
+
+
 def decision_status(decision: dict | None) -> dict | None:
-    """Name a file review's decision for the list page, or None for project reviews."""
+    """Name a file review's decision for the list page, or None when absent."""
     if decision is None:
         return None
     if decision.get("scrapped") is not None:
@@ -139,6 +169,26 @@ def decision_status(decision: dict | None) -> dict | None:
     if sent is not None and sent["fixes"]:
         fixes = sent["fixes"]
         return {"state": "sent", "label": f"Notes sent ({fixes} fix{'es' if fixes != 1 else ''})"}
+    return {"state": "open", "label": "Not reviewed"}
+
+
+def _series_status(series: ReviewSeries, store: ReviewStore) -> dict[str, str]:
+    """Name a project review's newest-version status for the list page."""
+    newest = series.versions[-1]
+    approval = None
+    if series.project_dir is not None:
+        try:
+            approval = approval_record(series.project_dir, verify_media=False)
+        except (InputError, ValidationError, OSError):
+            # Treat an unreadable approval.json as unapproved so the list still loads.
+            approval = None
+    if approval is not None and approval["version"] == newest.version_id:
+        return {"state": "approved", "label": "Approved"}
+    if any(
+        round.version == newest.number and round.status in {"sending", "sent"}
+        for round in store.rounds(series.id)
+    ):
+        return {"state": "sent", "label": "Notes sent"}
     return {"state": "open", "label": "Not reviewed"}
 
 
@@ -232,6 +282,7 @@ class ReviewVideo:
     token: str = field(default_factory=lambda: secrets.token_urlsafe(24))
     media_identity: tuple[int, int, int, int, int] | None = None
     series: ReviewSeries | None = None
+    cover_for: dict | None = None
     _known_media: KnownMedia = field(default_factory=KnownMedia, compare=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -268,6 +319,7 @@ class ReviewServer:
         additional_videos: Sequence[ReviewVideo] = (),
         *,
         series: ReviewSeries | None = None,
+        cover_for: dict | None = None,
         send_runner: Callable[[Callable[[], None]], None] | None = None,
     ) -> None:
         from yap_studio.review.phone import is_lan_address
@@ -284,9 +336,12 @@ class ReviewServer:
         self.token = token if token is not None else (
             link["token"] if link is not None else secrets.token_urlsafe(24)
         )
-        first = ReviewVideo(media, sha256, previous_sha, self.token, media_identity, series)
+        first = ReviewVideo(
+            media, sha256, previous_sha, self.token, media_identity, series, cover_for=cover_for,
+        )
         self.media, self.sha256, self.previous_sha = first.media, first.sha256, first.previous_sha
         self.series = first.series
+        self.cover_for = first.cover_for
         self.phone: dict | None = None
         self._media_identity = first.media_identity
         self._known_media = first._known_media
@@ -617,10 +672,15 @@ class ReviewServer:
                     if self._video.series is not None and self._video.series.project_dir is not None
                     else "claude-code",
                     "media_changed": self._selected._media_changed(),
-                    "cover": {"mockups": [
-                        {"label": label, "url": f"api/cover-mockup?view={key}"}
-                        for key, label, _ in cover_mockups(self._selected.media.path)
-                    ]} if is_cover(self._selected.media.path) else None,
+                    "cover": {
+                        "mockups": [
+                            {"label": label, "url": f"api/cover-mockup?view={key}"}
+                            for key, label, _ in cover_mockups(self._selected.media.path)
+                        ],
+                        **({"for": cover_for}
+                           if (cover_for := getattr(self._video, "cover_for", None)) is not None
+                           else {}),
+                    } if is_cover(self._selected.media.path) else None,
                     "text_hook": self._text_hook(),
                     "phone": phone,
                     "home": for_path(self._video.series.project_dir
@@ -676,6 +736,7 @@ class ReviewServer:
                         decision=decision,
                         comments=(review.store.comments(self._selected.sha256)
                                   if decision == "notes" else ()),
+                        video=getattr(self._video, "cover_for", None),
                     )
                 except Exception as exc:
                     detail = " ".join(str(exc).splitlines())
@@ -1410,13 +1471,18 @@ class ReviewServer:
             def _list_json(self) -> dict:
                 videos = []
                 for number, video in enumerate(review.videos, 1):
-                    decision = (review.store.decision(video.sha256)
-                                if video.series is None else None)
+                    if video.series is None:
+                        decision = review.store.decision(video.sha256)
+                        status = decision_status(decision)
+                    else:
+                        decision = None
+                        status = _series_status(video.series, review.store)
                     videos.append({
                         "number": number, "name": video.media.name, "sha256": video.sha256,
                         "url": f"v/{number}/?t={video.token}#list={review.list_token}",
-                        "decision": decision, "status": decision_status(decision),
+                        "decision": decision, "status": status,
                         "cover": is_cover(video.media.path),
+                        "cover_for": video.cover_for,
                     })
                 return {"videos": videos, "list": f"?t={review.list_token}"}
 
@@ -1424,8 +1490,30 @@ class ReviewServer:
                 items: list[str] = []
                 approved: list[str] = []
                 scrapped: list[str] = []
-                covers: dict[Path, list[str]] = {}
                 listing = self._list_json()
+                has_covers = any(item["cover"] for item in listing["videos"])
+                has_videos = any(not item["cover"] for item in listing["videos"])
+                mixed = has_videos and has_covers
+                copy = _list_copy(has_videos=has_videos, has_covers=has_covers)
+                pending_covers: list[str] = []
+                pending_key: tuple[str, object] | None = None
+                pending_heading = ""
+                last_video: tuple[int, str] | None = None
+
+                def flush_covers() -> None:
+                    nonlocal pending_covers, pending_key, pending_heading
+                    if not pending_covers:
+                        return
+                    items.append(
+                        '<li class="review-cover-group"><section class="cover-group">'
+                        f'<h2>{escape(pending_heading, quote=True)}</h2>'
+                        '<ul class="cover-grid">' + "\n".join(pending_covers) + "</ul>"
+                        "</section></li>"
+                    )
+                    pending_covers = []
+                    pending_key = None
+                    pending_heading = ""
+
                 for number, (video, item) in enumerate(
                     zip(review.videos, listing["videos"], strict=True), 1
                 ):
@@ -1436,30 +1524,54 @@ class ReviewServer:
                     link = escape(item["url"], quote=True)
                     status = item["status"]
                     state = escape(status["state"], quote=True) if status else ""
-                    label = (f'<span class="review-status {state}">{escape(status["label"])}'
-                             "</span>") if status else ""
+                    label = (
+                        f'<span class="review-status {state}">'
+                        f'{escape(status["label"], quote=True)}</span>'
+                    ) if status else ""
+                    kind_label = (
+                        f'<span class="review-kind">{"Cover" if item["cover"] else "Video"}</span>'
+                    ) if mixed else ""
+                    tags = (
+                        f'<span class="review-tags">{kind_label}{label}</span>'
+                        if (kind_label or label) else ""
+                    )
                     undo = (
                         '<button type="button" class="review-unscrap" '
                         f'data-video="{escape(str(number), quote=True)}" '
                         f'data-token="{escape(video.token, quote=True)}">Undo scrap</button>'
                     ) if state == "scrapped" else ""
                     if item["cover"]:
-                        covers.setdefault(video.media.path.parent, []).append(
+                        if last_video is not None:
+                            key: tuple[str, object] = ("video", last_video[0])
+                            group_heading = f"Covers for {last_video[1]}"
+                        else:
+                            key = ("dir", video.media.path.parent)
+                            group_heading = f"Covers: {cover_group_name(video.media.path.parent)}"
+                        if pending_key != key:
+                            flush_covers()
+                            pending_key = key
+                            pending_heading = group_heading
+                        pending_covers.append(
                             f'<li><a href="{link}"><img class="cover-thumbnail" '
                             f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
                             'alt="" loading="lazy" width="180" height="320">'
-                            f'{label}<small>{escape(video.media.name)}</small></a></li>'
+                            f'{tags}<small>{escape(video.media.name, quote=True)}</small></a></li>'
                         )
                         continue
+                    flush_covers()
+                    last_video = (number, video.media.name)
                     bucket = (scrapped if state == "scrapped" else
                               approved if state == "approved" else items)
                     bucket.append(
                         f'<li><a href="{link}"><img class="review-thumbnail" '
                         f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
                         'alt="" loading="lazy" width="160" height="90">'
-                        f'<span class="review-details"><span>{escape(video.media.name)}</span>'
-                        f'<span class="muted">{length}</span>{label}</span></a>{undo}</li>'
+                        '<span class="review-details">'
+                        f'<span>{escape(video.media.name, quote=True)}</span>'
+                        f'<span class="muted">{escape(length, quote=True)}</span>'
+                        f'{tags}</span></a>{undo}</li>'
                     )
+                flush_covers()
                 ordered = sorted(listing["videos"], key=lambda item: item["cover"])
                 start = next((item for item in ordered
                               if item["status"] and item["status"]["state"] == "open"), None)
@@ -1467,33 +1579,36 @@ class ReviewServer:
                     action = (f'<a id="start-reviewing" class="button-link primary" '
                               f'href="{escape(start["url"], quote=True)}">Start reviewing</a>')
                 elif any(item["status"] for item in listing["videos"]):
-                    action = '<p id="start-reviewing" class="muted">Every video has a decision.</p>'
+                    action = (
+                        '<p id="start-reviewing" class="muted">'
+                        f'{escape(copy["all_decided"], quote=True)}</p>'
+                    )
                 else:
                     action = ""
+                approved_aria = escape(copy["approved_aria"], quote=True)
+                scrapped_aria = escape(copy["scrapped_aria"], quote=True)
                 approved_section = (
                     '<details class="review-approved">'
                     f'<summary>Approved ({len(approved)})</summary>'
-                    '<ul class="review-list" aria-label="Approved videos">'
-                    + "\n".join(approved) + '</ul></details>'
+                    f'<ul class="review-list" aria-label="{approved_aria}">'
+                    + "\n".join(approved) + "</ul></details>"
                 ) if approved else ""
                 scrapped_section = (
                     '<details class="review-scrapped">'
                     f'<summary>Scrapped ({len(scrapped)})</summary>'
-                    '<ul class="review-list" aria-label="Scrapped videos">'
-                    + "\n".join(scrapped) + '</ul></details>'
+                    f'<ul class="review-list" aria-label="{scrapped_aria}">'
+                    + "\n".join(scrapped) + "</ul></details>"
                 ) if scrapped else ""
                 page = (_STATIC / "list.html").read_text(encoding="utf-8")
-                cover_sections = "\n".join(
-                    '<section class="cover-group">'
-                    f'<h2>Covers: {escape(cover_group_name(parent))}</h2>'
-                    '<ul class="cover-grid">' + "\n".join(rows) + '</ul></section>'
-                    for parent, rows in covers.items()
+                payload = self._with_manifest(
+                    page.replace("<!-- heading -->", escape(copy["heading"], quote=True))
+                    .replace("<!-- subtitle -->", escape(copy["subtitle"], quote=True))
+                    .replace("<!-- list-aria -->", escape(copy["list_aria"], quote=True))
+                    .replace("<!-- videos -->", "\n".join(items))
+                    .replace("<!-- approved -->", approved_section)
+                    .replace("<!-- scrapped -->", scrapped_section)
+                    .replace("<!-- start -->", action)
                 )
-                payload = self._with_manifest(page.replace("<!-- videos -->", "\n".join(items))
-                                              .replace("<!-- approved -->", approved_section)
-                                              .replace("<!-- scrapped -->", scrapped_section)
-                                              .replace("<!-- covers -->", cover_sections)
-                                              .replace("<!-- start -->", action))
                 self._bytes(200, payload, "text/html; charset=utf-8")
 
             def _with_manifest(self, page: str) -> bytes:

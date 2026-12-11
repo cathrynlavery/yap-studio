@@ -504,9 +504,13 @@ when they pressed a page button.
    A long final can take more than 30 minutes. Run `yap-studio status DIR --json --wait 540`
    until `run.state` is no longer `running`. Each call returns within 9 minutes.
    Then read `run.result`: `status`, `stopped` (its
-   `step`, `message`, and `suggested_action`), `final`, `version`, and `warnings`.
+   `step`, `message`, and `suggested_action`), `final`, `version`, `covers`, and `warnings`.
    A finished detached run opens a review page and returns its links or a recovery command
    in `run.result.review`.
+   Finishing a video makes three cover options from the chosen text hook, with option 1 as
+   the current pick (`yap-studio auto-covers off` turns this off). When
+   `run.result.covers.status` is `failed`, tell the creator and make covers with
+   `yap-studio cover DIR`.
    Read `run.result.words`. Tell the creator every word in `words.dropped` with its time and why.
    Never say all their words are still there unless `words.status` is `pass` and
    `words.dropped` is empty. If the run stopped with `words_dropped`, follow its fix. It runs every
@@ -525,7 +529,10 @@ when they pressed a page button.
    creator the word and the time, and do not say every word is captioned.
 7. Review the final on Yap Studio home, or open the review with
    `yap-studio review --versions DIR --phone --json --detach`. The final joins the cut's versions,
-   so earlier comments carry over. Stop for the creator's review. Apply notes as in step 4,
+   so earlier comments carry over, and its three cover options appear as image files right after
+   the video in the same review list (option 1 is the current pick). Put covers up for review as
+   image files (png, jpg, or webp) in cover review mode and never render a cover to `.mp4` for
+   review. Stop for the creator's review. Apply notes as in step 4,
    then run `yap-studio cut DIR`. Repeat step 5 and run
    `yap-studio run DIR --note "Notes from bN" --json --detach`.
    Wait with `yap-studio status DIR --json --wait 540` as in step 6.

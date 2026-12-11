@@ -384,3 +384,61 @@ def test_repeated_shots_composite_transparency_over_white(tmp_path) -> None:
     approved_cover("no_repeated_shot")
     result = check_covers([transparent, opaque])
     assert result["findings"][0]["evidence"] == {"distance": 0}
+
+
+@pytest.mark.parametrize("decision", ["approved", "scrapped"])
+def test_decision_proposals_include_video_metadata_and_context(decision: str) -> None:
+    video = {"name": "demo-v1.mp4", "sha256": "c" * 64, "version": "v1"}
+    body, = decision_proposals(
+        media_path="/renders/v1-option-1-photo.png", media_sha256="a" * 64,
+        decision=decision, comments=(), video=video,
+    )
+    assert body["sources"] == [{
+        "type": "decision",
+        "media_sha256": "a" * 64,
+        "media_name": "v1-option-1-photo.png",
+        "decision": decision,
+        "video_name": "demo-v1.mp4",
+        "video_sha256": "c" * 64,
+        "video_version": "v1",
+    }]
+    assert body["context"].endswith(" for demo-v1.mp4")
+    assert validate_body(body) == body
+
+    result = record_cover_decision(
+        media_path="/renders/v1-option-1-photo.png", media_sha256="a" * 64,
+        decision=decision, video=video,
+    )
+    assert len(result) == 1
+    saved = store.load_proposals().pending[0]
+    assert saved["sources"][0]["video_name"] == "demo-v1.mp4"
+    assert saved["sources"][0]["video_sha256"] == "c" * 64
+    assert saved["sources"][0]["video_version"] == "v1"
+    assert saved["context"].endswith(" for demo-v1.mp4")
+
+
+def test_notes_proposals_append_video_to_context_when_given() -> None:
+    comment = Comment("c1", "fix", None, "Brighter text", None, None,
+                      0, None, "2026-12-10", "2026-12-10")
+    body, = decision_proposals(
+        media_path="/renders/v1-option-1-photo.png", media_sha256="a" * 64,
+        decision="notes", comments=[comment],
+        video={"name": "demo-v1.mp4", "sha256": "c" * 64, "version": "v1"},
+    )
+    assert body["context"].endswith(" for demo-v1.mp4")
+    assert validate_body(body) == body
+
+
+@pytest.mark.parametrize("bad", [
+    {"video_name": "demo-v1.mp4"},
+    {"video_name": "bad/name.mp4", "video_sha256": "c" * 64, "video_version": "v1"},
+    {"video_name": "demo-v1.mp4", "video_sha256": "short", "video_version": "v1"},
+    {"video_name": "demo-v1.mp4", "video_sha256": "c" * 64, "video_version": ""},
+])
+def test_bad_decision_source_video_fields(bad: dict) -> None:
+    source = {
+        "type": "decision", "media_sha256": "a" * 64, "media_name": "cover.png",
+        "decision": "approved", **bad,
+    }
+    with pytest.raises(TasteError):
+        validate_body({**cover_body(), "sources": [source]})

@@ -35,7 +35,9 @@ def cover_rules(taste=None, proposals=None) -> dict:
     }
 
 
-def decision_proposals(*, media_path, media_sha256, decision, comments) -> list[dict]:
+def decision_proposals(
+    *, media_path, media_sha256, decision, comments, video=None,
+) -> list[dict]:
     """Build taste bodies from cover decisions, retaining the creator's words."""
     if decision not in ("approved", "scrapped", "notes"):
         raise TasteError("decision", "choose one of approved, scrapped, notes")
@@ -43,16 +45,28 @@ def decision_proposals(*, media_path, media_sha256, decision, comments) -> list[
     name = " ".join(path.name.split())
     name = name[:199] + "…" if len(name) > 200 else name
     body = {"scope": "covers", "condition": None, "machine": None}
+    video_source = {}
+    video_suffix = ""
+    if video is not None:
+        video_name = video.get("name")
+        video_source = {
+            "video_name": video_name,
+            "video_sha256": video.get("sha256"),
+            "video_version": video.get("version"),
+        }
+        if video_name:
+            video_suffix = f" for {video_name}"
     if decision != "notes":
         sentence = (f"Approved cover: {name} ({media_sha256[:12]}). "
                     "Use it as a reference for new covers."
                     if decision == "approved" else
                     f"Scrapped cover: {name} ({media_sha256[:12]}). Avoid covers like this one.")
+        context = (f"Approved in review. File: {path}" if decision == "approved"
+                   else f"Scrapped in review. File: {path}")
         return [{**body, "sentence": sentence, "sources": [{
             "type": "decision", "media_sha256": media_sha256, "media_name": path.name,
-            "decision": decision,
-        }], "context": f"Approved in review. File: {path}"[:500]
-                if decision == "approved" else f"Scrapped in review. File: {path}"[:500]}]
+            "decision": decision, **video_source,
+        }], "context": (context + video_suffix)[:500]}]
     bodies = []
     for comment in comments:
         text = " ".join(comment.text.split())
@@ -62,16 +76,18 @@ def decision_proposals(*, media_path, media_sha256, decision, comments) -> list[
             "type": "comment", "media_sha256": media_sha256, "comment_id": comment.id,
             "label": comment.kind if comment.kind in ("keep", "fix") else None,
             "start_frame": None, "end_frame": None, "quote": comment.text[:500],
-        }], "context": f"Note on cover {path.name}. File: {path}"[:500]})
+        }], "context": (f"Note on cover {path.name}. File: {path}" + video_suffix)[:500]})
     return bodies
 
 
-def record_cover_decision(*, media_path, media_sha256, decision, comments=()) -> list[dict]:
+def record_cover_decision(
+    *, media_path, media_sha256, decision, comments=(), video=None,
+) -> list[dict]:
     """Queue cover taste proposals without approving any rule."""
     if not is_cover(media_path):
         return []
     bodies = decision_proposals(media_path=media_path, media_sha256=media_sha256,
-                                decision=decision, comments=comments)
+                                decision=decision, comments=comments, video=video)
     if not bodies:
         return []
     return [{"id": item.id, "status": item.status} for item in store.add_proposals({

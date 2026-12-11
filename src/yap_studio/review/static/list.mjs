@@ -3,6 +3,36 @@ import {keepSyncing, mountOfflineTools, offlineUrls, openOutbox, refreshWorker} 
 
 const listToken = new URLSearchParams(location.search).get('t');
 
+function fromVideoNumber(hash) {
+  const value = new URLSearchParams(String(hash ?? '').replace(/^#/, '')).get('from');
+  return value && /^[1-9][0-9]*$/.test(value) ? Number(value) : null;
+}
+
+function listItems() {
+  return [...document.querySelectorAll('.review-list li, .cover-grid li')]
+    .filter((item) => !item.classList?.contains('review-cover-group'));
+}
+
+function highlightReturnedRow() {
+  const number = fromVideoNumber(location.hash);
+  if (number === null) return null;
+  // Keep the return marker out of a link copied from the address bar.
+  try { history.replaceState(null, '', location.pathname + location.search); } catch { /* Best effort. */ }
+  const prefix = `v/${number}/`;
+  const row = listItems().find((item) => {
+    const link = item.querySelector('a');
+    const href = link?.getAttribute ? (link.getAttribute('href') ?? '') : (link?.href ?? '');
+    return href.startsWith(prefix);
+  });
+  if (!row) return null;
+  const details = row.closest?.('details');
+  if (details) details.open = true;
+  row.classList.add('review-here');
+  row.setAttribute('aria-current', 'true');
+  row.scrollIntoView?.({block: 'center'});
+  return row;
+}
+
 document.addEventListener('click', async (event) => {
   const button = event.target.closest('.review-unscrap');
   if (!button || button.disabled) return;
@@ -27,7 +57,7 @@ async function getJson(url, token) {
 }
 
 function rows() {
-  return [...document.querySelectorAll('.review-list li, .cover-grid li')].map((row) => {
+  return listItems().map((row) => {
     let label = row.querySelector('.offline-state');
     if (!label) {
       label = document.createElement('span');
@@ -52,6 +82,7 @@ async function entries() {
 }
 
 async function start() {
+  highlightReturnedRow();
   if (!listToken) return;
   await refreshWorker().catch(() => false);
   mountOfflineTools(document.getElementById('offline-tools'), {pages: rows, entries}, {all: true, shell: [

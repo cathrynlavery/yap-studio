@@ -149,6 +149,15 @@ def _pin_text(comment: Comment, facts: MediaFacts) -> str:
     return suffix + ")"
 
 
+def _cover_pin_text(comment: Comment) -> str:
+    pin = comment.pin
+    if pin is None:
+        return ""
+    across = math.floor(pin["x"] * 100 + 0.5)
+    down = math.floor(pin["y"] * 100 + 0.5)
+    return f" ({across}%, {down}%)"
+
+
 def _export_comment(comment: Comment, facts: MediaFacts) -> dict:
     record = comment_to_dict(comment)
     if facts.cfr:
@@ -174,16 +183,25 @@ def format_text(
     layers: Sequence[LayerWindow] | None = None,
 ) -> str:
     """Format feedback as a readable, chronologically ordered text document."""
-    duration = format_time(facts.duration_s) if facts.duration_s is not None else "unknown duration"
-    rate = (
-        f"{float(facts.fps):.2f}".rstrip("0").rstrip(".") + " fps"
-        if facts.cfr and facts.fps is not None
-        else "variable frame rate"
-    )
+    from yap_studio.taste.covers import is_cover
+
+    cover = is_cover(facts.name)
     # Handled notes are not to-dos, so the text lists only open ones.
     ordered = sorted_comments([comment for comment in comments if comment.done is None])
     version_text = f", version {version[0]} of {version[1]}" if version is not None else ""
-    lines = [f"Feedback on {facts.name}{version_text} ({duration}, {rate})"]
+    if cover:
+        header = f"Feedback on {facts.name}{version_text} (cover)"
+    else:
+        duration = (
+            format_time(facts.duration_s) if facts.duration_s is not None else "unknown duration"
+        )
+        rate = (
+            f"{float(facts.fps):.2f}".rstrip("0").rstrip(".") + " fps"
+            if facts.cfr and facts.fps is not None
+            else "variable frame rate"
+        )
+        header = f"Feedback on {facts.name}{version_text} ({duration}, {rate})"
+    lines = [header]
     if reviewer:
         lines.append(f"From {reviewer}, {exported_on.isoformat()}")
     counts = _plural(len(ordered), "comment")
@@ -202,14 +220,20 @@ def format_text(
     if ordered:
         lines.append("")
     for comment in ordered:
-        span = _time_span(comment, facts)
         text_lines = comment.text.split("\n")
         tag = comment.kind.capitalize()
         if comment.target is not None:
             tag += ": " + _target_text(comment, facts, layers)
-        lines.append(f"{span} [{tag}]{_request_text(comment)}{_pin_text(comment, facts)} "
-                     f"{text_lines[0]}")
-        lines.extend(" " * (len(span) + 1) + line for line in text_lines[1:])
+        if cover:
+            lines.append(
+                f"[{tag}]{_request_text(comment)}{_cover_pin_text(comment)} {text_lines[0]}"
+            )
+            lines.extend("  " + line for line in text_lines[1:])
+        else:
+            span = _time_span(comment, facts)
+            lines.append(f"{span} [{tag}]{_request_text(comment)}{_pin_text(comment, facts)} "
+                         f"{text_lines[0]}")
+            lines.extend(" " * (len(span) + 1) + line for line in text_lines[1:])
     return "\n".join(lines) + "\n"
 
 

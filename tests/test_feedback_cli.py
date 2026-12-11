@@ -680,3 +680,79 @@ def test_feedback_cli_layers_unmeasured_and_errors(
     assert "error:" in capsys.readouterr().err
     assert main(["feedback", "check", str(root), "--batch", "b99"]) == 2
     assert "error:" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("failing", [False, True])
+def test_versions_save_bound_final_reports_auto_covers(
+    feedback_project: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    as_json: bool,
+    failing: bool,
+) -> None:
+    from test_covers_options import fake_cover_maker
+
+    from yap_studio.covers import options
+    from yap_studio.stages.timeline import ResolvedTimeline
+
+    monkeypatch.delenv("YAP_STUDIO_NO_AUTO_COVERS", raising=False)
+    root = feedback_project
+    _manual_final(root)
+    inputs = json.loads((root / "final/receipt.json").read_text())["inputs"]
+    monkeypatch.setattr("yap_studio.project.status.assemble_inputs", lambda _: inputs)
+    monkeypatch.setattr(
+        "yap_studio.stages.timeline.resolve_timeline",
+        lambda _: ResolvedTimeline((), (), (), 120, 0),
+    )
+    _json(root / "plans/text-hook.json", {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": ["Headline one", "Headline two", "Headline three"],
+        "chosen": "Headline one",
+        "source": "idea",
+    })
+    if failing:
+        monkeypatch.setattr(
+            options, "make_cover",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("render down")),
+        )
+    else:
+        monkeypatch.setattr(options, "make_cover", fake_cover_maker([]))
+
+    args = ["versions", "save", str(root)] + (["--json"] if as_json else [])
+    assert main(args) == 0
+    captured = capsys.readouterr()
+    if as_json:
+        payload = json.loads(captured.out)
+        assert payload["id"] == "v1"
+        if failing:
+            assert payload["covers"]["status"] == "failed"
+            assert payload["covers"]["message"] == "render down"
+        else:
+            assert payload["covers"]["status"] == "made"
+            assert len(payload["covers"]["paths"]) == 3
+            assert payload["covers"]["manifest"] == "covers/v1-options.json"
+        assert captured.err == ""
+    else:
+        assert "Saved v1 from final/sample-video.mp4" in captured.out
+        if failing:
+            assert "Made 3 cover options" not in captured.out
+            assert captured.err == "note: covers failed: render down\n"
+        else:
+            assert "Made 3 cover options for v1." in captured.out
+            assert captured.err == ""
+
+
+def test_versions_save_cut_does_not_make_covers(
+    feedback_project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.covers import options
+
+    monkeypatch.delenv("YAP_STUDIO_NO_AUTO_COVERS", raising=False)
+    monkeypatch.setattr(
+        options, "make_cover",
+        lambda *_a, **_kw: pytest.fail("saving a cut must not trigger auto covers"),
+    )
+    assert main(["versions", "save", str(feedback_project), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "covers" not in payload
