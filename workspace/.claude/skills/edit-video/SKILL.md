@@ -202,6 +202,15 @@ stop for the creator: their notes and their approval arrive through it (see Yap 
 Cursor), use `--timeout 1` and check again each turn, and ask the creator to tell you
 when they pressed a page button.
 
+When you are unsure about a judgement call (which take, keep or cut a line, which B-roll), post an
+ask on the review page instead of guessing silently, at most 3 per video. Post asks after
+`versions save` and before opening the review, with `--at` on the version being reviewed, for
+example
+`yap-studio review ask DIR --at 12.4 --question "Kept the second take here, OK?" --options "Keep,Use the first take" --before DIR/plans/take1.mp4 --after DIR/plans/take2.mp4`.
+Keep options short, and add `--before` and `--after` clips when the choice is visual. For a cover,
+pass the cover image file with `--pin X,Y`. Answers arrive in the next notes batch under
+`comment.ask.answer`. Apply the choice and reply to it like any note.
+
 1. If setup is incomplete, follow Set me up in `AGENTS.md`: one step at a time, asking first.
    When setup succeeds, reply "You're set up" with the home link in the same turn. Start the
    home wait as a background task and say you are listening. Do not wait for a page request
