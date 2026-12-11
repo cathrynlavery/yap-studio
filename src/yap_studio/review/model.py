@@ -179,22 +179,20 @@ def normalize_answer(value: object, options: Sequence[str], *, at: str) -> dict 
     return {"choice": choice, "by": by, "at": timestamp}
 
 
-def normalize_ask_seq(value: object, parameter: str = "seq") -> int | None:
-    """Validate an optional positive integer sequence for an agent ask answer."""
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValidationError(parameter, "must be a positive integer")
+def normalize_ask_rev(value: object, parameter: str = "rev") -> int:
+    """Validate a non-negative integer revision for an agent ask."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValidationError(parameter, "must be a non-negative integer")
     return value
 
 
 def validate_stored_ask(value: object) -> dict:
     """Validate the complete stored ask record."""
     if not isinstance(value, dict) or set(value) != {
-        "options", "before", "after", "answer", "seq",
+        "options", "before", "after", "answer", "rev",
     }:
         raise ValidationError(
-            "ask", "must contain exactly options, before, after, answer and seq"
+            "ask", "must contain exactly options, before, after, answer and rev"
         )
     if not isinstance(value["options"], list):
         raise ValidationError("options", "must list 2 to 4 unique options")
@@ -216,8 +214,8 @@ def validate_stored_ask(value: object) -> dict:
             options,
             at=raw_answer["at"],
         )
-    seq = normalize_ask_seq(value["seq"], "ask.seq")
-    return {"options": options, "before": before, "after": after, "answer": answer, "seq": seq}
+    rev = normalize_ask_rev(value["rev"], "ask.rev")
+    return {"options": options, "before": before, "after": after, "answer": answer, "rev": rev}
 
 
 def awaiting_answer(comment: Comment) -> bool:

@@ -68,7 +68,7 @@ from yap_studio.review.model import (
     conform_comment,
     frame_at,
     frame_start,
-    normalize_ask_seq,
+    normalize_ask_rev,
     normalize_input,
     sorted_comments,
 )
@@ -77,6 +77,7 @@ from yap_studio.review.rounds import comment_states
 from yap_studio.review.send import send_round
 from yap_studio.review.series import thread_to_dict
 from yap_studio.review.store import (
+    AnswerConflictError,
     ReviewStore,
     RoundConflictError,
     UnknownCommentError,
@@ -1857,17 +1858,15 @@ class ReviewServer:
                             self._selected.sha256, comment_id, body["done"])))
                         return
                     if body is not None and "answer" in body:
-                        if not set(body) <= {"answer", "seq"}:
+                        if not set(body) <= {"answer", "base"}:
                             raise ValidationError(
-                                "answer", "must contain only answer and optional seq"
+                                "answer", "must contain only answer and optional base"
                             )
-                        seq = None
-                        if "seq" in body:
-                            if body["seq"] is None:
-                                raise ValidationError("seq", "must be a positive integer")
-                            seq = normalize_ask_seq(body["seq"])
+                        base = None
+                        if "base" in body:
+                            base = normalize_ask_rev(body["base"], "base")
                         self._json(200, comment_to_dict(review.store.answer_ask(
-                            self._selected.sha256, comment_id, body["answer"], seq=seq)))
+                            self._selected.sha256, comment_id, body["answer"], base=base)))
                         return
                     note = next((note for note in review.store.comments(self._selected.sha256)
                                  if note.id == comment_id), None)
@@ -1924,6 +1923,11 @@ class ReviewServer:
                                    {"error": exc.to_dict()})
                     except CarriedQuestionError as exc:
                         self._json(409, {"error": exc.to_dict()})
+                    except AnswerConflictError as exc:
+                        self._json(
+                            409,
+                            {"error": exc.to_dict(), "comment": comment_to_dict(exc.comment)},
+                        )
                     except RoundConflictError as exc:
                         self._json(409, {"error": exc.to_dict()})
                     except home_bridge.ConflictError as exc:

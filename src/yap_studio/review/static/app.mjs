@@ -175,7 +175,7 @@ const voiceFixErrors = new Map();
 let voiceFixRendered = null;
 const askSaving = new Set();
 const askClipSides = new Map();
-let lastAskSeq = 0;
+const askConflicts = new Map();
 let removed = {available: false, ranges: []};
 const restorePending = new Set();
 let refreshStatusError = false;
@@ -194,7 +194,14 @@ const draftKey = `yap-review-draft:${location.pathname}`;
 let showDone = false;
 const emptyText = el.empty.textContent;
 const coverEmptyText = 'Tap the cover to pin a note to a spot, or press Comment for a general note.';
-const openComments = () => (review?.comments ?? []).filter(noteOpen);
+const askConflictFor = (comment) => {
+  if (!comment?.ask) return null;
+  const queued = pendingAnswers.get(comment.id);
+  if (queued?.conflict) return queued;
+  return askConflicts.get(comment.id) ?? null;
+};
+const isOpenComment = (comment) => noteOpen(comment) || Boolean(askConflictFor(comment));
+const openComments = () => (review?.comments ?? []).filter(isOpenComment);
 const mediaChangedMessage = () => `This ${review?.cover ? 'cover' : 'video'} changed after the page opened. Ask ${agentName()} to open the review again to see the new one.`;
 
 function showStatus(message) {
@@ -243,12 +250,15 @@ async function request(path, options) {
   if (reconnecting && !path.startsWith('api/review')) void refreshReview();
   if (!response.ok) {
     let message = `Request failed (${response.status})`;
+    let payload = null;
     try {
-      const payload = await response.json();
+      payload = await response.json();
       message = payload.error?.message || message;
     } catch { /* Keep the HTTP status when the body is unavailable. */ }
     const error = new Error(message);
     error.status = response.status;
+    if (payload?.error?.code) error.code = payload.error.code;
+    if (payload?.comment) error.comment = payload.comment;
     throw error;
   }
   try {
@@ -648,7 +658,7 @@ function seekComment(comment) {
   selectedId = comment.id;
   if (review?.cover) {
     renderComments();
-    const list = noteOpen(comment) ? el.list : el.doneList;
+    const list = isOpenComment(comment) ? el.list : el.doneList;
     list.querySelector?.(`[data-comment-id="${comment.id}"]`)?.scrollIntoView?.({block: 'nearest'});
     return;
   }
@@ -2496,7 +2506,7 @@ function renderMarkers() {
     if (comment.end_frame !== null || comment.end_s !== null) continue;
     const time = fps && comment.start_frame !== null
       ? frameMid(comment.start_frame, fps) : comment.start_s;
-    const folded = !noteOpen(comment);
+    const folded = !isOpenComment(comment);
     const kindClass = comment.ask ? 'ask' : comment.kind;
     const marker = makeButton('', `marker ${kindClass}${folded ? ' done' : ''}`,
       () => seekComment(comment));
@@ -2523,7 +2533,7 @@ function renderMarkers() {
   el.scrubber.style.setProperty('--lane-height', `${count * 15}px`);
   for (const range of placed) {
     const {comment} = range;
-    const folded = !noteOpen(comment);
+    const folded = !isOpenComment(comment);
     const kindClass = comment.ask ? 'ask' : comment.kind;
     const bar = makeButton('', `range-bar ${kindClass}${folded ? ' done' : ''}`,
       () => seekComment(comment));
@@ -2761,8 +2771,11 @@ function updateAskControls() {
     const comment = byId.get(row.dataset.commentId);
     if (!comment?.ask) continue;
     const disabled = askAnswerDisabled(comment);
-    for (const button of row.querySelectorAll?.('.question-options button, .ask-change') ?? []) {
+    for (const button of row.querySelectorAll?.('.question-options button, .ask-change, .ask-conflict-use') ?? []) {
       button.disabled = disabled;
+    }
+    for (const button of row.querySelectorAll?.('.ask-conflict-keep') ?? []) {
+      button.disabled = askSaving.has(comment.id);
     }
   }
 }
@@ -2771,48 +2784,115 @@ function commentUrl(id) {
   return new URL(versionUrl(`api/comments/${encodeURIComponent(id)}`, selectedVersion), location.href).href;
 }
 
-function nextAskSeq(comment) {
-  const stored = Number.isSafeInteger(comment?.ask?.seq) && comment.ask.seq > 0 ? comment.ask.seq : 0;
-  const queued = pendingAnswers.get(comment?.id)?.body?.seq;
-  const pending = Number.isSafeInteger(queued) && queued > 0 ? queued : 0;
-  lastAskSeq = Math.max(Date.now(), lastAskSeq + 1, stored + 1, pending + 1);
-  return lastAskSeq;
+function applyAskConflict(commentId, body, error) {
+  if (review && error.comment && error.comment.id === commentId) {
+    const index = review.comments.findIndex((item) => item.id === commentId);
+    if (index !== -1) {
+      const existing = review.comments[index];
+      review.comments[index] = existing.send && !error.comment.send
+        ? {...error.comment, send: existing.send}
+        : error.comment;
+    }
+  }
+  askConflicts.set(commentId, {
+    body,
+    error: errorMessage(error),
+    conflict: true,
+  });
+  renderMarkers();
+  renderComments();
 }
 
-async function answerAsk(comment, choice) {
+async function removeAskConflictItems(commentId) {
+  askConflicts.delete(commentId);
+  if (!outbox) return;
+  const url = commentUrl(commentId);
+  const existing = await outbox.all().catch(() => []);
+  for (const entry of existing) {
+    if (entry.conflict && entry.answer_for === commentId
+      && entry.url === url && entry.token === token) {
+      await outbox.remove(entry.id).catch(() => {});
+    }
+  }
+}
+
+async function clearAskConflict(commentId) {
+  if (!review || askSaving.has(commentId)) return;
+  askSaving.add(commentId);
+  updateAskControls();
+  renderSendBar();
+  try {
+    await removeAskConflictItems(commentId);
+    if (outbox) await loadPendingNotes();
+    else {
+      renderMarkers();
+      renderComments();
+    }
+  } finally {
+    askSaving.delete(commentId);
+    updateAskControls();
+    renderSendBar();
+  }
+}
+
+async function answerAsk(comment, choice, {clearConflicts = false} = {}) {
   if (!review || !comment?.ask || askAnswerDisabled(comment)) return;
-  const body = {
-    answer: choice === null ? null : {choice, by: review.reviewer || 'Reviewer'},
-    seq: nextAskSeq(comment),
-  };
   const path = versionUrl(`api/comments/${encodeURIComponent(comment.id)}`, selectedVersion);
   askSaving.add(comment.id);
   updateAskControls();
   renderSendBar();
   try {
+    if (clearConflicts) await removeAskConflictItems(comment.id);
+    const fresh = review.comments.find((item) => item.id === comment.id) ?? comment;
+    const loadedRev = Number.isInteger(fresh?.ask?.rev) && fresh.ask.rev >= 0 ? fresh.ask.rev : 0;
+    const answer = choice === null ? null : {choice, by: review.reviewer || 'Reviewer'};
     if (!outbox) {
-      await api(path, {method: 'PATCH', body});
+      const body = {answer, base: loadedRev};
+      try {
+        await api(path, {method: 'PATCH', body});
+      } catch (error) {
+        if (error?.status === 409 && error?.code === 'answer_conflict') {
+          applyAskConflict(fresh.id, body, error);
+          return;
+        }
+        throw error;
+      }
+      askConflicts.delete(fresh.id);
       await loadReview();
       return;
     }
+    const url = commentUrl(fresh.id);
+    const existing = await outbox.all().catch(() => []);
+    const waitingForAsk = existing
+      .filter((entry) => !entry.error && entry.answer_for === fresh.id
+        && entry.url === url && entry.token === token)
+      .sort((a, b) => a.created - b.created);
+    const lastWaiting = waitingForAsk.at(-1);
+    const base = Number.isInteger(lastWaiting?.body?.base) && lastWaiting.body.base >= 0
+      ? lastWaiting.body.base + 1
+      : loadedRev;
+    const body = {answer, base};
     const id = offlineKit.newClientId();
-    const url = commentUrl(comment.id);
-    const item = {id, method: 'PATCH', url, token, answer_for: comment.id,
-      body, created: Date.now(), error: null};
+    const maxCreated = existing.reduce((max, entry) => Math.max(max, Number(entry.created) || 0), 0);
+    const item = {id, method: 'PATCH', url, token, answer_for: fresh.id,
+      body, created: Math.max(Date.now(), maxCreated + 1), error: null};
     const kept = await outbox.put(item).then(() => true, () => false);
     if (!kept) {
       if (!offline) {
-        await api(path, {method: 'PATCH', body});
+        try {
+          await api(path, {method: 'PATCH', body});
+        } catch (error) {
+          if (error?.status === 409 && error?.code === 'answer_conflict') {
+            applyAskConflict(fresh.id, body, error);
+            return;
+          }
+          throw error;
+        }
+        askConflicts.delete(fresh.id);
         await loadReview();
         return;
       }
       throw new Error('This device has no room to keep the answer offline. Try again when connected.');
-    }
-    const existing = await outbox.all().catch(() => []);
-    for (const old of existing) {
-      if (old.id !== id && old.answer_for === comment.id && old.url === url && old.token === token) {
-        await outbox.remove(old.id).catch(() => {});
-      }
     }
     if (offline) {
       await loadPendingNotes();
@@ -2847,6 +2927,7 @@ function buildAskRow(row, comment, top) {
   const sendLocked = ['sending', 'sent'].includes(comment.send?.state);
   const disabled = askAnswerDisabled(comment);
   const pendingAnswer = pendingAnswers.get(comment.id) ?? null;
+  const conflict = askConflictFor(comment);
 
   const card = document.createElement('section');
   card.className = 'question-card';
@@ -2906,7 +2987,24 @@ function buildAskRow(row, comment, top) {
     card.append(clipBox);
   }
 
-  if (answered) {
+  if (conflict) {
+    const conflictLine = document.createElement('p');
+    conflictLine.className = 'send-state failed ask-conflict';
+    conflictLine.textContent = `${conflict.error} Change it?`;
+    card.append(conflictLine);
+    const conflictActions = document.createElement('div');
+    conflictActions.className = 'ask-answer-actions ask-conflict-actions';
+    const myChoice = conflict.body?.answer?.choice ?? null;
+    const useLabel = myChoice === null ? 'Clear answer' : `Change to: ${myChoice}`;
+    const useMine = makeButton(useLabel, 'ask-conflict-use',
+      () => answerAsk(comment, myChoice, {clearConflicts: true}));
+    useMine.disabled = disabled;
+    const keepTheirs = makeButton('Keep theirs', 'ask-conflict-keep',
+      () => clearAskConflict(comment.id));
+    keepTheirs.disabled = askSaving.has(comment.id);
+    conflictActions.append(useMine, keepTheirs);
+    card.append(conflictActions);
+  } else if (answered) {
     const answerLine = document.createElement('p');
     answerLine.className = 'ask-answer';
     answerLine.textContent = askAnswerText(ask);
@@ -2930,7 +3028,7 @@ function buildAskRow(row, comment, top) {
     card.append(choices);
   }
 
-  if (pendingAnswer) {
+  if (pendingAnswer && !conflict) {
     const pendingLine = document.createElement('p');
     pendingLine.className = `send-state ${pendingAnswer.error ? 'failed' : 'pending'}`;
     pendingLine.textContent = pendingAnswer.error
@@ -2975,7 +3073,7 @@ function buildAskRow(row, comment, top) {
     row.append(spot);
   }
   row.append(card);
-  if (done || (answered && comment.send)) {
+  if (done || (answered && comment.send && (!conflict || sendLocked))) {
     const sendState = document.createElement('p');
     sendState.className = `send-state ${done ? 'done' : comment.send.state}`;
     sendState.textContent = done ? doneText(done) : sendStateLabel(comment.send);
@@ -2994,7 +3092,7 @@ function renderComments() {
     editState = null;
     clearSelection();
   }
-  const foldedCount = comments.filter((comment) => !noteOpen(comment)).length;
+  const foldedCount = comments.filter((comment) => !isOpenComment(comment)).length;
   el.doneToggle.hidden = foldedCount === 0;
   el.doneToggle.textContent = showDone ? `Hide ${foldedCount} done` : `Show ${foldedCount} done`;
   el.doneToggle.setAttribute('aria-expanded', String(showDone));
@@ -3004,10 +3102,11 @@ function renderComments() {
   const coverPins = review.cover ? coverPinNumbers(review.comments) : null;
   for (const comment of comments) {
     const {done} = comment;
-    const folded = !noteOpen(comment);
+    const conflict = Boolean(askConflictFor(comment));
+    const folded = !isOpenComment(comment);
     const locked = ['sending', 'sent'].includes(comment.send?.state) || Boolean(done);
     const row = document.createElement('li');
-    row.className = `comment${comment.ask ? ' ask' : ''}${done ? ' done' : ''}${comment.ask?.answer ? ' answered' : ''}${selectedId === comment.id ? ' selected' : ''}`;
+    row.className = `comment${comment.ask ? ' ask' : ''}${done ? ' done' : ''}${comment.ask?.answer && !conflict ? ' answered' : ''}${conflict ? ' conflict' : ''}${selectedId === comment.id ? ' selected' : ''}`;
     row.dataset.commentId = comment.id;
     const top = document.createElement('div');
     top.className = 'comment-top';
@@ -3184,6 +3283,7 @@ function renderReview(fresh, preserveStatus = false) {
     composePin = null;
     pinDrag = null;
     askClipSides.clear();
+    askConflicts.clear();
     el.pinLayer.hidden = true;
     el.compose.hidden = true;
     el.composeText.value = '';
@@ -3456,12 +3556,15 @@ async function loadPendingNotes() {
   const answersChanged = nextAnswers.size !== pendingAnswers.size
     || [...nextAnswers.entries()].some(([id, item]) => {
       const prev = pendingAnswers.get(id);
-      return !prev || prev.id !== item.id || prev.error !== item.error;
+      return !prev || prev.id !== item.id || prev.error !== item.error
+        || Boolean(prev.conflict) !== Boolean(item.conflict);
     });
   pendingNotes = nextNotes;
   pendingAnswers = nextAnswers;
-  if (answersChanged && review) renderComments();
-  else renderPendingNotes();
+  if (answersChanged && review) {
+    renderMarkers();
+    renderComments();
+  } else renderPendingNotes();
 }
 
 function renderOpenCount() {
@@ -3532,8 +3635,12 @@ async function setupOffline() {
   updateComposeSubmit();
   updateAskControls();
   flushOutbox = offlineKit.keepSyncing(outbox, async (result) => {
+    const prevConflicts = new Set([...pendingAnswers.values()]
+      .filter((item) => item.conflict).map((item) => item.id));
     await loadPendingNotes();
-    if (result.sent > 0) await loadReview().catch(() => {});
+    const newConflict = [...pendingAnswers.values()]
+      .some((item) => item.conflict && !prevConflicts.has(item.id));
+    if (result.sent > 0 || newConflict) await loadReview().catch(() => {});
   });
   await offlineKit.refreshWorker().catch(() => false);
   // The address changes when a version is chosen, so read it when it is needed.

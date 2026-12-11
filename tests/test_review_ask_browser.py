@@ -76,6 +76,13 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
     info = probe_media(media)
     mobile_store, digest = _seed_store(tmp_path / "mobile-store", media, before, after)
     desktop_store, _ = _seed_store(tmp_path / "desktop-store", media, before, after)
+    conflict_store, _ = _seed_store(tmp_path / "conflict-store", media, before, after)
+    conflict_store.add_ask(
+        digest,
+        info.facts(digest),
+        {"kind": "fix", "start_frame": 75, "text": "Keep the music under this line?"},
+        options=["Keep", "Drop music"],
+    )
 
     cover_info = probe_media(cover)
     cover_digest = sha256_file(cover)
@@ -95,7 +102,8 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
     mobile_server = ReviewServer(info, digest, None, mobile_store)
     desktop_server = ReviewServer(info, digest, None, desktop_store)
     cover_server = ReviewServer(cover_info, cover_digest, None, cover_store)
-    servers = (mobile_server, desktop_server, cover_server)
+    conflict_server = ReviewServer(info, digest, None, conflict_store)
+    servers = (mobile_server, desktop_server, cover_server, conflict_server)
     threads = [
         threading.Thread(target=server.serve_forever, daemon=True)
         for server in servers
@@ -108,17 +116,20 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
     try:
         result = subprocess.run(
             ["node", str(ROOT / "tests/js/review-ask-browser.mjs"),
-             mobile_server.url, desktop_server.url, cover_server.url,
+             mobile_server.url, desktop_server.url, cover_server.url, conflict_server.url,
              str(result_file), str(shots)],
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=120, check=False,
         )
         assert result.returncode == 0, result.stdout + result.stderr
         results = json.loads(result_file.read_text())
-        assert [item["name"] for item in results] == ["mobile", "desktop", "mobile-cover"]
+        assert [item["name"] for item in results] == [
+            "mobile", "desktop", "mobile-cover", "two-device-conflict",
+        ]
         assert results[0]["scrollBefore"] <= 390
         assert results[0]["scrollAfter"] <= 390
         assert results[2]["scrollWidth"] <= 390
+        assert results[3]["phoneScrollWidth"] <= 390
 
         for store in (mobile_store, desktop_store):
             asks = [comment for comment in store.comments(digest) if comment.ask is not None]
@@ -127,6 +138,16 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
             assert answer is not None
             assert answer["choice"] == "Keep"
             assert answer["by"]
+            assert asks[0].ask["rev"] == 1
+
+        conflict_asks = {
+            comment.id: comment for comment in conflict_store.comments(digest)
+            if comment.ask is not None
+        }
+        assert conflict_asks["c2"].ask["answer"]["choice"] == "Use the other take"
+        assert conflict_asks["c2"].ask["rev"] == 2
+        assert conflict_asks["c3"].ask["answer"]["choice"] == "Drop music"
+        assert conflict_asks["c3"].ask["rev"] == 2
 
         cover_asks = [
             comment for comment in cover_store.comments(cover_digest) if comment.ask is not None
@@ -136,6 +157,7 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
         assert cover_answer is not None
         assert cover_answer["choice"] == "Looks good"
         assert cover_answer["by"]
+        assert cover_asks[0].ask["rev"] == 1
 
         for name, expected_size in (
             ("mobile-ask.png", (390, 844)),
@@ -143,6 +165,7 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
             ("desktop-ask.png", (1440, 900)),
             ("desktop-answered.png", (1440, 900)),
             ("mobile-cover-ask.png", (390, 844)),
+            ("phone-conflict.png", (390, 844)),
         ):
             image = (shots / name).read_bytes()
             assert image[:8] == b"\x89PNG\r\n\x1a\n"

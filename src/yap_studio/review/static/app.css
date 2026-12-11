@@ -357,7 +357,7 @@ textarea::placeholder { color: #8a8a84; }
 .comment.ask .comment-text { margin: 8px 0 12px; color: var(--ink); }
 .comment.ask.done .comment-text, .comment.ask.answered .comment-text { color: var(--muted); }
 .comment.ask .question-options { margin-bottom: 0; }
-.comment.ask .question-options button, .ask-clip-toggle button, .ask-change { min-width: 44px; }
+.comment.ask .question-options button, .ask-clip-toggle button, .ask-change, .ask-answer-actions button { min-width: 44px; }
 .ask-clip { margin: 10px 0 12px; min-width: 0; }
 .ask-clip-toggle { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .ask-clip-toggle button[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
@@ -366,6 +366,7 @@ textarea::placeholder { color: #8a8a84; }
 .ask-answer-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .comment.ask .send-state { margin: 8px 0 10px; }
 .comment.ask .question-card .send-state { margin: 10px 0 0; }
+.comment.ask .question-card .ask-conflict { margin: 8px 0 0; font-weight: 600; color: var(--error); }
 .edit-box { margin-top: 12px; }
 .caption-fix { min-width: 0; max-width: 28rem; margin: 14px 0; padding: 16px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--surface); }
 .caption-fix h2 { margin: 0; font-size: 1rem; }

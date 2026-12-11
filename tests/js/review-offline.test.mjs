@@ -83,10 +83,49 @@ test('a retry after a lost response sends the same client id, so the server save
     {kind: 'fix', text: 'note 0123456789abcdef', start_frame: 1, client_id: '0123456789abcdef'});
 });
 
-test('postNote reports the server message for a refusal', async () => {
+test('postNote reports the server message and code for a refusal', async () => {
   const reply = await postNote(note('a', 1), async () => ({ok: false, status: 400,
-    json: async () => ({error: {message: 'text must contain 1 to 5000 characters'}})}));
-  assert.deepEqual(reply, {status: 400, message: 'text must contain 1 to 5000 characters'});
+    json: async () => ({error: {code: 'invalid_parameter', message: 'text must contain 1 to 5000 characters'}})}));
+  assert.deepEqual(reply, {status: 400, code: 'invalid_parameter',
+    message: 'text must contain 1 to 5000 characters'});
+  const bare = await postNote(note('a', 1), async () => ({ok: false, status: 400,
+    json: async () => ({error: {message: 'bad'}})}));
+  assert.deepEqual(bare, {status: 400, code: '', message: 'bad'});
+});
+
+test('syncOutbox marks a 409 answer_conflict and later same-ask items as conflict without retrying', async () => {
+  const askItem = (id, created, choice, base, commentId = 'c1') => ({
+    id, created, method: 'PATCH', answer_for: commentId,
+    url: `https://review.test/v/1/api/comments/${commentId}`, token: 'video-token',
+    body: {answer: {choice, by: 'Cat'}, base}, error: null,
+  });
+  const outbox = memoryOutbox([
+    askItem('a1', 1, 'Use the other take', 0, 'c1'),
+    askItem('a2', 2, 'Keep', 1, 'c1'),
+    askItem('other', 3, 'Yes', 0, 'c2'),
+  ]);
+  const sent = [];
+  const first = await syncOutbox(outbox, async (item) => {
+    sent.push(item.id);
+    if (item.id === 'a1') {
+      return {status: 409, code: 'answer_conflict', message: 'Answered on another device: Keep.'};
+    }
+    return {status: 200, code: '', message: ''};
+  });
+  assert.deepEqual(sent, ['a1', 'other']);
+  assert.deepEqual(first, {sent: 1, failed: 2, waiting: 0});
+  assert.equal(outbox.notes.get('a1').error, 'Answered on another device: Keep.');
+  assert.equal(outbox.notes.get('a1').conflict, true);
+  assert.equal(outbox.notes.get('a2').error, 'Answered on another device: Keep.');
+  assert.equal(outbox.notes.get('a2').conflict, true);
+  assert.equal(outbox.notes.has('other'), false);
+
+  const second = await syncOutbox(outbox, async (item) => {
+    sent.push(item.id);
+    return {status: 200, code: '', message: ''};
+  });
+  assert.deepEqual(second, {sent: 0, failed: 2, waiting: 0});
+  assert.deepEqual(sent, ['a1', 'other']);
 });
 
 test('client ids, sizes, storage text, page addresses and pending rows', () => {

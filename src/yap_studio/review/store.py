@@ -32,7 +32,7 @@ from yap_studio.review.model import (
     conform_comment,
     normalize_answer,
     normalize_ask_options,
-    normalize_ask_seq,
+    normalize_ask_rev,
     normalize_done,
     normalize_input,
     sorted_comments,
@@ -137,6 +137,20 @@ class CommentSentError(RoundConflictError):
             f"This note was sent in round {round_id} and can no longer be changed. "
             "Add a new note instead.", "comment_sent",
         )
+
+
+class AnswerConflictError(RoundConflictError):
+    """Report an ask whose answer changed on another device since this one loaded it."""
+
+    def __init__(self, comment: Comment) -> None:
+        self.comment = comment
+        answer = comment.ask["answer"] if comment.ask else None
+        message = (
+            f"Answered on another device: {answer['choice']}."
+            if answer is not None
+            else "The answer was cleared on another device."
+        )
+        super().__init__(message, "answer_conflict")
 
 
 class MediaHash(NamedTuple):
@@ -709,7 +723,7 @@ class ReviewStore:
                 "before": before_ref,
                 "after": after_ref,
                 "answer": None,
-                "seq": None,
+                "rev": 0,
             }
             comment = Comment(
                 f"c{review['next_id']}",
@@ -725,10 +739,10 @@ class ReviewStore:
             return comment
 
     def answer_ask(
-        self, sha256: str, comment_id: str, answer: dict | None, *, seq: int | None = None
+        self, sha256: str, comment_id: str, answer: dict | None, *, base: int | None = None
     ) -> Comment:
         """Save or clear a reviewer's answer to an agent ask, advancing updated_at."""
-        clean_seq = normalize_ask_seq(seq)
+        clean_base = None if base is None else normalize_ask_rev(base, "base")
         with self._write_lock():
             review = self._review(sha256)
             for position, item in enumerate(review["comments"]):
@@ -739,19 +753,14 @@ class ReviewStore:
                             "answer", "only a question from the agent takes an answer"
                         )
                     clean = normalize_answer(answer, current.ask["options"], at=self._timestamp())
-                    stored_seq = current.ask["seq"]
-                    if (
-                        clean_seq is not None
-                        and stored_seq is not None
-                        and clean_seq <= stored_seq
-                    ):
-                        return current
                     self._check_comment_lock(sha256, comment_id)
-                    next_seq = stored_seq if clean_seq is None else clean_seq
+                    current_rev = current.ask["rev"]
+                    if clean_base is not None and clean_base != current_rev:
+                        raise AnswerConflictError(current)
                     updated = replace(
                         current,
                         updated_at=self._next_updated_at(current.updated_at),
-                        ask={**current.ask, "answer": clean, "seq": next_seq},
+                        ask={**current.ask, "answer": clean, "rev": current_rev + 1},
                     )
                     review["comments"][position] = comment_to_dict(updated)
                     self._write(self._review_path(sha256), review)

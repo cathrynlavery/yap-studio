@@ -92,10 +92,20 @@ export async function postNote(item, fetcher = globalThis.fetch) {
     signal: AbortSignal.timeout?.(SEND_WAIT_MS),
   });
   let message = '';
+  let code = '';
   if (!response.ok) {
-    try { message = (await response.json()).error?.message ?? ''; } catch { /* Keep the status. */ }
+    try {
+      const payload = await response.json();
+      message = payload.error?.message ?? '';
+      code = payload.error?.code ?? '';
+    } catch { /* Keep the status. */ }
   }
-  return {status: response.status, message};
+  return {status: response.status, message, code};
+}
+
+function sameAskItem(a, b) {
+  return Boolean(a.answer_for) && b.answer_for === a.answer_for
+    && b.url === a.url && b.token === a.token;
 }
 
 /**
@@ -105,8 +115,19 @@ export async function postNote(item, fetcher = globalThis.fetch) {
 export async function syncOutbox(outbox, send = postNote) {
   const result = {sent: 0, failed: 0, waiting: 0};
   const items = (await outbox.all()).sort((a, b) => a.created - b.created);
+  const markLaterConflicts = async (index, source, error) => {
+    if (!source.answer_for) return;
+    for (const later of items.slice(index + 1)) {
+      if (!later.error && sameAskItem(source, later)) {
+        later.error = error;
+        later.conflict = true;
+        await outbox.put({...later});
+      }
+    }
+  };
   for (const [index, item] of items.entries()) {
     if (item.error) {
+      if (item.conflict) await markLaterConflicts(index, item, item.error);
       result.failed += 1;
       continue;
     }
@@ -119,7 +140,10 @@ export async function syncOutbox(outbox, send = postNote) {
       result.sent += 1;
     } else if (outcome && outcome.status >= 400 && outcome.status < 500
       && ![408, 429].includes(outcome.status)) {
-      await outbox.put({...item, error: outcome.message || `The server refused this note (${outcome.status}).`});
+      const error = outcome.message || `The server refused this note (${outcome.status}).`;
+      const conflict = outcome.status === 409 && outcome.code === 'answer_conflict';
+      await outbox.put(conflict ? {...item, error, conflict: true} : {...item, error});
+      if (conflict) await markLaterConflicts(index, item, error);
       result.failed += 1;
     } else {
       const rest = items.slice(index);

@@ -3,7 +3,7 @@ import {mkdir, writeFile} from 'node:fs/promises';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 
-async function run(mobileUrl, desktopUrl, coverUrl, resultFile, shots) {
+async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, shots) {
   const puppeteer = createRequire(import.meta.url)(process.env.YAP_STUDIO_PUPPETEER);
   const browser = await puppeteer.launch({
     executablePath: process.env.YAP_STUDIO_CHROME,
@@ -197,6 +197,207 @@ async function run(mobileUrl, desktopUrl, coverUrl, resultFile, shots) {
       assert.deepEqual(errors, []);
       results.push({name: 'mobile-cover', mobile: true, scrollWidth, coverShot});
       await page.close();
+    }
+
+    // Two-device conflict case on one server: slow-clock phone (390x844) + desktop (1440x900).
+    // Two separate browsers model two devices so neither tab backgrounds the other or shares IndexedDB.
+    {
+      const phoneBrowser = await puppeteer.launch({
+        executablePath: process.env.YAP_STUDIO_CHROME,
+        pipe: true,
+        headless: true,
+        args: ['--no-sandbox'],
+      });
+      const desktopContext = await browser.createBrowserContext();
+      try {
+        const phoneErrors = [];
+        const desktopErrors = [];
+        const openDevice = async (owner, {mobile, shiftMs = 0, errors}) => {
+          const page = await owner.newPage();
+          page.on('pageerror', (error) => errors.push(error.message));
+          if (shiftMs) {
+            await page.evaluateOnNewDocument((ms) => {
+              const RealDate = globalThis.Date;
+              const ShiftedDate = new Proxy(RealDate, {
+                construct(Target, args, newTarget) {
+                  return args.length
+                    ? Reflect.construct(Target, args, newTarget)
+                    : Reflect.construct(Target, [RealDate.now() - ms], newTarget);
+                },
+                apply() {
+                  return new RealDate(RealDate.now() - ms).toString();
+                },
+                get(Target, prop, receiver) {
+                  if (prop === 'now') return () => RealDate.now() - ms;
+                  return Reflect.get(Target, prop, receiver);
+                },
+              });
+              globalThis.Date = ShiftedDate;
+            }, shiftMs);
+          }
+          await page.setViewport(mobile
+            ? {width: 390, height: 844, isMobile: true, hasTouch: true}
+            : {width: 1440, height: 900, isMobile: false, hasTouch: false});
+          return page;
+        };
+
+        let phonePage = await openDevice(phoneBrowser,
+          {mobile: true, shiftMs: 10 * 60 * 1000, errors: phoneErrors});
+        let desktopPage = await openDevice(desktopContext,
+          {mobile: false, errors: desktopErrors});
+
+        const loadReady = async (page, askId) => {
+          await page.goto(conflictUrl);
+          await page.waitForFunction(() => document.getElementById('video').videoWidth > 0
+            && document.getElementById('video').readyState >= 2);
+          await page.waitForSelector(`#comment-list .comment.ask[data-comment-id="${askId}"]`);
+        };
+        const settle = (page) => page.evaluate(() => new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        const show = async (page, selector) => {
+          await page.$eval(selector, (element) => element.scrollIntoView({block: 'center'}));
+          await settle(page);
+        };
+        const press = async (page, selector, mobile) => {
+          await show(page, selector);
+          if (mobile) await page.tap(selector);
+          else await page.click(selector);
+        };
+        const waitPatch = (page) => page.waitForResponse((response) =>
+          response.url().includes('/api/comments/') && response.request().method() === 'PATCH');
+
+        // Load both devices before either answers (sequentially so the loopback listen backlog stays clear).
+        await loadReady(phonePage, 'c2');
+        await loadReady(desktopPage, 'c2');
+        const [phoneNow, desktopNow] = await Promise.all([
+          phonePage.evaluate(() => Date.now()),
+          desktopPage.evaluate(() => Date.now()),
+        ]);
+        assert.ok(desktopNow - phoneNow > 9 * 60 * 1000,
+          `phone clock must be ~10m behind desktop (${desktopNow - phoneNow} ms)`);
+
+        // Desktop answers "Keep" first on c2.
+        const desktopFirstPatch = waitPatch(desktopPage);
+        await press(desktopPage,
+          '#comment-list .comment.ask[data-comment-id="c2"] .question-options button:nth-child(1)',
+          false);
+        assert.equal((await desktopFirstPatch).status(), 200);
+        await desktopPage.waitForFunction(() =>
+          !document.querySelector('#comment-list .comment.ask[data-comment-id="c2"]'));
+
+        // Slow-clock phone taps "Use the other take" next: server must 409 and phone shows conflict.
+        const phoneConflictPatch = waitPatch(phonePage);
+        await press(phonePage,
+          '#comment-list .comment.ask[data-comment-id="c2"] .question-options button:nth-child(2)',
+          true);
+        assert.equal((await phoneConflictPatch).status(), 409);
+
+        await phonePage.waitForSelector(
+          '#comment-list .comment.ask[data-comment-id="c2"] .ask-conflict-use:not(:disabled)');
+        assert.equal(
+          await phonePage.$('#done-list .comment.ask[data-comment-id="c2"]'),
+          null,
+          'conflicting ask must remain open, not folded',
+        );
+        const conflictText = await phonePage.$eval(
+          '#comment-list .comment.ask[data-comment-id="c2"] .ask-conflict',
+          (node) => node.textContent,
+        );
+        assert.equal(conflictText, 'Answered on another device: Keep. Change it?');
+
+        const conflictButtons = await phonePage.$$eval(
+          '#comment-list .comment.ask[data-comment-id="c2"] .ask-conflict-actions button',
+          (buttons) => buttons.map((button) => {
+            const {width: w, height: h} = button.getBoundingClientRect();
+            return {text: button.textContent, width: w, height: h};
+          }),
+        );
+        assert.deepEqual(
+          conflictButtons.map((item) => item.text),
+          ['Change to: Use the other take', 'Keep theirs'],
+        );
+        for (const box of conflictButtons) {
+          assert.ok(box.width >= 44 && box.height >= 44, JSON.stringify(box));
+        }
+
+        const phoneScrollWidth = await phonePage.evaluate(() =>
+          document.scrollingElement.scrollWidth);
+        assert.ok(phoneScrollWidth <= 390, `conflict overflow: ${phoneScrollWidth}`);
+
+        await phonePage.waitForFunction(() => {
+          const video = document.querySelector(
+            '#comment-list .comment.ask[data-comment-id="c2"] .ask-clip-video');
+          return video && video.videoWidth > 0 && video.readyState >= 2;
+        });
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        await settle(phonePage);
+
+        const conflictShot = join(shots, 'phone-conflict.png');
+        await show(phonePage, '#comment-list .comment.ask[data-comment-id="c2"]');
+        await phonePage.screenshot({path: conflictShot});
+
+        // Phone taps "Change to: Use the other take" -> applies on rev 1 -> stored as rev 2.
+        const phoneResolvePatch = waitPatch(phonePage);
+        await press(phonePage,
+          '#comment-list .comment.ask[data-comment-id="c2"] .ask-conflict-use',
+          true);
+        assert.equal((await phoneResolvePatch).status(), 200);
+        await phonePage.waitForFunction(() =>
+          !document.querySelector('#comment-list .comment.ask[data-comment-id="c2"]')
+          && Boolean(document.querySelector('#done-list .comment.ask[data-comment-id="c2"]')));
+
+        // Reverse order on c3: fresh pages on both devices before either answers, phone first, desktop second.
+        await Promise.all([phonePage.close(), desktopPage.close()]);
+        phonePage = await openDevice(phoneBrowser,
+          {mobile: true, shiftMs: 10 * 60 * 1000, errors: phoneErrors});
+        desktopPage = await openDevice(desktopContext,
+          {mobile: false, errors: desktopErrors});
+        await loadReady(phonePage, 'c3');
+        await loadReady(desktopPage, 'c3');
+
+        const phoneFirstPatch = waitPatch(phonePage);
+        await press(phonePage,
+          '#comment-list .comment.ask[data-comment-id="c3"] .question-options button:nth-child(1)',
+          true);
+        assert.equal((await phoneFirstPatch).status(), 200);
+        await phonePage.waitForFunction(() =>
+          !document.querySelector('#comment-list .comment.ask[data-comment-id="c3"]'));
+
+        const desktopConflictPatch = waitPatch(desktopPage);
+        await press(desktopPage,
+          '#comment-list .comment.ask[data-comment-id="c3"] .question-options button:nth-child(2)',
+          false);
+        assert.equal((await desktopConflictPatch).status(), 409);
+
+        await desktopPage.waitForSelector(
+          '#comment-list .comment.ask[data-comment-id="c3"] .ask-conflict-use:not(:disabled)');
+        const desktopConflictText = await desktopPage.$eval(
+          '#comment-list .comment.ask[data-comment-id="c3"] .ask-conflict',
+          (node) => node.textContent,
+        );
+        assert.equal(desktopConflictText, 'Answered on another device: Keep. Change it?');
+
+        const desktopResolvePatch = waitPatch(desktopPage);
+        await press(desktopPage,
+          '#comment-list .comment.ask[data-comment-id="c3"] .ask-conflict-use',
+          false);
+        assert.equal((await desktopResolvePatch).status(), 200);
+        await desktopPage.waitForFunction(() =>
+          !document.querySelector('#comment-list .comment.ask[data-comment-id="c3"]')
+          && Boolean(document.querySelector('#done-list .comment.ask[data-comment-id="c3"]')));
+
+        assert.deepEqual(phoneErrors, []);
+        assert.deepEqual(desktopErrors, []);
+        results.push({
+          name: 'two-device-conflict',
+          mobile: true,
+          phoneScrollWidth,
+          conflictShot,
+        });
+      } finally {
+        await phoneBrowser.close();
+        await desktopContext.close();
+      }
     }
 
     await writeFile(resultFile, JSON.stringify(results, null, 2));
