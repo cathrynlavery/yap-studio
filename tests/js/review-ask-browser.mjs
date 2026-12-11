@@ -269,6 +269,12 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
         // Load both devices before either answers (sequentially so the loopback listen backlog stays clear).
         await loadReady(phonePage, 'c2');
         await loadReady(desktopPage, 'c2');
+        const sendBefore = await phonePage.evaluate(() => ({
+          barHidden: document.getElementById('send-bar').hidden,
+          disabled: document.getElementById('send-notes').disabled,
+          blockedHidden: document.getElementById('send-blocked').hidden,
+        }));
+        assert.deepEqual(sendBefore, {barHidden: false, disabled: false, blockedHidden: true});
         const [phoneNow, desktopNow] = await Promise.all([
           phonePage.evaluate(() => Date.now()),
           desktopPage.evaluate(() => Date.now()),
@@ -324,6 +330,21 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
           document.scrollingElement.scrollWidth);
         assert.ok(phoneScrollWidth <= 390, `conflict overflow: ${phoneScrollWidth}`);
 
+        const sendDuring = await phonePage.evaluate(() => ({
+          disabled: document.getElementById('send-notes').disabled,
+          blockedHidden: document.getElementById('send-blocked').hidden,
+          blockedText: document.getElementById('send-blocked').textContent,
+        }));
+        assert.deepEqual(sendDuring, {
+          disabled: true,
+          blockedHidden: false,
+          blockedText: 'Settle the answer from another device first.',
+        });
+
+        const sendBlockedShot = join(shots, 'phone-send-blocked.png');
+        await show(phonePage, '#send-bar');
+        await phonePage.screenshot({path: sendBlockedShot});
+
         await phonePage.waitForFunction(() => {
           const video = document.querySelector(
             '#comment-list .comment.ask[data-comment-id="c2"] .ask-clip-video');
@@ -344,7 +365,9 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
         assert.equal((await phoneResolvePatch).status(), 200);
         await phonePage.waitForFunction(() =>
           !document.querySelector('#comment-list .comment.ask[data-comment-id="c2"]')
-          && Boolean(document.querySelector('#done-list .comment.ask[data-comment-id="c2"]')));
+          && Boolean(document.querySelector('#done-list .comment.ask[data-comment-id="c2"]'))
+          && !document.getElementById('send-notes').disabled
+          && document.getElementById('send-blocked').hidden);
 
         // Reverse order on c3: fresh pages on both devices before either answers, phone first, desktop second.
         await Promise.all([phonePage.close(), desktopPage.close()]);
@@ -393,6 +416,7 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
           mobile: true,
           phoneScrollWidth,
           conflictShot,
+          sendBlockedShot,
         });
       } finally {
         await phoneBrowser.close();

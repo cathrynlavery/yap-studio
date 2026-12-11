@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import threading
@@ -11,7 +12,11 @@ from pathlib import Path
 
 import pytest
 
+from yap_studio.feedback.versions import save_version
+from yap_studio.project.model import CutWords
+from yap_studio.project.receipts import projection_sha256
 from yap_studio.receipt import sha256_file
+from yap_studio.review.launch import version_video
 from yap_studio.review.media import probe_media
 from yap_studio.review.server import ReviewServer
 from yap_studio.review.store import ReviewStore
@@ -60,6 +65,71 @@ def _seed_store(store_dir: Path, media: Path, before: Path, after: Path) -> tupl
     return store, digest
 
 
+def _seed_conflict_project(
+    project_dir: Path, store_dir: Path, media: Path, before: Path, after: Path,
+) -> tuple[ReviewStore, ReviewServer, str]:
+    project_dir.mkdir(parents=True, exist_ok=True)
+    for rel, data in (
+        ("project.json", {"schema": "yap-studio/project@1", "name": "sample-video",
+                          "takes": [{"id": "t1", "path": "takes/t1.mp4"}]}),
+        ("edit.json", {"schema": "yap-studio/edit@1", "words_sha256": {}, "segments": []}),
+        ("timeline/agent.json", {"schema": "yap-studio/timeline@1", "elements": []}),
+        ("cut/cut-words.json", CutWords("output", {}, ()).to_dict()),
+        ("cut/spans.json", {"fps": "30/1", "segments": []}),
+    ):
+        target = project_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data) + "\n", encoding="utf-8")
+    shutil.copyfile(media, project_dir / "cut" / "cut.mp4")
+    (project_dir / "cut" / "receipt.json").write_text(
+        json.dumps({
+            "schema": "yap-studio/stage-receipt@1",
+            "status": "verified",
+            "inputs": {
+                "edit.json": sha256_file(project_dir / "edit.json"),
+                "removals:applied": projection_sha256([]),
+                "take:t1": "b" * 64,
+                "words:t1": "a" * 64,
+            },
+            "outputs": [
+                {"path": name, "sha256": sha256_file(project_dir / name)}
+                for name in ("cut/cut.mp4", "cut/spans.json", "cut/cut-words.json")
+            ],
+            "plan": {
+                "fps": "30/1",
+                "total_frames": 90,
+                "pieces": [{"segment_id": "s1", "take": "t1", "out_f0": 0, "n_frames": 90,
+                            "src_t0": "0", "src_t1": "3"}],
+            },
+        }) + "\n",
+        encoding="utf-8",
+    )
+    save_version(project_dir)
+    store = ReviewStore(store_dir)
+    video = version_video([str(project_dir)], store, lambda _: [])
+    digest = video.sha256
+    facts = video.media.facts(digest)
+    store.add_comment(
+        digest, facts, {"kind": "fix", "start_frame": 15, "text": "Trim the pause at the start."}
+    )
+    store.add_ask(
+        digest,
+        facts,
+        {"kind": "fix", "start_frame": 45, "text": "Should we keep this opening take or switch?"},
+        options=["Keep", "Use the other take"],
+        before=before,
+        after=after,
+    )
+    store.add_ask(
+        digest,
+        facts,
+        {"kind": "fix", "start_frame": 75, "text": "Keep the music under this line?"},
+        options=["Keep", "Drop music"],
+    )
+    server = ReviewServer(video.media, digest, None, store, series=video.series)
+    return store, server, digest
+
+
 def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
     assert os.environ.get("YAP_STUDIO_PUPPETEER"), "Puppeteer is required in CI"
     assert os.environ.get("YAP_STUDIO_CHROME"), "Chrome is required in CI"
@@ -76,12 +146,8 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
     info = probe_media(media)
     mobile_store, digest = _seed_store(tmp_path / "mobile-store", media, before, after)
     desktop_store, _ = _seed_store(tmp_path / "desktop-store", media, before, after)
-    conflict_store, _ = _seed_store(tmp_path / "conflict-store", media, before, after)
-    conflict_store.add_ask(
-        digest,
-        info.facts(digest),
-        {"kind": "fix", "start_frame": 75, "text": "Keep the music under this line?"},
-        options=["Keep", "Drop music"],
+    conflict_store, conflict_server, conflict_digest = _seed_conflict_project(
+        tmp_path / "conflict-project", tmp_path / "conflict-store", media, before, after
     )
 
     cover_info = probe_media(cover)
@@ -102,7 +168,6 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
     mobile_server = ReviewServer(info, digest, None, mobile_store)
     desktop_server = ReviewServer(info, digest, None, desktop_store)
     cover_server = ReviewServer(cover_info, cover_digest, None, cover_store)
-    conflict_server = ReviewServer(info, digest, None, conflict_store)
     servers = (mobile_server, desktop_server, cover_server, conflict_server)
     threads = [
         threading.Thread(target=server.serve_forever, daemon=True)
@@ -141,7 +206,7 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
             assert asks[0].ask["rev"] == 1
 
         conflict_asks = {
-            comment.id: comment for comment in conflict_store.comments(digest)
+            comment.id: comment for comment in conflict_store.comments(conflict_digest)
             if comment.ask is not None
         }
         assert conflict_asks["c2"].ask["answer"]["choice"] == "Use the other take"
@@ -166,6 +231,7 @@ def test_review_ask_phone_and_desktop(tmp_path: Path) -> None:
             ("desktop-answered.png", (1440, 900)),
             ("mobile-cover-ask.png", (390, 844)),
             ("phone-conflict.png", (390, 844)),
+            ("phone-send-blocked.png", (390, 844)),
         ):
             image = (shots / name).read_bytes()
             assert image[:8] == b"\x89PNG\r\n\x1a\n"

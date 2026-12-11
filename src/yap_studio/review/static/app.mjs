@@ -84,6 +84,7 @@ const el = {
   mapStatus: $('map-status'), mapCandidates: $('map-candidates'),
   earlierThreads: $('earlier-threads'), threadList: $('thread-list'),
   sendBar: $('send-bar'), draftCount: $('draft-count'), sendNotes: $('send-notes'),
+  sendBlocked: $('send-blocked'),
   roundList: $('round-list'), homeLink: $('home-link'), sendNext: $('send-next'),
   versionNote: $('version-note'),
   removed: $('removed-section'), removedCount: $('removed-count'),
@@ -200,6 +201,7 @@ const askConflictFor = (comment) => {
   if (queued?.conflict) return queued;
   return askConflicts.get(comment.id) ?? null;
 };
+const hasAskConflict = () => (review?.comments ?? []).some((comment) => Boolean(askConflictFor(comment)));
 const isOpenComment = (comment) => noteOpen(comment) || Boolean(askConflictFor(comment));
 const openComments = () => (review?.comments ?? []).filter(isOpenComment);
 const mediaChangedMessage = () => `This ${review?.cover ? 'cover' : 'video'} changed after the page opened. Ask ${agentName()} to open the review again to see the new one.`;
@@ -2375,12 +2377,17 @@ function renderSendBar() {
   el.sendBar.hidden = !series?.project;
   if (!series?.project) return;
   el.draftCount.textContent = draftNotesText(review.comments, series.questions);
+  const sendBlocked = hasAskConflict();
   el.sendNotes.disabled = offline || releaseBusy || roundBusy || answerBusy || composeBusy
     || Boolean(editState) || switchingVersion || tasteSaving.size > 0 || voiceFixSaving.size > 0
-    || askSaving.size > 0 || review.media_changed
+    || askSaving.size > 0 || sendBlocked || review.media_changed
     || (!(review.comments ?? []).some((item) => noteSendable(item) && item.send?.state === 'draft')
       && !series.questions?.some((item) => item.state === 'answered'))
     || series.rounds.some((item) => item.version === selectedVersion && item.status === 'sending');
+  if (el.sendBlocked) {
+    el.sendBlocked.hidden = !sendBlocked;
+    el.sendBlocked.textContent = sendBlocked ? 'Settle the answer from another device first.' : '';
+  }
   el.roundList.replaceChildren();
   for (const round of series.rounds) {
     const row = document.createElement('div');
@@ -2409,7 +2416,7 @@ function renderSendBar() {
 
 async function submitRound(round = null) {
   if (offline || releaseBusy || roundBusy || answerBusy || composeBusy || editState || switchingVersion
-    || askSaving.size > 0 || !review?.series?.project) return;
+    || askSaving.size > 0 || (!round && hasAskConflict()) || !review?.series?.project) return;
   roundBusy = true;
   renderSendBar();
   renderVersions();
@@ -2801,6 +2808,7 @@ function applyAskConflict(commentId, body, error) {
   });
   renderMarkers();
   renderComments();
+  renderSendBar();
 }
 
 async function removeAskConflictItems(commentId) {
@@ -3570,6 +3578,7 @@ async function loadPendingNotes() {
   if (answersChanged && review) {
     renderMarkers();
     renderComments();
+    renderSendBar();
   } else renderPendingNotes();
 }
 

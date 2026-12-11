@@ -290,6 +290,7 @@ h2 { margin: 0; font-size: 1rem; }
 .send-actions, .round-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .send-actions span { flex: 1 1 120px; }
 .send-bar button { min-height: 44px; max-width: 100%; }
+.send-blocked { margin: 10px 0 0; color: var(--error); font-size: 0.86rem; line-height: 1.45; overflow-wrap: anywhere; }
 .round-list { display: grid; gap: 12px; }
 .round-row { margin-top: 12px; }
 .round-row span { flex: 1 1 150px; min-width: 0; overflow-wrap: anywhere; line-height: 1.5; }

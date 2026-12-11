@@ -257,6 +257,7 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
   };
   let nextId = 1;
   const patches = [];
+  const posts = [];
   const directApiPatches = [];
   let flushCalls = 0;
   let runningFlush = null;
@@ -285,6 +286,11 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
     setInterval() {}, clearInterval() {}, setTimeout() {}, clearTimeout() {},
     fetch: async (path, options = {}) => {
       if (failNetwork) throw new TypeError('offline');
+      if (options.method === 'POST') {
+        const body = options.body ? JSON.parse(options.body) : null;
+        posts.push({path, body});
+        return {ok: true, status: 202, json: async () => ({})};
+      }
       if (options.method === 'PATCH') {
         const body = JSON.parse(options.body);
         patches.push({path, body});
@@ -335,7 +341,7 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
         return origApi(path, options);
       };
       globalThis.page = {
-        renderReview, loadReview, renderSendBar, loadPendingNotes, answerAsk,
+        renderReview, loadReview, renderSendBar, loadPendingNotes, answerAsk, submitRound,
         setOffline, setOutbox: (box, flush) => {
           outbox = box;
           flushOutbox = flush ?? null;
@@ -364,7 +370,7 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
   if (offlineInitial) context.page.setOffline(true);
   context.page.renderReview(structuredClone(current));
   return {
-    element, patches, directApiPatches, puts, removed, store, context, triggerFlush,
+    element, patches, posts, directApiPatches, puts, removed, store, context, triggerFlush,
     get flushCalls() { return flushCalls; },
     setNetworkFail: (value) => { failNetwork = value; },
     setCurrent: (next) => { current = structuredClone(next); },
@@ -896,4 +902,98 @@ test('syncOutbox retries an ask answer after a lost reply without conflict and a
   assert.ok(foldedAsk);
   assert.equal(foldedAsk.findAll((node) => node.className === 'ask-answer')[0].textContent,
     'Answered: Use the other take · Cat');
+});
+
+test('Send notes is disabled with reason while an ask has an unresolved conflict (outbox and no-outbox)', async () => {
+  const failedRound = {
+    id: 'n1', version: 1, status: 'failed', step: null, batch: null,
+    error: {message: 'Try again later.'}, attempts: 1,
+    comments: [], answers: [], created_at: '2026-12-10T10:00:00Z', updated_at: '2026-12-10T10:00:00Z',
+  };
+  const makeProjectReview = () => ({
+    agent: 'claude-code',
+    media: {name: 'sample.mp4', sha256: 'hash1', duration_s: 10, cfr: false},
+    comments: [
+      {id: 'c1', kind: 'fix', target: null, text: 'Trim the pause', start_frame: null, end_frame: null,
+        start_s: 1, end_s: null, request: null, updated_at: '2026-12-10T10:00:00Z', send: {state: 'draft'}},
+      makeAsk('c2', {options: ['Keep', 'Use the other take'], start_s: 2, rev: 0, send: {state: 'draft'}}),
+    ],
+    previous: null, text: '', media_changed: false, reviewer: 'Cat',
+    series: {
+      project: true, current: 1, current_version: 1, newest: 1,
+      versions: [{number: 1, name: 'sample-v1.mp4', final: false}],
+      rounds: [failedRound], threads: [], questions: [],
+    },
+    decision: null,
+  });
+
+  // Outbox path: conflict disables Send notes, blocks new round, allows failed-round retry, and clears on Keep theirs.
+  const outboxPage = createAskPage({reviewData: makeProjectReview()});
+  assert.equal(outboxPage.element('send-notes').disabled, false);
+  assert.equal(outboxPage.element('send-blocked').hidden, true);
+  assert.equal(outboxPage.element('send-blocked').textContent, '');
+
+  const serverUpdated = makeProjectReview();
+  serverUpdated.comments[1].ask.answer = {choice: 'Keep', by: 'Other', at: '2026-12-10T10:05:00Z'};
+  serverUpdated.comments[1].ask.rev = 1;
+  serverUpdated.comments[1].ask.request_id = 'other-dev-1';
+  outboxPage.setCurrent(serverUpdated);
+
+  const askRow = outboxPage.element('comment-list').children.find((node) => node.dataset.commentId === 'c2');
+  const otherBtn = askRow.findAll((node) => node.className === 'question-options')[0].children[1];
+  await otherBtn.listeners.click[0]({stopPropagation() {}});
+
+  assert.equal(outboxPage.element('send-notes').disabled, true);
+  assert.equal(outboxPage.element('send-blocked').hidden, false);
+  assert.equal(outboxPage.element('send-blocked').textContent,
+    'Settle the answer from another device first.');
+
+  await outboxPage.context.page.submitRound();
+  assert.equal(outboxPage.posts.length, 0, 'submitRound must not POST api/rounds while conflicted');
+
+  // Failed-round retry stays enabled and still posts its retry route.
+  const retryBtn = outboxPage.element('round-list')
+    .findAll((node) => node.tagName === 'BUTTON' && node.textContent === 'Try again')[0];
+  assert.ok(retryBtn);
+  assert.equal(retryBtn.disabled, false);
+  await outboxPage.context.page.submitRound(failedRound);
+  assert.equal(outboxPage.posts.length, 1);
+  assert.equal(outboxPage.posts[0].path, 'api/rounds/n1/retry?version=1');
+
+  const keepBtn = outboxPage.element('comment-list').children
+    .find((node) => node.dataset.commentId === 'c2')
+    .findAll((node) => node.className.split(' ').includes('ask-conflict-keep'))[0];
+  await keepBtn.listeners.click[0]({stopPropagation() {}});
+
+  assert.equal(outboxPage.element('send-notes').disabled, false);
+  assert.equal(outboxPage.element('send-blocked').hidden, true);
+  assert.equal(outboxPage.element('send-blocked').textContent, '');
+
+  // No-outbox 409 path: conflict disables Send notes, blocks submitRound, and clears on Change to.
+  const directPage = createAskPage({reviewData: makeProjectReview(), useOutbox: false});
+  assert.equal(directPage.element('send-notes').disabled, false);
+  assert.equal(directPage.element('send-blocked').hidden, true);
+
+  directPage.setCurrent(serverUpdated);
+  const directAskRow = directPage.element('comment-list').children
+    .find((node) => node.dataset.commentId === 'c2');
+  const directOtherBtn = directAskRow.findAll((node) => node.className === 'question-options')[0].children[1];
+  await directOtherBtn.listeners.click[0]({stopPropagation() {}});
+
+  assert.equal(directPage.element('send-notes').disabled, true);
+  assert.equal(directPage.element('send-blocked').hidden, false);
+  assert.equal(directPage.element('send-blocked').textContent,
+    'Settle the answer from another device first.');
+
+  await directPage.context.page.submitRound();
+  assert.equal(directPage.posts.length, 0);
+
+  const changeToBtn = directPage.element('comment-list').children
+    .find((node) => node.dataset.commentId === 'c2')
+    .findAll((node) => node.className.split(' ').includes('ask-conflict-use'))[0];
+  await changeToBtn.listeners.click[0]({stopPropagation() {}});
+
+  assert.equal(directPage.element('send-notes').disabled, false);
+  assert.equal(directPage.element('send-blocked').hidden, true);
+  assert.equal(directPage.element('send-blocked').textContent, '');
 });
