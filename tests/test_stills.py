@@ -31,7 +31,7 @@ from yap_studio.errors import ValidationError
 from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
 from yap_studio.project.status import ProjectContext
 from yap_studio.stages import assemble as stage
-from yap_studio.stages import assemble_picture, stills
+from yap_studio.stages import assemble_picture, stills, tall_box
 from yap_studio.stages.captions import captions
 from yap_studio.stages.graphics import graphics
 from yap_studio.stages.music import music
@@ -834,3 +834,107 @@ def test_face_check_skips_insert_empty_frames_and_mapping_errors(
     assert "faces not measured" in face_fb["message"]
     assert "captions" in face_fb["message"]
     assert doc_fallback["failed"] == 0
+
+
+def test_scroll_overlay_still_shows_midpoint_scroll_offset(project: Path) -> None:
+    box = (120, 400, 400, 400)
+    bx, by, bw, bh = box
+    # 400x1600 tall page (4x box height) with distinct 200 px horizontal colour bands:
+    # 0..200 red, 200..400 green, 400..600 blue, 600..800 yellow, 800..1600 cyan.
+    page = overlay_image(
+        project / "scroll-page.png",
+        "color=red:s=400x1600,"
+        "drawbox=x=0:y=200:w=400:h=200:c=green:t=fill,"
+        "drawbox=x=0:y=400:w=400:h=200:c=blue:t=fill,"
+        "drawbox=x=0:y=600:w=400:h=200:c=yellow:t=fill,"
+        "drawbox=x=0:y=800:w=400:h=800:c=cyan:t=fill",
+    )
+    fragment = project / "scroll-overlay-fragment.json"
+    write_json(fragment, {
+        "schema": "yap-studio/timeline@1",
+        "elements": [{
+            "id": "broll-scroll",
+            "kind": "overlay",
+            "start": {"time": 0.2},
+            "hold_s": 3.0,
+            "media": {"path": page.name, "sha256": receipt.sha256_file(page)},
+            "placement": "box",
+            "box": list(box),
+            "fit": "cover",
+            "motion": "scroll",
+        }],
+    })
+    resolved = add_timeline(project, fragment, lane="broll").require_valid()
+    captions(project)
+    graphics(project)
+    music(project)
+
+    item, = resolved.elements
+    frames = item.end_frame - item.start_frame
+    page_h = tall_box.page_height(400, 1600, bw)
+
+    doc = _run_stills(project, retained_name="retained-scroll")
+    assert doc["failed"] == 0, f"unexpected failures: {stills.failure_lines(doc)}"
+    entry, = doc["stills"]
+    assert entry["id"] == "broll-scroll"
+    assert _check_map(entry)["stills.whole"]["status"] == "skipped"
+
+    local_m = entry["frame"] - item.start_frame
+    expected_offset = tall_box.scroll_offsets(frames, page_h, bh)[local_m]
+    assert expected_offset == 388
+
+    still_raw = ffmpeg.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(project / entry["image"]),
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ], timeout_s=60, binary=True).stdout
+    still_px = np.frombuffer(still_raw, dtype=np.uint8).reshape(1920, 1080, 3)
+    box_px = still_px[by : by + bh, bx : bx + bw]
+
+    # At offset 388: box rows 0..12 are green (388..400), rows 12..212 are blue (400..600),
+    # and rows 212..400 are yellow (600..788). At offset 0 (top), rows 0..200 would be red.
+    blue_band = box_px[40:180, 40:360]
+    assert float(blue_band[:, :, 2].mean()) > 200.0
+    assert float(blue_band[:, :, 0].mean()) < 40.0
+    assert float(blue_band[:, :, 1].mean()) < 40.0
+
+    yellow_band = box_px[240:380, 40:360]
+    assert float(yellow_band[:, :, 0].mean()) > 200.0
+    assert float(yellow_band[:, :, 1].mean()) > 200.0
+    assert float(yellow_band[:, :, 2].mean()) < 40.0
+
+    # Verify the band boundaries sit at the exact scroll offset (within 1 px for yuv420p chroma).
+    blue_rows = np.flatnonzero(
+        (box_px[:, 200, 2] > 180) & (box_px[:, 200, 0] < 60) & (box_px[:, 200, 1] < 60)
+    )
+    assert abs(int(blue_rows[0]) - (400 - expected_offset)) <= 1
+    assert abs(int(blue_rows[-1]) - (600 - expected_offset - 1)) <= 1
+
+    # Non-scroll drift overlays must still keep drift motion off in stills.
+    drift_img = overlay_image(
+        project / "drift-box.png",
+        "color=red:s=400x400,drawbox=x=20:y=20:w=360:h=360:c=blue:t=fill",
+    )
+    drift_pngs: dict[str, bytes] = {}
+    for motion in ("none", "drift"):
+        write_json(fragment, {
+            "schema": "yap-studio/timeline@1",
+            "elements": [{
+                "id": f"broll-{motion}",
+                "kind": "overlay",
+                "start": {"time": 0.2},
+                "hold_s": 1.0,
+                "media": {"path": drift_img.name, "sha256": receipt.sha256_file(drift_img)},
+                "placement": "box",
+                "box": list(box),
+                "fit": "cover",
+                "motion": motion,
+            }],
+        })
+        add_timeline(project, fragment, lane="broll", replace_lane=True).require_valid()
+        captions(project)
+        graphics(project)
+        music(project)
+        motion_doc = _run_stills(project, retained_name=f"retained-{motion}")
+        drift_pngs[motion] = (project / motion_doc["stills"][0]["image"]).read_bytes()
+    assert drift_pngs["drift"] == drift_pngs["none"]
+

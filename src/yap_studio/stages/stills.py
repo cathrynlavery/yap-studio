@@ -384,22 +384,38 @@ def _render_still(
         media_path = retained / graphic.element.payload["media"]["path"]
         media_source = _cached_source(media_path, owner=graphic.id, cache=source_cache)
         local_m = m - graphic.start_frame
-        local_item = _local_media_item(graphic.element, media_source, local_m)
-        page = local_item.payload.get("motion") == "scroll"
-        input_args = (
-            ("-loop", "1", "-framerate", str(FPS))
-            if media_source.image and not media_source.still and not page
-            else ()
-        )
-        overlay = graph.filter(
-            graph.input(media_source, input_args=input_args, element=local_item),
-            _overlay_filters(
-                media_source, local_item, image=media_source.image, fade=False, motion=False,
-            ),
-        )
-        overlay = graph.filter(overlay, "trim=end_frame=1,setpts=0,setsar=1")
+        page = graphic.element.payload.get("motion") == "scroll"
+        if page:
+            frames = graphic.element.end_frame - graphic.element.start_frame
+            target_f = max(0, min(local_m, frames - 1)) if frames > 0 else 0
+            overlay = graph.filter(
+                graph.input(media_source, element=graphic.element),
+                _overlay_filters(
+                    media_source, graphic.element,
+                    image=media_source.image, fade=False, motion=True,
+                ),
+            )
+            overlay = graph.filter(
+                overlay,
+                f"trim=start_frame={target_f}:end_frame={target_f + 1},setpts=0,setsar=1",
+            )
+        else:
+            local_item = _local_media_item(graphic.element, media_source, local_m)
+            input_args = (
+                ("-loop", "1", "-framerate", str(FPS))
+                if media_source.image and not media_source.still
+                else ()
+            )
+            overlay = graph.filter(
+                graph.input(media_source, input_args=input_args, element=local_item),
+                _overlay_filters(
+                    media_source, local_item,
+                    image=media_source.image, fade=False, motion=False,
+                ),
+            )
+            overlay = graph.filter(overlay, "trim=end_frame=1,setpts=0,setsar=1")
         ox, oy, _, _ = graphic.element.payload["box_px"]
-        if local_item.payload.get("fit", "cover") == "contain" and not page:
+        if graphic.element.payload.get("fit", "cover") == "contain" and not page:
             content_box = _overlay_content_box(media_source.info, graphic.element)
             pad_x = int(content_box.x) - ox
             pad_y = int(content_box.y) - oy
