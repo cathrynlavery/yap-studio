@@ -263,8 +263,37 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
           if (mobile) await page.tap(selector);
           else await page.click(selector);
         };
-        const waitPatch = (page) => page.waitForResponse((response) =>
-          response.url().includes('/api/comments/') && response.request().method() === 'PATCH');
+        const waitPatch = (page) => {
+          const pending = page.waitForResponse((response) =>
+            response.url().includes('/api/comments/') && response.request().method() === 'PATCH');
+          pending.catch(() => {});
+          return pending;
+        };
+        // A device whose refresh is still in flight answers from the state it loaded.
+        const holdRefreshes = async (page) => {
+          const client = await page.createCDPSession();
+          const held = [];
+          let holding = true;
+          const onPaused = (event) => {
+            if (holding && event.request.method === 'GET'
+              && new URL(event.request.url).pathname === '/api/review') {
+              held.push(event.requestId);
+              return;
+            }
+            client.send('Fetch.continueRequest', {requestId: event.requestId}).catch(() => {});
+          };
+          client.on('Fetch.requestPaused', onPaused);
+          await client.send('Fetch.enable', {patterns: [{urlPattern: '*/api/review*'}]});
+          return async () => {
+            holding = false;
+            for (const requestId of held.splice(0)) {
+              await client.send('Fetch.continueRequest', {requestId}).catch(() => {});
+            }
+            await client.send('Fetch.disable').catch(() => {});
+            client.off('Fetch.requestPaused', onPaused);
+            await client.detach().catch(() => {});
+          };
+        };
 
         // Load both devices before either answers (sequentially so the loopback listen backlog stays clear).
         await loadReady(phonePage, 'c2');
@@ -281,6 +310,7 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
         ]);
         assert.ok(desktopNow - phoneNow > 9 * 60 * 1000,
           `phone clock must be ~10m behind desktop (${desktopNow - phoneNow} ms)`);
+        const releasePhone = await holdRefreshes(phonePage);
 
         // Desktop answers "Keep" first on c2.
         const desktopFirstPatch = waitPatch(desktopPage);
@@ -297,6 +327,7 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
           '#comment-list .comment.ask[data-comment-id="c2"] .question-options button:nth-child(2)',
           true);
         assert.equal((await phoneConflictPatch).status(), 409);
+        await releasePhone();
 
         await phonePage.waitForSelector(
           '#comment-list .comment.ask[data-comment-id="c2"] .ask-conflict-use:not(:disabled)');
@@ -377,6 +408,7 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
           {mobile: false, errors: desktopErrors});
         await loadReady(phonePage, 'c3');
         await loadReady(desktopPage, 'c3');
+        const releaseDesktop = await holdRefreshes(desktopPage);
 
         const phoneFirstPatch = waitPatch(phonePage);
         await press(phonePage,
@@ -391,6 +423,7 @@ async function run(mobileUrl, desktopUrl, coverUrl, conflictUrl, resultFile, sho
           '#comment-list .comment.ask[data-comment-id="c3"] .question-options button:nth-child(2)',
           false);
         assert.equal((await desktopConflictPatch).status(), 409);
+        await releaseDesktop();
 
         await desktopPage.waitForSelector(
           '#comment-list .comment.ask[data-comment-id="c3"] .ask-conflict-use:not(:disabled)');
