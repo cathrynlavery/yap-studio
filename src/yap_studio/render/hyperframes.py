@@ -969,6 +969,41 @@ def _copy_gsap(source: Path, script: Path) -> bool:
         temporary.unlink(missing_ok=True)
 
 
+def _validate_span(
+    span: tuple[int, int] | None,
+    base: Path | None,
+    frames: int,
+    fps: int,
+) -> tuple[int, int] | None:
+    if (span is None) != (base is None):
+        raise ValidationError("span", "span and base must be provided together")
+    if span is None:
+        return None
+    if (
+        not isinstance(span, tuple)
+        or len(span) != 2
+        or type(span[0]) is not int
+        or type(span[1]) is not int
+    ):
+        raise ValidationError("span", "span must be a pair of integer frame numbers")
+    if frames < 1 or fps < 1:
+        raise ValueError("frames and fps must be positive")
+    start, end = span
+    if not (0 <= start < end <= frames):
+        raise ValidationError(
+            "span", f"span [{start}, {end}) must satisfy 0 <= start < end <= {frames}"
+        )
+    if start % fps != 0:
+        raise ValidationError("span", f"span start {start} must be a multiple of fps ({fps})")
+    if end != frames and end % fps != 0:
+        raise ValidationError(
+            "span", f"span end {end} must be a multiple of fps ({fps}) or frames ({frames})"
+        )
+    if base is None or base.suffix.lower() != ".mov":
+        raise ValidationError("base", "base layer requires a .mov suffix")
+    return start, end
+
+
 def render_layer(
     composition_dir: Path,
     out: Path,
@@ -980,6 +1015,8 @@ def render_layer(
     checks: bool = True,
     workers: int | str = RENDER_WORKERS,
     browser_gpu: bool = True,
+    span: tuple[int, int] | None = None,
+    base: Path | None = None,
 ) -> LayerResult:
     """Render a box-sized layer and convert it to verified BT.709 with alpha.
 
@@ -993,6 +1030,7 @@ def render_layer(
         raise ValueError("workers must be a positive integer or 'auto'")
     if type(browser_gpu) is not bool:
         raise ValueError("browser_gpu must be a bool")
+    validated_span = _validate_span(span, base, frames, fps)
     check_result = None
     render_retries = 0
     with paths.operation():
@@ -1000,6 +1038,7 @@ def render_layer(
         composition = _composition(composition_dir, frames, fps)
         existing_gsap = _existing_gsap(gsap_script) if composition.uses_gsap else False
         _scan_composition_tree(composition_dir)
+        base_path = paths.validate_input(base) if base is not None else None
         if out.suffix.lower() != ".mov":
             raise ValidationError("out", "alpha clips require a .mov suffix")
         paths.validate_output(out, allowed_existing_suffixes=frozenset())
@@ -1009,6 +1048,10 @@ def render_layer(
         created_variables = False
         variables_file = composition_dir / "variables.json"
         raw = composition_dir / f".layer-{uuid4().hex}.mov"
+        span_out = (
+            composition_dir / f".layer-span-{uuid4().hex}.mov"
+            if validated_span is not None else None
+        )
         artifact_dir = composition_dir / ".hyperframes"
         had_artifact_dir = artifact_dir.exists() or artifact_dir.is_symlink()
         try:
@@ -1028,6 +1071,12 @@ def render_layer(
             created_variables = True
             # Browser startup under parallel CI load can exceed two minutes even for tiny layers.
             deadline = 300 + frames * composition.width * composition.height / 2e6
+            span_args: list[str] = []
+            if validated_span is not None:
+                start, end = validated_span
+                span_args.extend(["--start", str(start // fps)])
+                if end < frames:
+                    span_args.extend(["--end", str(end // fps)])
 
             def attempt() -> None:
                 with paths.atomic_output(raw) as temporary:
@@ -1049,6 +1098,7 @@ def render_layer(
                             str(workers),
                             "--experimental-fast-capture=false",
                             *(["--no-browser-gpu"] if not browser_gpu else []),
+                            *span_args,
                             "-o",
                             str(temporary.absolute()),
                         ],
@@ -1060,9 +1110,25 @@ def render_layer(
                 render_retries = 1
                 if isinstance(check_result, dict):
                     check_result["render_retries"] = [retry]
-            alpha.convert_to_bt709(raw, out, frames=frames, timeout_s=deadline)
+            if validated_span is not None and base_path is not None and span_out is not None:
+                start, end = validated_span
+                alpha.convert_to_bt709(raw, span_out, frames=end - start, timeout_s=deadline)
+                alpha.splice(
+                    base_path,
+                    span_out,
+                    out,
+                    start=start,
+                    end=end,
+                    frames=frames,
+                    timeout_s=deadline,
+                    work_dir=composition_dir,
+                )
+            else:
+                alpha.convert_to_bt709(raw, out, frames=frames, timeout_s=deadline)
         finally:
             raw.unlink(missing_ok=True)
+            if span_out is not None:
+                span_out.unlink(missing_ok=True)
             if created_variables:
                 variables_file.unlink(missing_ok=True)
             if created_gsap:
