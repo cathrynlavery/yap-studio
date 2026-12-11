@@ -7,7 +7,7 @@ import {postNote, syncOutbox} from '../../src/yap_studio/review/static/offline.m
 
 const {awaitingAnswer, noteOpen, noteSendable, askAnswerText, draftNotesText, coverPinNumbers} = timeline;
 
-function makeAsk(id, {answer = null, done = null, send = undefined, options = ['Keep', 'Cut'],
+function makeAsk(id, {answer = null, seq = null, done = null, send = undefined, options = ['Keep', 'Cut'],
   before = null, after = null, pin = undefined, start_s = 1, end_s = null} = {}) {
   return {
     id, kind: 'fix', target: null, text: `Question ${id}?`,
@@ -16,7 +16,7 @@ function makeAsk(id, {answer = null, done = null, send = undefined, options = ['
     ...(pin ? {pin} : {}),
     ...(done ? {done} : {}),
     ...(send ? {send} : {}),
-    ask: {options, before, after, answer},
+    ask: {options, before, after, answer, seq},
   };
 }
 
@@ -161,7 +161,8 @@ test('offline postNote sends PATCH without client_id and POST with client_id', a
   assert.equal(syncCalls[1].body.client_id, 'post-default-id');
 });
 
-function createAskPage({reviewData, outboxItems = [], offlineInitial = false} = {}) {
+function createAskPage({reviewData, outboxItems = [], offlineInitial = false,
+  useOutbox = true, onPatch = null, fixedNow = null} = {}) {
   class Node {
     constructor(tag = 'div') {
       this.tagName = tag.toUpperCase();
@@ -234,18 +235,34 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false} = 
   element('cover-image').naturalHeight = 1920;
 
   const store = new Map(outboxItems.map((item) => [item.id, structuredClone(item)]));
+  const puts = [];
+  const removed = [];
   const memoryOutbox = {
     all: async () => [...store.values()].map((item) => structuredClone(item)),
-    put: async (item) => { store.set(item.id, structuredClone(item)); },
-    remove: async (id) => { store.delete(id); },
+    put: async (item) => {
+      puts.push(structuredClone(item));
+      store.set(item.id, structuredClone(item));
+    },
+    remove: async (id) => {
+      removed.push(id);
+      store.delete(id);
+    },
   };
   let nextId = 1;
   const patches = [];
+  const directApiPatches = [];
+  let flushCalls = 0;
+  let runningFlush = null;
   let current = structuredClone(reviewData);
   let failNetwork = offlineInitial;
 
+  const vmDate = fixedNow === null ? Date : Object.assign(function (...args) {
+    return args.length ? new Date(...args) : new Date(fixedNow);
+  }, {now: () => fixedNow});
+
   const context = vm.createContext({
-    ...timeline, URLSearchParams, URL, AbortSignal, Element: Node,
+    ...timeline, URLSearchParams, URL, AbortSignal, Element: Node, Date: vmDate, structuredClone,
+    directApiPatches,
     document: {
       getElementById: element,
       createElement: (tag) => new Node(tag),
@@ -266,9 +283,16 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false} = 
         patches.push({path, body});
         const id = path.split('/').pop().split('?')[0];
         const target = current.comments.find((item) => item.id === id);
+        if (onPatch) {
+          const custom = await onPatch({path, body, target});
+          if (custom) return custom;
+        }
         if (target && 'answer' in body) {
-          target.ask.answer = body.answer ? {...body.answer, at: '2026-12-10T10:10:00Z'} : null;
-          target.updated_at = '2026-12-10T10:10:00Z';
+          if (!(Number.isInteger(body.seq) && Number.isInteger(target.ask.seq) && body.seq <= target.ask.seq)) {
+            target.ask.answer = body.answer ? {...body.answer, at: '2026-12-10T10:10:00Z'} : null;
+            if (Number.isInteger(body.seq)) target.ask.seq = body.seq;
+            target.updated_at = '2026-12-10T10:10:00Z';
+          }
         }
         return {ok: true, status: 200, json: async () => structuredClone(target ?? {})};
       }
@@ -278,25 +302,45 @@ function createAskPage({reviewData, outboxItems = [], offlineInitial = false} = 
 
   const source = readFileSync(new URL('../../src/yap_studio/review/static/app.mjs', import.meta.url), 'utf8')
     .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
-    .replace(/start\(\);\s*$/u, `globalThis.page = {
-      renderReview, loadReview, renderSendBar, loadPendingNotes,
-      setOffline, setOutbox: (box) => {
-        outbox = box;
-        offlineKit = {newClientId: () => 'cid-' + (nextId++), SEND_WAIT_MS: 15000,
-          pendingComment: (item) => ({start_frame: null, end_frame: null, start_s: 0, end_s: null,
-            ...item.body, id: item.id, pending: true, error: item.error ?? null})};
-      },
-      setSwitching: (value) => { switchingVersion = value; updateAskControls(); },
-      openCompose: () => { el.compose.hidden = false; },
-      unsentFixCount,
-    };`);
+    .replace(/start\(\);\s*$/u, `
+      const origApi = api;
+      api = async (path, options = {}) => {
+        if (options.method === 'PATCH') {
+          directApiPatches.push({path, body: structuredClone(options.body)});
+        }
+        return origApi(path, options);
+      };
+      globalThis.page = {
+        renderReview, loadReview, renderSendBar, loadPendingNotes, answerAsk,
+        setOffline, setOutbox: (box, flush) => {
+          outbox = box;
+          flushOutbox = flush ?? null;
+          offlineKit = box ? {newClientId: () => 'cid-' + (nextId++), SEND_WAIT_MS: 15000,
+            pendingComment: (item) => ({start_frame: null, end_frame: null, start_s: 0, end_s: null,
+              ...item.body, id: item.id, pending: true, error: item.error ?? null})} : null;
+        },
+        setSwitching: (value) => { switchingVersion = value; updateAskControls(); },
+        openCompose: () => { el.compose.hidden = false; },
+        unsentFixCount,
+      };`);
   vm.runInContext(source, context);
   context.nextId = nextId;
-  context.page.setOutbox(memoryOutbox);
+  const triggerFlush = () => {
+    flushCalls += 1;
+    runningFlush ??= syncOutbox(memoryOutbox, (item) => postNote(item, context.fetch))
+      .then(async (result) => {
+        await context.page.loadPendingNotes();
+        if (result.sent > 0) await context.page.loadReview().catch(() => {});
+      }, () => {})
+      .finally(() => { runningFlush = null; });
+    return runningFlush;
+  };
+  if (useOutbox) context.page.setOutbox(memoryOutbox, triggerFlush);
   if (offlineInitial) context.page.setOffline(true);
   context.page.renderReview(structuredClone(current));
   return {
-    element, patches, store, context,
+    element, patches, directApiPatches, puts, removed, store, context, triggerFlush,
+    get flushCalls() { return flushCalls; },
     setNetworkFail: (value) => { failNetwork = value; },
     setCurrent: (next) => { current = structuredClone(next); },
   };
@@ -369,10 +413,9 @@ test('ask row renders agent, clips, markers, cover pins, send rules, and folds o
   // Answering is NOT blocked while compose is open elsewhere.
   page.context.page.openCompose();
   await optionButtons[0].listeners.click[0]({stopPropagation() {}});
-  assert.deepEqual(page.patches[0], {
-    path: 'api/comments/c2?version=1',
-    body: {answer: {choice: 'Keep', by: 'Cat'}},
-  });
+  assert.equal(page.patches[0].path, 'http://review.test/api/comments/c2?version=1');
+  assert.deepEqual(page.patches[0].body.answer, {choice: 'Keep', by: 'Cat'});
+  assert.equal(Number.isInteger(page.patches[0].body.seq) && page.patches[0].body.seq > 0, true);
   assert.equal(page.element('comment-count').textContent, '2');
   assert.equal(page.element('draft-count').textContent, '2 draft notes');
   assert.equal(page.element('done-toggle').textContent, 'Show 1 done');
@@ -383,9 +426,11 @@ test('ask row renders agent, clips, markers, cover pins, send rules, and folds o
   const changeBtn = foldedAsk.findAll((node) => node.className === 'ask-change')[0];
   assert.ok(changeBtn);
 
-  // Change answer sends {answer: null} and restores the ask to open.
+  // Change answer sends {answer: null, seq} and restores the ask to open.
   await changeBtn.listeners.click[0]({stopPropagation() {}});
-  assert.deepEqual(page.patches[1], {path: 'api/comments/c2?version=1', body: {answer: null}});
+  assert.equal(page.patches[1].path, 'http://review.test/api/comments/c2?version=1');
+  assert.equal(page.patches[1].body.answer, null);
+  assert.ok(page.patches[1].body.seq > page.patches[0].body.seq);
   assert.equal(page.element('comment-count').textContent, '3');
 
   // Send-locked answered ask hides Change answer; media_changed disables option buttons.
@@ -423,7 +468,8 @@ test('offline answer stays in outbox as PATCH, shows on the ask row, and never s
   assert.equal(saved[0].method, 'PATCH');
   assert.equal(saved[0].url, 'http://review.test/api/comments/c1');
   assert.equal(saved[0].answer_for, 'c1');
-  assert.deepEqual(saved[0].body, {answer: {choice: 'Keep', by: 'Reviewer'}});
+  assert.deepEqual(saved[0].body.answer, {choice: 'Keep', by: 'Reviewer'});
+  assert.equal(Number.isInteger(saved[0].body.seq) && saved[0].body.seq > 0, true);
 
   const rows = page.element('comment-list').children;
   assert.equal(rows.length, 1, 'pending answer must not appear as a separate pending note row');
@@ -448,4 +494,151 @@ test('cover pin markers of asks carry class ask', () => {
   assert.equal(markers.length, 1);
   assert.ok(markers[0].className.split(' ').includes('ask'));
   assert.match(markers[0].getAttribute('aria-label'), /Claude Code/);
+});
+
+test('answerAsk queues PATCH with increasing seqs and flushes via flushOutbox, never direct api', async () => {
+  const reviewData = {
+    agent: 'claude-code',
+    media: {name: 'sample.mp4', sha256: 'hash1', duration_s: 10, cfr: false},
+    comments: [
+      makeAsk('c1', {options: ['Keep', 'Use the other take'], start_s: 2}),
+      makeAsk('c2', {options: ['Yes', 'No'], start_s: 4}),
+    ],
+    previous: null, text: '', media_changed: false, reviewer: 'Cat',
+    series: null, decision: null,
+  };
+  const page = createAskPage({reviewData, fixedNow: 1700000000000});
+
+  const rows = page.element('comment-list').children;
+  const keepBtn = rows[0].findAll((node) => node.className === 'question-options')[0].children[0];
+  const yesBtn = rows[1].findAll((node) => node.className === 'question-options')[0].children[0];
+
+  await keepBtn.listeners.click[0]({stopPropagation() {}});
+  await yesBtn.listeners.click[0]({stopPropagation() {}});
+
+  assert.equal(page.directApiPatches.length, 0, 'answerAsk must not call api directly for PATCH when outbox exists');
+  assert.ok(page.flushCalls >= 2, 'answerAsk must flush through flushOutbox');
+  assert.equal(page.puts.length, 2);
+  assert.equal(page.puts[0].method, 'PATCH');
+  assert.deepEqual(page.puts[0].body.answer, {choice: 'Keep', by: 'Cat'});
+  assert.equal(typeof page.puts[0].body.seq, 'number');
+  assert.equal(page.puts[1].method, 'PATCH');
+  assert.deepEqual(page.puts[1].body.answer, {choice: 'Yes', by: 'Cat'});
+  assert.equal(typeof page.puts[1].body.seq, 'number');
+  assert.ok(page.puts[1].body.seq > page.puts[0].body.seq, 'quick answers must get strictly increasing seqs');
+});
+
+test('answerAsk flushes again after an in-flight sync so the newer choice lands after the older one', async () => {
+  let releaseFirst;
+  const firstSent = new Promise((resolve) => {
+    releaseFirst = resolve;
+  });
+  let firstStarted;
+  const firstInFlight = new Promise((resolve) => {
+    firstStarted = resolve;
+  });
+
+  const reviewData = {
+    agent: 'claude-code',
+    media: {name: 'sample.mp4', sha256: 'hash1', duration_s: 10, cfr: false},
+    comments: [makeAsk('c1', {options: ['Keep', 'Use the other take'], start_s: 2})],
+    previous: null, text: '', media_changed: false, reviewer: 'Cat',
+    series: null, decision: null,
+  };
+  const olderItem = {
+    id: 'old-queued-answer',
+    method: 'PATCH',
+    url: 'http://review.test/api/comments/c1',
+    token: 'tok',
+    answer_for: 'c1',
+    body: {answer: {choice: 'Use the other take', by: 'Cat'}, seq: 100},
+    created: 100,
+    error: null,
+  };
+  const page = createAskPage({
+    reviewData,
+    outboxItems: [olderItem],
+    fixedNow: 200,
+    onPatch: async ({body}) => {
+      if (body.seq === 100) {
+        firstStarted();
+        await firstSent;
+      }
+      return null;
+    },
+  });
+
+  // Start background sync sending the older answer and wait until its PATCH is in flight.
+  const backgroundSync = page.triggerFlush();
+  await firstInFlight;
+  assert.equal(page.patches.length, 1);
+  assert.equal(page.patches[0].body.answer.choice, 'Use the other take');
+
+  // While the older PATCH is in flight, tap the new choice ("Keep").
+  const keepBtn = page.element('comment-list').children[0]
+    .findAll((node) => node.className === 'question-options')[0].children[0];
+  const answerPromise = keepBtn.listeners.click[0]({stopPropagation() {}});
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.equal(page.directApiPatches.length, 0);
+  assert.equal(page.patches.length, 1, 'newer choice must wait for the in-flight sync instead of racing');
+
+  // Release the older PATCH; the follow-up flush must send the newer choice next.
+  releaseFirst();
+  await Promise.all([backgroundSync, answerPromise]);
+
+  assert.equal(page.directApiPatches.length, 0);
+  assert.equal(page.patches.length, 2);
+  assert.equal(page.patches[0].body.answer.choice, 'Use the other take');
+  assert.equal(page.patches[1].body.answer.choice, 'Keep');
+  assert.ok(page.patches[1].body.seq > page.patches[0].body.seq);
+  const foldedAsk = page.element('done-list').children.find((node) => node.dataset.commentId === 'c1');
+  assert.ok(foldedAsk);
+  assert.equal(foldedAsk.findAll((node) => node.className === 'ask-answer')[0].textContent,
+    'Answered: Keep · Cat');
+});
+
+test('queued answer refused by server stays visible on the row with its error after flush', async () => {
+  const reviewData = {
+    agent: 'claude-code',
+    media: {name: 'sample.mp4', sha256: 'hash1', duration_s: 10, cfr: false},
+    comments: [makeAsk('c1', {options: ['Keep', 'Cut'], start_s: 2})],
+    previous: null, text: '', media_changed: false, reviewer: 'Cat',
+    series: null, decision: null,
+  };
+  const page = createAskPage({
+    reviewData,
+    onPatch: async () => ({
+      ok: false,
+      status: 409,
+      json: async () => ({error: {message: 'Already sent in round n1.'}}),
+    }),
+  });
+
+  const keepBtn = page.element('comment-list').children[0]
+    .findAll((node) => node.className === 'question-options')[0].children[0];
+  await keepBtn.listeners.click[0]({stopPropagation() {}});
+
+  const row = page.element('comment-list').children[0];
+  assert.equal(row.findAll((node) => node.className === 'send-state failed')[0].textContent,
+    'Answer not saved: Already sent in round n1.');
+});
+
+test('without an outbox, answerAsk sends a single direct PATCH with seq', async () => {
+  const reviewData = {
+    agent: 'claude-code',
+    media: {name: 'sample.mp4', sha256: 'hash1', duration_s: 10, cfr: false},
+    comments: [makeAsk('c1', {options: ['Keep', 'Cut'], start_s: 2})],
+    previous: null, text: '', media_changed: false, reviewer: 'Cat',
+    series: null, decision: null,
+  };
+  const page = createAskPage({reviewData, useOutbox: false, fixedNow: 500});
+
+  const keepBtn = page.element('comment-list').children[0]
+    .findAll((node) => node.className === 'question-options')[0].children[0];
+  await keepBtn.listeners.click[0]({stopPropagation() {}});
+
+  assert.equal(page.directApiPatches.length, 1);
+  assert.equal(page.directApiPatches[0].path, 'api/comments/c1');
+  assert.deepEqual(page.directApiPatches[0].body, {answer: {choice: 'Keep', by: 'Cat'}, seq: 500});
 });

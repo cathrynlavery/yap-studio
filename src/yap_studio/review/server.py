@@ -68,6 +68,7 @@ from yap_studio.review.model import (
     conform_comment,
     frame_at,
     frame_start,
+    normalize_ask_seq,
     normalize_input,
     sorted_comments,
 )
@@ -1856,10 +1857,17 @@ class ReviewServer:
                             self._selected.sha256, comment_id, body["done"])))
                         return
                     if body is not None and "answer" in body:
-                        if set(body) != {"answer"}:
-                            raise ValidationError("answer", "must be the only field in its request")
+                        if not set(body) <= {"answer", "seq"}:
+                            raise ValidationError(
+                                "answer", "must contain only answer and optional seq"
+                            )
+                        seq = None
+                        if "seq" in body:
+                            if body["seq"] is None:
+                                raise ValidationError("seq", "must be a positive integer")
+                            seq = normalize_ask_seq(body["seq"])
                         self._json(200, comment_to_dict(review.store.answer_ask(
-                            self._selected.sha256, comment_id, body["answer"])))
+                            self._selected.sha256, comment_id, body["answer"], seq=seq)))
                         return
                     note = next((note for note in review.store.comments(self._selected.sha256)
                                  if note.id == comment_id), None)

@@ -154,11 +154,14 @@ def test_ask_model_validation_and_awaiting_rule() -> None:
         "before": {"name": "take1.mp4", "sha256": "b" * 64},
         "after": None,
         "answer": answer,
+        "seq": None,
     }
     assert validate_stored_ask(stored) == stored
+    assert validate_stored_ask({**stored, "seq": 5}) == {**stored, "seq": 5}
     for bad_stored in (
         None,
         {},
+        {key: value for key, value in stored.items() if key != "seq"},
         {**stored, "extra": 1},
         {**stored, "options": ("Keep", "Use the other take")},
         {**stored, "before": {"name": "../take1.mp4", "sha256": "b" * 64}},
@@ -167,6 +170,12 @@ def test_ask_model_validation_and_awaiting_rule() -> None:
         {**stored, "after": {"name": "take2.mp4"}},
         {**stored, "answer": {"choice": "Nope", "by": "Cat", "at": "2026-12-10T20:00:00Z"}},
         {**stored, "answer": {"choice": "Keep", "by": "Cat"}},
+        {**stored, "seq": 0},
+        {**stored, "seq": -1},
+        {**stored, "seq": True},
+        {**stored, "seq": False},
+        {**stored, "seq": 1.5},
+        {**stored, "seq": "5"},
     ):
         with pytest.raises(ValidationError):
             validate_stored_ask(bad_stored)
@@ -219,6 +228,7 @@ def test_ask_store_export_round_trip_and_edit_refusal(tmp_path: Path) -> None:
         "before": {"name": "take1.mp4", "sha256": receipt.sha256_file(before_clip)},
         "after": None,
         "answer": None,
+        "seq": None,
     }
 
     # Reload from disk and verify comment_to_dict / comment_from_dict deepcopy isolation.
@@ -289,7 +299,7 @@ def test_ask_store_export_round_trip_and_edit_refusal(tmp_path: Path) -> None:
         "c1", "fix", None, "Brighter face?", 0, None, 0.0, None,
         "2026-12-10T20:00:00Z", "2026-12-10T20:00:00Z",
         pin={"x": 0.4, "y": 0.3, "frame": 0, "time_s": 0.0},
-        ask={"options": ["Yes", "No"], "before": None, "after": None, "answer": None},
+        ask={"options": ["Yes", "No"], "before": None, "after": None, "answer": None, "seq": None},
     )
     cover_text = format_text(cover_facts, [cover_ask], None, date(2026, 12, 10))
     assert "1 comment: 1 ask\n" in cover_text
@@ -460,6 +470,7 @@ def test_cli_review_ask_for_video_and_cover(
         "before": {"name": "before.mp4", "sha256": receipt.sha256_file(before)},
         "after": {"name": "after.m4v", "sha256": receipt.sha256_file(after)},
         "answer": None,
+        "seq": None,
     }
 
     # Plain text output and default options ("Yes,No").
@@ -728,7 +739,8 @@ def test_build_batch_skips_unanswered_asks_in_current_export(round_project: Path
     unanswered = Comment(
         "c1", "fix", None, "Keep this pause?", 30, None, 1.0, None,
         "2026-12-10T20:00:00Z", "2026-12-10T20:00:00Z",
-        ask={"options": ["Keep", "Drop"], "before": None, "after": None, "answer": None},
+        ask={"options": ["Keep", "Drop"], "before": None, "after": None, "answer": None,
+             "seq": None},
     )
     plain_fix = Comment(
         "c2", "fix", "caption", "Move caption up", 60, None, 2.0, None,
@@ -742,6 +754,7 @@ def test_build_batch_skips_unanswered_asks_in_current_export(round_project: Path
             "before": None,
             "after": None,
             "answer": {"choice": "Use alternate take", "by": "Cat", "at": "2026-12-10T20:00:00Z"},
+            "seq": 5,
         },
     )
     export = _export(round_project, [unanswered, plain_fix, answered])
@@ -749,3 +762,104 @@ def test_build_batch_skips_unanswered_asks_in_current_export(round_project: Path
     batch = build_batch(round_project, export)
 
     assert [item["comment"]["id"] for item in batch["items"]] == [plain_fix.id, answered.id]
+
+
+def test_ask_answer_seq_rejects_stale_and_round_trips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW)
+    facts = _facts()
+    ask = store.add_ask(
+        SHA,
+        facts,
+        {"text": "Keep this pause?", "start_frame": 30},
+        options=["Keep", "Use the other take"],
+    )
+    assert ask.ask["seq"] is None
+
+    # Seq 5 applies and survives disk + comment dict round trip.
+    kept = store.answer_ask(SHA, ask.id, {"choice": "Keep", "by": "Cat"}, seq=5)
+    assert kept.ask["answer"]["choice"] == "Keep"
+    assert kept.ask["seq"] == 5
+    reloaded = ReviewStore(store.root).comments(SHA)[0]
+    assert reloaded == kept
+    assert reloaded.ask["seq"] == 5
+    assert comment_from_dict(comment_to_dict(kept)) == kept
+
+    # Older seq 3 and equal seq 5 are stale and leave the stored comment untouched.
+    assert store.answer_ask(
+        SHA, ask.id, {"choice": "Use the other take", "by": "Cat"}, seq=3
+    ) == kept
+    assert store.answer_ask(
+        SHA, ask.id, {"choice": "Use the other take", "by": "Cat"}, seq=5
+    ) == kept
+    assert store.answer_ask(SHA, ask.id, None, seq=4) == kept
+    assert ReviewStore(store.root).comments(SHA)[0] == kept
+
+    # Non-positive ints, bools, and non-ints are refused.
+    for bad_seq in (0, -1, True, False, 1.5, "5"):
+        with pytest.raises(ValidationError):
+            store.answer_ask(SHA, ask.id, {"choice": "Keep", "by": "Cat"}, seq=bad_seq)
+
+    # A request without seq still applies and keeps the stored seq.
+    unsequenced = store.answer_ask(SHA, ask.id, {"choice": "Use the other take", "by": "Cat"})
+    assert unsequenced.ask["answer"]["choice"] == "Use the other take"
+    assert unsequenced.ask["seq"] == 5
+    assert unsequenced.updated_at > kept.updated_at
+
+    # Server PATCH accepts seq, returns 200 unchanged on stale seq, and rejects bad seq.
+    video = tmp_path / "render.mp4"
+    video.write_bytes(b"main-video-bytes")
+    server_store = ReviewStore(tmp_path / "server-data", now=lambda: NOW)
+    sha = server_store.hash_media(video).sha256
+    media = ReviewMedia(video, video.name, 10.0, Fraction(30), True, "h264", 64, 36)
+    server_ask = server_store.add_ask(
+        sha,
+        media.facts(sha),
+        {"text": "Keep this take?", "start_frame": 30},
+        options=["Keep", "Use the other take"],
+    )
+
+    server, call, thread = _start_server(
+        monkeypatch, media, sha, None, server_store, token="test-token"
+    )
+    try:
+        status, _, body = call(
+            server, "PATCH", f"/api/comments/{server_ask.id}",
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": 5},
+        )
+        assert status == 200
+        first = json.loads(body)
+        assert first["ask"]["answer"]["choice"] == "Keep"
+        assert first["ask"]["seq"] == 5
+
+        for stale_seq in (3, 5):
+            status, _, body = call(
+                server, "PATCH", f"/api/comments/{server_ask.id}",
+                {"answer": {"choice": "Use the other take", "by": "Cat"}, "seq": stale_seq},
+            )
+            assert status == 200
+            assert json.loads(body) == first
+
+        status, _, body = call(
+            server, "PATCH", f"/api/comments/{server_ask.id}",
+            {"answer": {"choice": "Use the other take", "by": "Cat"}},
+        )
+        assert status == 200
+        updated = json.loads(body)
+        assert updated["ask"]["answer"]["choice"] == "Use the other take"
+        assert updated["ask"]["seq"] == 5
+
+        for bad_payload in (
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": None},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": 0},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": -2},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": True},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": "5"},
+            {"answer": {"choice": "Keep", "by": "Cat"}, "seq": 7, "extra": 1},
+            {"seq": 7},
+        ):
+            status, _, _ = call(server, "PATCH", f"/api/comments/{server_ask.id}", bad_payload)
+            assert status == 400
+    finally:
+        _stop_server(server, thread)

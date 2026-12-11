@@ -175,6 +175,7 @@ const voiceFixErrors = new Map();
 let voiceFixRendered = null;
 const askSaving = new Set();
 const askClipSides = new Map();
+let lastAskSeq = 0;
 let removed = {available: false, ranges: []};
 const restorePending = new Set();
 let refreshStatusError = false;
@@ -2770,9 +2771,20 @@ function commentUrl(id) {
   return new URL(versionUrl(`api/comments/${encodeURIComponent(id)}`, selectedVersion), location.href).href;
 }
 
+function nextAskSeq(comment) {
+  const stored = Number.isSafeInteger(comment?.ask?.seq) && comment.ask.seq > 0 ? comment.ask.seq : 0;
+  const queued = pendingAnswers.get(comment?.id)?.body?.seq;
+  const pending = Number.isSafeInteger(queued) && queued > 0 ? queued : 0;
+  lastAskSeq = Math.max(Date.now(), lastAskSeq + 1, stored + 1, pending + 1);
+  return lastAskSeq;
+}
+
 async function answerAsk(comment, choice) {
   if (!review || !comment?.ask || askAnswerDisabled(comment)) return;
-  const body = {answer: choice === null ? null : {choice, by: review.reviewer || 'Reviewer'}};
+  const body = {
+    answer: choice === null ? null : {choice, by: review.reviewer || 'Reviewer'},
+    seq: nextAskSeq(comment),
+  };
   const path = versionUrl(`api/comments/${encodeURIComponent(comment.id)}`, selectedVersion);
   askSaving.add(comment.id);
   updateAskControls();
@@ -2788,35 +2800,38 @@ async function answerAsk(comment, choice) {
     const item = {id, method: 'PATCH', url, token, answer_for: comment.id,
       body, created: Date.now(), error: null};
     const kept = await outbox.put(item).then(() => true, () => false);
-    if (kept) {
-      const existing = await outbox.all().catch(() => []);
-      for (const old of existing) {
-        if (old.id !== id && old.answer_for === comment.id && old.url === url && old.token === token) {
-          await outbox.remove(old.id).catch(() => {});
-        }
-      }
-    }
-    const forget = () => (kept ? outbox.remove(id).catch(() => {}) : null);
-    if (!offline) {
-      try {
-        await api(path, {method: 'PATCH', body,
-          signal: globalThis.AbortSignal?.timeout?.(offlineKit.SEND_WAIT_MS)});
-        await forget();
-        await loadPendingNotes();
+    if (!kept) {
+      if (!offline) {
+        await api(path, {method: 'PATCH', body});
         await loadReview();
         return;
-      } catch (error) {
-        if (error?.status !== undefined || !kept) {
-          await forget();
-          throw error;
-        }
       }
-    }
-    if (!kept) {
       throw new Error('This device has no room to keep the answer offline. Try again when connected.');
     }
+    const existing = await outbox.all().catch(() => []);
+    for (const old of existing) {
+      if (old.id !== id && old.answer_for === comment.id && old.url === url && old.token === token) {
+        await outbox.remove(old.id).catch(() => {});
+      }
+    }
+    if (offline) {
+      await loadPendingNotes();
+      showToast('Answer saved on this device. It syncs when the review server is back.');
+      return;
+    }
+    if (flushOutbox) {
+      // keepSyncing returns an already-running sync, so flush again if this item still waits.
+      await flushOutbox();
+      const stillQueued = (await outbox.all().catch(() => [])).find((entry) => entry.id === id);
+      if (stillQueued && !stillQueued.error && !offline) await flushOutbox();
+    }
+    const remaining = (await outbox.all().catch(() => [])).find((entry) => entry.id === id);
     await loadPendingNotes();
-    showToast('Answer saved on this device. It syncs when the review server is back.');
+    if (remaining && !remaining.error) {
+      showToast('Answer saved on this device. It syncs when the review server is back.');
+      return;
+    }
+    await loadReview();
   } catch (error) {
     showStatus(errorMessage(error));
   } finally {
