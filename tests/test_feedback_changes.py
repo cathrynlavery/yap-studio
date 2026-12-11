@@ -11,11 +11,20 @@ import pytest
 from test_feedback_batch import NOW, _cut, _json
 from test_feedback_batch import feedback_project as feedback_project  # noqa: F401
 
-from yap_studio.errors import InputError
-from yap_studio.feedback.changes import diff_versions
+from yap_studio.cli import main
+from yap_studio.errors import InputError, ValidationError
+from yap_studio.feedback.batch import load_batch, set_disposition
+from yap_studio.feedback.changes import (
+    changes_report,
+    diff_versions,
+    series_changes,
+    version_changes,
+)
+from yap_studio.feedback.replies import write_reply
 from yap_studio.feedback.versions import VersionManifest, load_version, save_version
 from yap_studio.project.model import CutWord, CutWords
 from yap_studio.receipt import sha256_file
+from yap_studio.review.store import ReviewStore
 
 EXPECTED_KEYS = {"kind", "text", "words", "element", "section"}
 
@@ -512,3 +521,439 @@ def test_moved_earlier_later_filler_ellipsis_and_style_ref_variants(tmp_path: Pa
         "element": None,
         "section": "captions",
     }
+
+
+def test_real_round_links_cut_leaves_unrelated_unlinked_and_cli_formats_output(
+    feedback_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from test_feedback_locate import WORDS
+    from test_feedback_replies import COMMENTS, REMOVED, _round
+
+    root = feedback_project
+    # Add an unrelated timeline element in v2 so we have both a linked change and an unlinked one.
+    store, _, second = _round(
+        root, tmp_path / "data", comments=COMMENTS, own_words=WORDS, next_words=REMOVED,
+    )
+    # Create v3 with an added element and a cut of the remaining word in s2, plus a v1->v2 check
+    # where v2 also has an unrelated change (re-save with style change on a fresh project below).
+    report = version_changes(root, store=store)
+    assert report["project"] == "sample-video"
+    assert report["from"] == "v1"
+    assert report["to"] == "v2"
+    assert len(report["changes"]) == 1
+    assert report["changes"][0]["kind"] == "cut"
+    assert report["changes"][0]["text"] == 'Cut "Start really"'
+    assert report["changes"][0]["notes"] == [{
+        "version": "v1",
+        "id": "c1",
+        "text": "Remove the repeated opening",
+    }]
+
+    # Writing a "changed" reply must not duplicate the note.
+    write_reply(root, store, "b1", "v1", "c1", "changed", "Cut the opening", version_id="v2")
+    after_reply = version_changes(root, store=store)
+    assert after_reply["changes"][0]["notes"] == report["changes"][0]["notes"]
+
+    # Stripping "changes" from v2's manifest still computes and links on read.
+    manifest_path = second.path / "manifest.json"
+    legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del legacy["changes"]
+    _json(manifest_path, legacy)
+    assert load_version(root, "v2").changes is None
+    assert version_changes(root, store=store) == after_reply
+
+    # Add v3 with an unrelated title element so v1 -> v3 has both linked and unlinked changes.
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "elements": [{
+            "id": "title1",
+            "kind": "title",
+            "start": {"time": 1.0},
+            "lines": ["Hello"],
+        }],
+    })
+    _cut(root, words=REMOVED, label="v3 render")
+    save_version(root, now=lambda: NOW + timedelta(minutes=10))
+
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(store.root))
+
+    # Zero version arguments: newest (v3) vs its parent (v2) -> unrelated title only.
+    assert main(["versions", "changes", str(root)]) == 0
+    assert capsys.readouterr().out == (
+        "v3 (from v2): 1 change\n"
+        '- Added title "Hello"\n'
+        "  no note\n"
+    )
+
+    # One version argument: v2 vs its parent (v1).
+    assert main(["versions", "changes", str(root), "v2"]) == 0
+    assert capsys.readouterr().out == (
+        "v2 (from v1): 1 change\n"
+        '- Cut "Start really"\n'
+        '  answers v1:c1 "Remove the repeated opening"\n'
+    )
+
+    # Two version arguments: v1 -> v3 has both linked cut and unlinked title.
+    assert main(["versions", "changes", str(root), "v1", "v3"]) == 0
+    assert capsys.readouterr().out == (
+        "v3 (from v1): 2 changes\n"
+        '- Cut "Start really"\n'
+        '  answers v1:c1 "Remove the repeated opening"\n'
+        '- Added title "Hello"\n'
+        "  no note\n"
+    )
+
+    # JSON output matches changes_report.
+    assert main(["versions", "changes", str(root), "v1", "v3", "--json"]) == 0
+    cli_json = json.loads(capsys.readouterr().out)
+    assert cli_json == changes_report(str(root), from_version="v1", to_version="v3")
+    assert cli_json["from"] == "v1" and cli_json["to"] == "v3"
+    assert [len(item["notes"]) for item in cli_json["changes"]] == [1, 0]
+
+    # v1 with no parent returns empty changes and from=None.
+    v1_report = version_changes(root, to_version="v1", store=store)
+    assert v1_report == {"project": "sample-video", "from": None, "to": "v1", "changes": []}
+    assert main(["versions", "changes", str(root), "v1"]) == 0
+    assert capsys.readouterr().out == "v1: 0 changes\n"
+
+    # More than two versions and non-increasing version pairs are refused with exit 2.
+    assert main(["versions", "changes", str(root), "v1", "v2", "v3"]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert main(["versions", "changes", str(root), "v3", "v1"]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert main(["versions", "changes", str(root), "v2", "v2"]) == 2
+    assert "error:" in capsys.readouterr().err
+
+    with pytest.raises(ValidationError, match="older than"):
+        version_changes(root, to_version="v1", from_version="v2")
+    with pytest.raises(ValidationError, match="positive integer"):
+        version_changes(root, to_version="bad")
+
+
+def test_series_changes_one_pass_and_corrupt_version_isolation(
+    feedback_project: Path, tmp_path: Path,
+) -> None:
+    from test_feedback_locate import WORDS
+    from test_feedback_replies import COMMENTS, REMOVED, _round
+
+    root = feedback_project
+    store, first, second = _round(
+        root, tmp_path / "data", comments=COMMENTS, own_words=WORDS, next_words=REMOVED,
+    )
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "elements": [{"id": "t1", "kind": "title", "start": {"time": 1.0}, "lines": ["Hi"]}],
+    })
+    _cut(root, words=REMOVED, label="v3 render")
+    save_version(root, now=lambda: NOW + timedelta(minutes=10))
+
+    all_changes = series_changes(root, store=store)
+    assert list(all_changes) == ["v1", "v2", "v3"]
+    assert all_changes["v1"] == []
+    assert all_changes["v2"][0]["notes"][0]["id"] == "c1"
+    assert all_changes["v3"][0]["text"] == 'Added title "Hi"'
+    assert all_changes["v3"][0]["notes"] == []
+
+    # Remove stored changes on v2 and corrupt v1's cut-words snapshot so only v2 fails.
+    v2_doc = json.loads((second.path / "manifest.json").read_text(encoding="utf-8"))
+    del v2_doc["changes"]
+    _json(second.path / "manifest.json", v2_doc)
+    (first.path / "cut-words.json").write_text("{}\n", encoding="utf-8")
+
+    partial = series_changes(root, store=store)
+    assert partial["v1"] == []
+    assert partial["v2"] is None
+    assert partial["v3"] is not None and partial["v3"][0]["text"] == 'Added title "Hi"'
+
+
+def test_linking_rules_for_operations_layers_style_whole_video_silence_and_replies(
+    feedback_project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from test_feedback_replies import _round
+
+    root = feedback_project
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    project_data["style"] = "styles/local.json"
+    _json(root / "project.json", project_data)
+    _json(root / "styles" / "local.json", {
+        "schema_version": 1,
+        "captions": {"size_px": 64},
+        "grade": {"contrast": 1.0},
+    })
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "elements": [
+            {"id": "card1", "kind": "graphic", "start": {"time": 1.0}, "template": "stat_card"},
+            {"id": "zoom1", "kind": "zoom", "start": {"word": "t1:4"}, "hold_s": 1.0},
+        ],
+    })
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Alpha", 0.1, 0.3),
+        CutWord("t1:1", "s1", "beta", 0.4, 0.6),
+        CutWord("t1:2", "s2", "Gamma", 1.2, 1.4),
+        CutWord("t1:3", "s2", "delta", 1.5, 1.7),
+        CutWord("t1:4", "s2", "epsilon", 2.0, 2.2),
+        CutWord("t1:5", "s3", "Zeta", 2.6, 2.8),
+    ))
+    v1_layers = root / "v1-layers.json"
+    _json(v1_layers, {
+        "schema": "yap-studio/layer-windows@1",
+        "time_base": "output",
+        "layers": [
+            {"id": "card1", "kind": "graphic", "start": 1.6, "end": 1.9, "text": "Stat"},
+        ],
+    })
+    long_note = "A" * 95 + "\nSecond line must be ignored"
+    comments = [
+        # c1: caption fix WITH a request -> must NOT link to caption style change
+        {
+            "kind": "fix", "target": "caption", "text": "Fix spelling here",
+            "start_frame": 3, "end_frame": 9,
+            "request": {"type": "spelling", "from": "Alpha", "to": "Alfa"},
+        },
+        # c2: caption fix WITHOUT request -> links to style section="captions"
+        {
+            "kind": "fix", "target": "caption", "text": long_note,
+            "start_frame": 3, "end_frame": 9,
+        },
+        # c3: whole_video -> links to style section="grade" (not captions), NOT pauses/length
+        {
+            "kind": "fix", "target": "video", "text": "Boost contrast overall",
+            "start_frame": 3,
+        },
+        # c4: element at card1 (overlaps kept word delta, not cut words) -> links to agent/card1
+        {
+            "kind": "fix", "target": "element", "text": "Drop the stat card",
+            "start_frame": 48, "end_frame": 51,
+        },
+        # c5: silence between beta (0.6s) and Gamma (1.2s) -> before/after words link
+        {
+            "kind": "fix", "target": "story", "text": "Cut Gamma after pause",
+            "start_frame": 24,
+        },
+        # c6: word t1:4 in s2 -> links to zoom1 whose anchor has null segment
+        {
+            "kind": "fix", "target": "element", "text": "Retime the zoom on epsilon",
+            "start_frame": 60, "end_frame": 66,
+        },
+        # c7: cut request on t1:5 in s3 -> links via request words
+        {
+            "kind": "fix", "target": "story", "text": "Cut Zeta",
+            "start_frame": 78, "end_frame": 84,
+            "request": {
+                "type": "cut", "start": 2.6, "end": 2.8,
+                "words": [{"id": "t1:5", "segment": "s3", "text": "Zeta"}],
+            },
+        },
+        # c8: whole-segment remove operation added below (location is on kept word delta)
+        {
+            "kind": "fix", "target": "story", "text": "Drop opening segment",
+            "start_frame": 45,
+        },
+    ]
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:3", "s2", "delta", 0.2, 0.4),
+        CutWord("t1:4", "s2", "epsilon", 0.5, 0.7),
+    ))
+    store, _, second = _round(
+        root, tmp_path / "data",
+        comments=comments, own_words=v1_words, next_words=v2_words,
+        own_layers=v1_layers, next_layers=v1_layers,
+    )
+    # Record a whole-segment remove operation on c8 (segment s1) so it adds parent cut words
+    # (t1:0, t1:1) and operation segment s1.
+    set_disposition(
+        root, "b1", "v1", "c8", "applied",
+        operations=[{"id": "op-drop-s1", "kind": "remove", "segment": "s1"}],
+    )
+    # Re-save v2 with style, timeline, pause removal, and length changes by making v3 from v1->v2
+    # style/timeline updates directly on a fresh v2 manifest? Instead update v2 inputs and save v3
+    # then compare v1 -> v3, OR mutate style/timeline before saving v2. Let's update and save v3!
+    _json(root / "styles" / "local.json", {
+        "schema_version": 1,
+        "captions": {"size_px": 72},
+        "grade": {"contrast": 1.2},
+    })
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "elements": [
+            {"id": "zoom1", "kind": "zoom", "start": {"word": "t1:4"}, "hold_s": 2.0},
+        ],
+    })
+    _json(root / "removals.json", {
+        "schema": "yap-studio/removals@1",
+        "removals": [{
+            "id": "p1", "take": "t1", "start": 0.7, "end": 0.9,
+            "kind": "silence", "status": "applied",
+        }],
+    })
+    # Make v3 shorter (90 frames = 3.0 s vs v1's 120 frames = 4.0 s) so a length change is emitted.
+    _json(root / "cut" / "cut-words.json", v2_words.to_dict())
+    _json(root / "cut" / "spans.json", {"fps": "30/1", "segments": []})
+    from test_feedback_versions import _receipt_inputs, _render_media
+
+    _render_media(root / "cut" / "cut.mp4", 90, label="v3 shorter")
+    _json(root / "cut" / "receipt.json", {
+        "schema": "yap-studio/stage-receipt@1", "status": "verified",
+        "inputs": _receipt_inputs(root),
+        "outputs": [{"path": name, "sha256": sha256_file(root / name)} for name in (
+            "cut/cut.mp4", "cut/spans.json", "cut/cut-words.json",
+        ) if (root / name).exists()],
+        "plan": {"fps": "30/1", "total_frames": 90, "pieces": [
+            {"segment_id": "s2", "take": "t1", "out_f0": 0, "n_frames": 90,
+             "src_t0": "0", "src_t1": "3"},
+        ]},
+    })
+    save_version(root, now=lambda: NOW + timedelta(minutes=10))
+
+    # Compare v1 -> v3: b1 has resulting_version=None and base_version="v1" (parent of v2).
+    report = version_changes(root, to_version="v3", from_version="v1", store=store)
+    by_text = {item["text"]: item for item in report["changes"]}
+
+    # Cut "Alpha beta Gamma" links to c1/c2 (overlap Alpha), c5 (silence before/after beta+Gamma),
+    # and c8 (whole-segment remove s1), NOT c3 (whole_video at frame 3) or c4 (element on delta).
+    cut_abg = by_text['Cut "Alpha beta Gamma"']
+    assert [n["id"] for n in cut_abg["notes"]] == ["c1", "c2", "c5", "c8"]
+
+    # Cut "Zeta" links to c7 via cut request words.
+    assert [n["id"] for n in by_text['Cut "Zeta"']["notes"]] == ["c7"]
+
+    # Retimed zoom links to c6 via null-segment anchor ["t1:4", None].
+    assert [n["id"] for n in by_text["Retimed zoom"]["notes"]] == ["c6"]
+
+    # Removed card "stat_card" links to c4 via location layer id "card1".
+    assert [n["id"] for n in by_text['Removed card "stat_card"']["notes"]] == ["c4"]
+
+    # Captions style links ONLY to c2 (caption target without request), NOT c1 (has request) or c3.
+    cap_style = by_text["Captions larger (64 → 72 px)"]
+    assert len(cap_style["notes"]) == 1
+    assert cap_style["notes"][0]["id"] == "c2"
+    assert len(cap_style["notes"][0]["text"]) <= 80
+    assert "\n" not in cap_style["notes"][0]["text"]
+    assert cap_style["notes"][0]["text"].endswith("…")
+
+    # Grade style links to c3 (whole_video).
+    grade_style = by_text["Colour grade: contrast 1.0 → 1.2"]
+    assert [n["id"] for n in grade_style["notes"]] == ["c3"]
+
+    # Pauses and length NEVER link, even with a whole_video note.
+    assert by_text["Tightened 1 pause"]["notes"] == []
+    length_change = next(item for item in report["changes"] if item["kind"] == "length")
+    assert length_change["notes"] == []
+
+    # CLI omits "  no note" for length changes, while printing it for pauses.
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(store.root))
+    assert main(["versions", "changes", str(root), "v1", "v3"]) == 0
+    cli_lines = capsys.readouterr().out.splitlines()
+    pause_idx = cli_lines.index("- Tightened 1 pause")
+    assert cli_lines[pause_idx + 1] == "  no note"
+    length_idx = cli_lines.index(f"- {length_change['text']}")
+    assert length_idx == len(cli_lines) - 1
+
+    # Missing series in an empty store is ignored cleanly.
+    fresh_store = ReviewStore(tmp_path / "empty-store")
+    res = version_changes(root, to_version="v3", from_version="v1", store=fresh_store)
+    assert res["to"] == "v3" and res["changes"] == report["changes"]
+
+
+def test_reply_evidence_links_note_from_earlier_batch_and_ignores_non_changed(
+    feedback_project: Path, tmp_path: Path,
+) -> None:
+    from test_feedback_locate import WORDS
+    from test_feedback_replies import COMMENTS, REMOVED, _round
+
+    root = feedback_project
+    # v1 -> v2 cuts s1 words, and we reply changed on c1 (sets b1.resulting_version = "v2").
+    store, _, _ = _round(
+        root, tmp_path / "data", comments=COMMENTS, own_words=WORDS, next_words=REMOVED,
+    )
+    write_reply(root, store, "b1", "v1", "c1", "changed", "Cut opening", version_id="v2")
+    assert load_batch(root, "b1")["resulting_version"] == "v2"
+
+    # Now v3 cuts the s2 words (which c3 on v1 asked to change). Write a "changed" reply in v3
+    # pointing back to b1 (whose resulting_version is v2, NOT v3!).
+    v3_words = CutWords("output", {}, (WORDS.words[3],))
+    _cut(root, words=v3_words, label="v3 render")
+    save_version(root, now=lambda: NOW + timedelta(minutes=10))
+    write_reply(root, store, "b1", "v1", "c3", "changed", "Cut the s2 Start", version_id="v3")
+
+    # Without store, b1 (resulting_version=v2) is not in (v2, v3], so v2->v3 has no note.
+    without_store = version_changes(root, to_version="v3", from_version="v2", store=None)
+    assert without_store["changes"][0]["notes"] == []
+
+    # With store, the v3 "changed" reply brings in v1:c3 via reply.evidence["batch"] ("b1")
+    # and links its change.before/after words to the v2->v3 cut!
+    with_store = version_changes(root, to_version="v3", from_version="v2", store=store)
+    assert with_store["changes"][0]["kind"] == "cut"
+    assert with_store["changes"][0]["notes"] == [{
+        "version": "v1",
+        "id": "c3",
+        "text": "Change this moment",
+    }]
+
+
+def test_restore_range_prefix_and_render_and_taste_linking(
+    feedback_project: Path, tmp_path: Path,
+) -> None:
+    from test_feedback_replies import _round
+
+    root = feedback_project
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "One", 0.1, 0.3),
+        CutWord("t1:2", "s1", "three", 0.6, 0.8),
+    ))
+    _json(root / "removals.json", {
+        "schema": "yap-studio/removals@1",
+        "removals": [{
+            "id": "r1", "take": "t1", "start": 0.35, "end": 0.55,
+            "kind": "filler", "words": ["t1:1"], "status": "applied",
+        }],
+    })
+    _cut(root, words=v1_words, label="v1 with filler removed")
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "One", 0.1, 0.3),
+        CutWord("t1:1", "s1", "um", 0.35, 0.55),
+        CutWord("t1:2", "s1", "three", 0.6, 0.8),
+    ))
+    comments = [
+        {"kind": "fix", "target": "story", "text": "Put back filler", "start_frame": 90},
+        {"kind": "fix", "target": "video", "text": "Render full video", "start_frame": 90},
+        {"kind": "keep", "target": "story", "text": "Keep One", "start_frame": 3, "end_frame": 9},
+    ]
+    store, _, second = _round(
+        root, tmp_path / "data", comments=comments, own_words=v1_words, next_words=v2_words,
+    )
+    # c1 has no overlapping location words, only restore op with range "s1.r1" -> segment "s1".
+    set_disposition(
+        root, "b1", "v1", "c1", "applied",
+        operations=[{"id": "op-restore", "kind": "restore", "range": "s1.r1"}],
+    )
+    # Also un-apply the filler removal in v2's snapshot by updating removals and saving v3,
+    # and check stored changes linking for render/taste/restored.
+    manifest_path = second.path / "manifest.json"
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    doc["changes"] = [
+        {"kind": "restored", "text": 'Put back 1 filler: "um"',
+         "words": [["t1:1", "s1"]], "element": None, "section": None},
+        {"kind": "render", "text": "First full video with captions and graphics",
+         "words": [], "element": None, "section": None},
+        {"kind": "taste", "text": "Taste rules: 1 added",
+         "words": [], "element": None, "section": None},
+        {"kind": "cut", "text": 'Cut "One"',
+         "words": [["t1:0", "s1"]], "element": None, "section": None},
+    ]
+    _json(manifest_path, doc)
+
+    report = version_changes(root, to_version="v2", store=store)
+    by_kind = {item["kind"]: item["notes"] for item in report["changes"]}
+    assert [n["id"] for n in by_kind["restored"]] == ["c1"]
+    assert [n["id"] for n in by_kind["render"]] == ["c2"]
+    assert [n["id"] for n in by_kind["taste"]] == ["c2"]
+    # Keep comment c3 overlaps t1:0 in s1, but keep comments never link; c1 matches via segment s1.
+    assert [n["id"] for n in by_kind["cut"]] == ["c1"]

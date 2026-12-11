@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from yap_studio.errors import ValidationError
+from yap_studio.feedback.changes import changes_report
 from yap_studio.verify import verify
 
 _EMPTY = inspect.Parameter.empty
@@ -187,6 +188,7 @@ def parse_args_block(docstring: str | None) -> dict[str, str]:
 
 
 _VERIFY_DOC = inspect.getdoc(verify) or ""
+_CHANGES_DOC = inspect.getdoc(changes_report) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -196,7 +198,16 @@ REGISTRY: dict[str, Op] = {
             "Reads the video, edit list and sources. Writes only the report and artifacts paths "
             "when given."
         ),
-    )
+    ),
+    "version_changes": Op(
+        "version_changes",
+        changes_report,
+        summary=_CHANGES_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the project's saved versions, feedback batches and review replies. "
+            "Writes nothing."
+        ),
+    ),
 }
 
 # Validate registered signatures at import time so unsupported future parameters fail loudly.

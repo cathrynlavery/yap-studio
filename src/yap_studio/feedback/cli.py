@@ -77,6 +77,45 @@ def _versions(args: argparse.Namespace) -> int:
             print(json.dumps(result) if args.json else
                   f"Current: {result['current'] or 'none'}\n"
                   f"Approved: {result['approved'] or 'none'}")
+        elif args.version_command == "changes":
+            if len(args.versions) > 2:
+                raise ValidationError("versions", "pass at most two versions: [vA] [vB]")
+            if len(args.versions) == 2:
+                from_version, to_version = args.versions
+            elif len(args.versions) == 1:
+                from_version, to_version = None, args.versions[0]
+            else:
+                from_version, to_version = None, None
+            from yap_studio.feedback.changes import version_changes
+            from yap_studio.review.store import ReviewStore, data_dir
+
+            result = version_changes(
+                Path(args.project),
+                to_version=to_version,
+                from_version=from_version,
+                store=ReviewStore(data_dir()),
+            )
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                items = result["changes"]
+                noun = "change" if len(items) == 1 else "changes"
+                if result["from"] is None:
+                    print(f"{result['to']}: {len(items)} {noun}")
+                else:
+                    print(f"{result['to']} (from {result['from']}): {len(items)} {noun}")
+                for item in items:
+                    print(f"- {item['text']}")
+                    if item["notes"]:
+                        for note in item["notes"]:
+                            ref = (
+                                f"{note['version']}:{note['id']}"
+                                if note["version"]
+                                else note["id"]
+                            )
+                            print(f'  answers {ref} "{note["text"]}"')
+                    elif item["kind"] != "length":
+                        print("  no note")
         else:
             versions = load_versions(Path(args.project))
             if args.json:
@@ -308,6 +347,11 @@ def register(subparsers: argparse._SubParsersAction) -> None:
     listing.add_argument("project", metavar="PROJECT")
     listing.add_argument("--json", action="store_true")
     listing.set_defaults(func=_versions)
+    changes = commands.add_parser("changes", help="show what changed between saved versions")
+    changes.add_argument("project", metavar="PROJECT")
+    changes.add_argument("versions", nargs="*", metavar="VERSION")
+    changes.add_argument("--json", action="store_true")
+    changes.set_defaults(func=_versions)
     for name in ("rollback", "approve", "current"):
         command = commands.add_parser(name, help=f"{name} a saved project version")
         command.add_argument("project", metavar="PROJECT")

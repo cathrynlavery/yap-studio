@@ -9,6 +9,7 @@ import pytest
 
 from yap_studio.cli import _parser
 from yap_studio.errors import ValidationError
+from yap_studio.feedback.changes import changes_report
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
 
@@ -116,3 +117,28 @@ def test_cli_covers_every_registry_parameter() -> None:
             assert actions[param.name].option_strings == []
         else:
             assert f"--{param.name.replace('_', '-')}" in actions[param.name].option_strings
+
+
+def test_version_changes_registry_schema_and_signature() -> None:
+    op = REGISTRY["version_changes"]
+    assert op.fn is changes_report
+    assert op.side_effects == (
+        "Reads the project's saved versions, feedback batches and review replies. Writes nothing."
+    )
+    expected_params = list(inspect.signature(changes_report).parameters)
+    assert expected_params == ["project", "from_version", "to_version"]
+    assert [param.name for param in op.params()] == expected_params
+    assert all(param.description for param in op.params())
+
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["project"]
+    assert schema["additionalProperties"] is False
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in schema["properties"].items()
+    } == {
+        "project": {"type": "string"},
+        "from_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "to_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+    }

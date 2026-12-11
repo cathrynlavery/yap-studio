@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
-from dataclasses import dataclass
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-from yap_studio.errors import InputError
-from yap_studio.feedback.versions import VersionManifest, _snapshot_json, version_cut_words
-from yap_studio.project.model import CutWord, Removal, Removals, parse_document
+from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.feedback.versions import (
+    VersionManifest,
+    _snapshot_json,
+    load_versions,
+    version_cut_words,
+)
+from yap_studio.project.model import CutWord, CutWords, Removal, Removals, parse_document
+
+if TYPE_CHECKING:
+    from yap_studio.review.series import Series
+    from yap_studio.review.store import ReviewStore
 
 _WORD_CHANGE_KINDS = frozenset({"cut", "moved", "added", "filler", "restored"})
 _FILLER_KINDS = ("filler", "stutter", "restart")
@@ -622,3 +634,477 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
     changes.extend(_caption_layout_changes(old, new, changes))
     changes.extend(_length_changes(old, new))
     return changes
+
+
+_VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
+_UNLINKED_KINDS = frozenset({"length", "pauses"})
+_SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
+_WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste"})
+
+
+@dataclass
+class _CandidateNote:
+    version: str | None
+    id: str
+    text: str
+    words: set[tuple[str, str | None]] = field(default_factory=set)
+    segments: set[str] = field(default_factory=set)
+    layer_ids: set[str] = field(default_factory=set)
+    caption_style: bool = False
+    whole_video: bool = False
+
+    def to_ref(self) -> dict:
+        return {"version": self.version, "id": self.id, "text": self.text}
+
+
+def _validate_version_id(value: str, parameter: str) -> str:
+    if not isinstance(value, str) or _VERSION_ID.fullmatch(value) is None:
+        raise ValidationError(parameter, "must be v followed by a positive integer")
+    return value
+
+
+def _note_text(text: str, limit: int = 80) -> str:
+    first = (text.strip().splitlines() or [""])[0].strip()
+    if len(first) <= limit:
+        return first
+    return first[: limit - 1].rstrip() + "…"
+
+
+def _load_batches(project_dir: Path) -> list[dict]:
+    from yap_studio.feedback.batch import batch_ids, load_batch
+
+    return [load_batch(project_dir, batch_id) for batch_id in batch_ids(project_dir)]
+
+
+def _load_series(
+    versions: tuple[VersionManifest, ...], store: ReviewStore | None,
+) -> Series | None:
+    if store is None or not versions:
+        return None
+    try:
+        return store.series(versions[0].media["sha256"])
+    except InputError as exc:
+        if exc.reason != "series does not exist":
+            raise
+        return None
+
+
+def _add_word_dict(target: set[tuple[str, str | None]], word: object) -> None:
+    if not isinstance(word, dict):
+        return
+    word_id = word.get("id")
+    if not isinstance(word_id, str) or not word_id:
+        return
+    segment = word.get("segment")
+    target.add((word_id, segment if isinstance(segment, str) and segment else None))
+
+
+def _parent_for_batch(
+    batch: dict,
+    by_id: dict[str, VersionManifest],
+    fallback: VersionManifest,
+) -> VersionManifest:
+    base = batch.get("base_version")
+    if isinstance(base, str) and base in by_id:
+        return by_id[base]
+    resulting = batch.get("resulting_version")
+    if isinstance(resulting, str) and resulting in by_id:
+        parent_id = by_id[resulting].parent
+        if parent_id is not None and parent_id in by_id:
+            return by_id[parent_id]
+    return fallback
+
+
+def _populate_from_item(
+    note: _CandidateNote,
+    item: dict,
+    *,
+    parent_manifest: VersionManifest,
+    get_cut_words: Callable[[VersionManifest], CutWords],
+) -> None:
+    comment = item.get("comment") if isinstance(item.get("comment"), dict) else {}
+    location = item.get("location") if isinstance(item.get("location"), dict) else None
+    request = item.get("request") if item.get("request") is not None else comment.get("request")
+
+    if comment.get("target") == "caption" and request is None:
+        note.caption_style = True
+
+    if location is not None:
+        status = location.get("status")
+        if status == "whole_video":
+            note.whole_video = True
+        else:
+            for word in location.get("words") or ():
+                _add_word_dict(note.words, word)
+            if status == "silence":
+                _add_word_dict(note.words, location.get("before"))
+                _add_word_dict(note.words, location.get("after"))
+            for layer in location.get("layers") or ():
+                if isinstance(layer, dict) and isinstance(layer.get("id"), str) and layer["id"]:
+                    note.layer_ids.add(layer["id"])
+
+    if isinstance(request, dict) and request.get("type") == "cut":
+        for word in request.get("words") or ():
+            _add_word_dict(note.words, word)
+
+    for op in item.get("operations") or ():
+        if not isinstance(op, dict):
+            continue
+        op_kind = op.get("kind")
+        op_seg = op.get("segment")
+        segment = op_seg if isinstance(op_seg, str) and op_seg else None
+        if segment is not None:
+            note.segments.add(segment)
+            if op_kind == "remove":
+                for cut_word in get_cut_words(parent_manifest).words:
+                    if cut_word.segment == segment:
+                        note.words.add((cut_word.id, cut_word.segment))
+        for anchor_key in ("from", "to"):
+            anchor = op.get(anchor_key)
+            if not isinstance(anchor, dict):
+                continue
+            w_id = anchor.get("word")
+            w_seg = anchor.get("segment")
+            a_seg = w_seg if isinstance(w_seg, str) and w_seg else None
+            if isinstance(w_id, str) and w_id:
+                note.words.add((w_id, a_seg))
+            if anchor_key == "from" and a_seg is not None:
+                note.segments.add(a_seg)
+        op_word = op.get("word")
+        if isinstance(op_word, str) and op_word:
+            note.words.add((op_word, segment))
+        range_id = op.get("range")
+        if (
+            range_id is None
+            and op_kind == "restore"
+            and isinstance(request, dict)
+            and request.get("type") == "restore"
+        ):
+            range_id = request.get("range")
+        if isinstance(range_id, str) and "." in range_id:
+            prefix = range_id.rsplit(".", 1)[0]
+            if prefix:
+                note.segments.add(prefix)
+        if (
+            isinstance(op_kind, str)
+            and op_kind.startswith("broll_")
+            and isinstance(op.get("element"), str)
+            and op["element"]
+        ):
+            note.layer_ids.add(op["element"])
+
+
+def _candidate_notes(
+    from_manifest: VersionManifest,
+    to_manifest: VersionManifest,
+    versions: tuple[VersionManifest, ...],
+    batches: list[dict],
+    series: Series | None,
+    store: ReviewStore | None,
+    get_cut_words: Callable[[VersionManifest], CutWords],
+) -> list[_CandidateNote]:
+    by_id = {manifest.id: manifest for manifest in versions}
+    target_versions = [
+        manifest for manifest in versions
+        if from_manifest.number < manifest.number <= to_manifest.number
+    ]
+    target_ids = {manifest.id for manifest in target_versions}
+    target_numbers = {manifest.number for manifest in target_versions}
+    parent_ids = {
+        manifest.parent for manifest in target_versions if manifest.parent is not None
+    }
+    batches_by_id = {batch["id"]: batch for batch in batches}
+
+    candidates: dict[tuple[str | None, str], _CandidateNote] = {}
+
+    for batch in batches:
+        resulting = batch.get("resulting_version")
+        matches_batch = (
+            resulting in target_ids
+            or (resulting is None and batch.get("base_version") in parent_ids)
+        )
+        if not matches_batch:
+            continue
+        parent_manifest = _parent_for_batch(batch, by_id, from_manifest)
+        for item in batch.get("items") or ():
+            comment = item.get("comment") if isinstance(item.get("comment"), dict) else {}
+            if comment.get("kind") != "fix":
+                continue
+            note_id = comment.get("id")
+            if not isinstance(note_id, str) or not note_id:
+                continue
+            note_version = comment.get("version")
+            key = (note_version, note_id)
+            note = candidates.get(key)
+            if note is None:
+                note = _CandidateNote(
+                    version=note_version,
+                    id=note_id,
+                    text=_note_text(str(comment.get("text") or "")),
+                )
+                candidates[key] = note
+            _populate_from_item(
+                note, item, parent_manifest=parent_manifest, get_cut_words=get_cut_words,
+            )
+
+    if series is not None:
+        for reply in series.replies:
+            if reply.status != "changed" or reply.version not in target_numbers:
+                continue
+            note_version = f"v{reply.comment_version}"
+            key = (note_version, reply.comment_id)
+            note = candidates.get(key)
+            if note is None:
+                batch_id = (
+                    reply.evidence.get("batch")
+                    if isinstance(reply.evidence, dict)
+                    else None
+                )
+                batch = batches_by_id.get(batch_id) if isinstance(batch_id, str) else None
+                item = None
+                if batch is not None:
+                    item = next(
+                        (
+                            entry for entry in batch.get("items") or ()
+                            if isinstance(entry.get("comment"), dict)
+                            and (entry["comment"].get("version"), entry["comment"].get("id"))
+                            == key
+                        ),
+                        None,
+                    )
+                if item is not None and batch is not None:
+                    comment = item["comment"]
+                    note = _CandidateNote(
+                        version=note_version,
+                        id=reply.comment_id,
+                        text=_note_text(str(comment.get("text") or "")),
+                    )
+                    candidates[key] = note
+                    _populate_from_item(
+                        note,
+                        item,
+                        parent_manifest=_parent_for_batch(batch, by_id, from_manifest),
+                        get_cut_words=get_cut_words,
+                    )
+                elif store is not None and 1 <= reply.comment_version <= len(versions):
+                    source_sha = versions[reply.comment_version - 1].media["sha256"]
+                    stored_comment = next(
+                        (c for c in store.comments(source_sha) if c.id == reply.comment_id),
+                        None,
+                    )
+                    if stored_comment is not None:
+                        note = _CandidateNote(
+                            version=note_version,
+                            id=reply.comment_id,
+                            text=_note_text(stored_comment.text),
+                            caption_style=(
+                                stored_comment.target == "caption"
+                                and stored_comment.request is None
+                            ),
+                            whole_video=stored_comment.target == "video",
+                        )
+                        if (
+                            isinstance(stored_comment.request, dict)
+                            and stored_comment.request.get("type") == "cut"
+                        ):
+                            for word in stored_comment.request.get("words") or ():
+                                _add_word_dict(note.words, word)
+                        candidates[key] = note
+            if note is not None and isinstance(reply.evidence, dict):
+                change_ev = reply.evidence.get("change")
+                if isinstance(change_ev, dict):
+                    for side in ("before", "after"):
+                        for word in change_ev.get(side) or ():
+                            _add_word_dict(note.words, word)
+
+    return list(candidates.values())
+
+
+def _words_overlap(
+    change_words: list[tuple[str, str | None]],
+    note_words: set[tuple[str, str | None]],
+) -> bool:
+    if not change_words or not note_words:
+        return False
+    note_ids = {word_id for word_id, _ in note_words}
+    any_segment_ids = {word_id for word_id, seg in note_words if seg is None}
+    for word_id, seg in change_words:
+        if word_id not in note_ids:
+            continue
+        if seg is None or word_id in any_segment_ids or (word_id, seg) in note_words:
+            return True
+    return False
+
+
+def _change_words(change: dict) -> list[tuple[str, str | None]]:
+    pairs: list[tuple[str, str | None]] = []
+    for raw in change.get("words") or ():
+        if isinstance(raw, (list, tuple)) and len(raw) == 2 and isinstance(raw[0], str):
+            seg = raw[1] if isinstance(raw[1], str) else None
+            pairs.append((raw[0], seg))
+    return pairs
+
+
+def _change_matches_note(change: dict, note: _CandidateNote) -> bool:
+    kind = change.get("kind")
+    if kind in _UNLINKED_KINDS:
+        return False
+    words = _change_words(change)
+    if _words_overlap(words, note.words):
+        return True
+    if kind in _SEGMENT_LINK_KINDS and any(
+        seg is not None and seg in note.segments for _, seg in words
+    ):
+        return True
+    if kind == "element":
+        element = change.get("element")
+        if isinstance(element, str) and "/" in element:
+            elem_id = element.split("/", 1)[1]
+            if elem_id in note.layer_ids:
+                return True
+    if kind == "style" and change.get("section") == "captions":
+        return note.caption_style
+    if kind in _WHOLE_VIDEO_LINK_KINDS:
+        return note.whole_video
+    return False
+
+
+def _link_changes(raw_changes: list[dict], notes: list[_CandidateNote]) -> list[dict]:
+    linked: list[dict] = []
+    for change in raw_changes:
+        matched = [note.to_ref() for note in notes if _change_matches_note(change, note)]
+        linked.append({**copy.deepcopy(change), "notes": matched})
+    return linked
+
+
+def _make_cut_words_loader() -> Callable[[VersionManifest], CutWords]:
+    cache: dict[str, CutWords] = {}
+
+    def get(manifest: VersionManifest) -> CutWords:
+        cached = cache.get(manifest.id)
+        if cached is None:
+            cached = version_cut_words(manifest)
+            cache[manifest.id] = cached
+        return cached
+
+    return get
+
+
+def version_changes(
+    project_dir: Path,
+    to_version: str | None = None,
+    from_version: str | None = None,
+    *,
+    store: ReviewStore | None = None,
+) -> dict:
+    """Return linked plain-words changes between two saved versions of a project."""
+    root = Path(project_dir)
+    if to_version is not None:
+        _validate_version_id(to_version, "to_version")
+    if from_version is not None:
+        _validate_version_id(from_version, "from_version")
+
+    versions = load_versions(root)
+    if not versions:
+        error = InputError(str(root), "no saved project versions")
+        error.suggested_action = "Run yap-studio versions save first."
+        raise error
+
+    by_id = {manifest.id: manifest for manifest in versions}
+    if to_version is None:
+        to_manifest = versions[-1]
+    else:
+        to_manifest = by_id.get(to_version)
+        if to_manifest is None:
+            raise InputError(str(root / "versions" / to_version / "manifest.json"))
+
+    if from_version is None:
+        if to_manifest.parent is None:
+            return {
+                "project": to_manifest.project,
+                "from": None,
+                "to": to_manifest.id,
+                "changes": [],
+            }
+        from_manifest = by_id[to_manifest.parent]
+    else:
+        from_manifest = by_id.get(from_version)
+        if from_manifest is None:
+            raise InputError(str(root / "versions" / from_version / "manifest.json"))
+        if from_manifest.number >= to_manifest.number:
+            raise ValidationError("from_version", f"must be older than {to_manifest.id}")
+
+    if from_manifest.id == to_manifest.parent and to_manifest.changes is not None:
+        raw_changes = to_manifest.changes
+    else:
+        raw_changes = diff_versions(from_manifest, to_manifest)
+
+    batches = _load_batches(root)
+    series = _load_series(versions, store)
+    notes = _candidate_notes(
+        from_manifest, to_manifest, versions, batches, series, store, _make_cut_words_loader(),
+    )
+    return {
+        "project": to_manifest.project,
+        "from": from_manifest.id,
+        "to": to_manifest.id,
+        "changes": _link_changes(raw_changes, notes),
+    }
+
+
+def series_changes(
+    project_dir: Path, *, store: ReviewStore | None = None,
+) -> dict[str, list | None]:
+    """Return each saved version's linked changes against its parent in one pass."""
+    root = Path(project_dir)
+    versions = load_versions(root)
+    if not versions:
+        return {}
+    by_id = {manifest.id: manifest for manifest in versions}
+    batches = _load_batches(root)
+    series = _load_series(versions, store)
+    get_cut_words = _make_cut_words_loader()
+
+    result: dict[str, list | None] = {}
+    for manifest in versions:
+        if manifest.parent is None:
+            result[manifest.id] = []
+            continue
+        parent_manifest = by_id[manifest.parent]
+        try:
+            raw_changes = (
+                manifest.changes
+                if manifest.changes is not None
+                else diff_versions(parent_manifest, manifest)
+            )
+            notes = _candidate_notes(
+                parent_manifest, manifest, versions, batches, series, store, get_cut_words,
+            )
+            result[manifest.id] = _link_changes(raw_changes, notes)
+        except YapError:
+            result[manifest.id] = None
+    return result
+
+
+def changes_report(
+    project: str,
+    from_version: str | None = None,
+    to_version: str | None = None,
+) -> dict:
+    """List plain-words changes between saved project versions and the review notes they answer.
+
+    Args:
+        project: Path to the Yap Studio project folder.
+        from_version: Earlier saved version id (for example "v1"). Defaults to the parent of
+            to_version.
+        to_version: Later saved version id (for example "v2"). Defaults to the newest saved
+            version.
+    """
+    from yap_studio.review.store import ReviewStore, data_dir
+
+    return version_changes(
+        Path(project),
+        to_version=to_version,
+        from_version=from_version,
+        store=ReviewStore(data_dir()),
+    )
