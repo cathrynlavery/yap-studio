@@ -427,3 +427,33 @@ if (config.short) assert.equal(size, 100, 'Short words retain the template font 
                             input=harness + "\nconst finished = " + script + checks,
                             text=True, capture_output=True, timeout=10)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(("env_dir", "root"), [(None, Path("data")), ("./data", None)])
+def test_render_parts_with_relative_data_dir(cover, monkeypatch, tmp_path, env_dir, root):
+    monkeypatch.setenv("YAP_STUDIO_CHROME", str(fake_chrome(tmp_path)))
+    if env_dir is None:
+        monkeypatch.delenv("YAP_STUDIO_DATA_DIR", raising=False)
+    else:
+        monkeypatch.setenv("YAP_STUDIO_DATA_DIR", env_dir)
+    monkeypatch.chdir(tmp_path)
+    loaded = parts.load_parts(cover)
+    output = parts.render_parts(loaded.looks[0], loaded.words[0].lines, root)
+    assert output.is_absolute()
+    assert output.parent == (tmp_path / "data" / "cover-parts").resolve()
+    assert parts.png_size(output) == (1080, 1920)
+
+
+def test_save_choice_and_compose_html_with_relative_paths(cover, monkeypatch, tmp_path):
+    monkeypatch.setenv("YAP_STUDIO_CHROME", str(fake_chrome(tmp_path)))
+    monkeypatch.chdir(tmp_path)
+    loaded = parts.load_parts(cover)
+    record = parts.save_choice(
+        cover, loaded.looks[0], loaded.words[0].id, loaded.words[0].lines, Path("data")
+    )
+    parts.validate_choice_record(record)
+    png, square = Path(record["png"]), Path(record["square"])
+    assert png.is_absolute() and parts.png_size(png) == (1080, 1920)
+    assert square.is_absolute() and parts.png_size(square) == (1080, 1080)
+    composed = parts.compose_html(Path("look.html"), ("Headline",))
+    assert f'<base href="{tmp_path.resolve().as_uri()}/">' in composed

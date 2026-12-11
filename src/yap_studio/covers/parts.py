@@ -281,7 +281,7 @@ def compose_html(template: Path, lines: tuple[str, ...], *, content: bytes | Non
 </script>""".replace("LINES", encoded)
     end = parsed.body_end if parsed.body_end is not None else len(text)
     text = text[:end] + script + text[end:]
-    base = '<base href="' + escape(template.parent.as_uri() + "/", quote=True) + '">'
+    base = '<base href="' + escape(template.resolve().parent.as_uri() + "/", quote=True) + '">'
     if parsed.head is not None:
         return text[: parsed.head] + base + text[parsed.head :]
     start = parsed.html if parsed.html is not None else 0
@@ -317,7 +317,7 @@ def render_parts(look: CoverLook, lines: tuple[str, ...], root: Path | None = No
     try:
         template = look.template.read_bytes()
         key = cache_key(template, look.id, lines, look.template)
-        directory = (root if root is not None else data_dir()) / "cover-parts"
+        directory = ((root if root is not None else data_dir()) / "cover-parts").resolve()
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f"{key}.png"
         with _LOCK:
