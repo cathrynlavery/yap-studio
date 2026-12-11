@@ -1074,9 +1074,8 @@ def render_layer(
             span_args: list[str] = []
             if validated_span is not None:
                 start, end = validated_span
-                span_args.extend(["--start", str(start // fps)])
-                if end < frames:
-                    span_args.extend(["--end", str(end // fps)])
+                end_arg = str(end // fps) if end % fps == 0 else str(end / fps)
+                span_args.extend(["--start", str(start // fps), "--end", end_arg])
 
             def attempt() -> None:
                 with paths.atomic_output(raw) as temporary:
