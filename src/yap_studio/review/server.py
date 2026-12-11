@@ -158,7 +158,7 @@ def _list_copy(*, has_videos: bool, has_covers: bool) -> dict[str, str]:
 
 
 def decision_status(decision: dict | None) -> dict | None:
-    """Name a file review's decision for the list page, or None for project reviews."""
+    """Name a file review's decision for the list page, or None when absent."""
     if decision is None:
         return None
     if decision.get("scrapped") is not None:
@@ -169,6 +169,26 @@ def decision_status(decision: dict | None) -> dict | None:
     if sent is not None and sent["fixes"]:
         fixes = sent["fixes"]
         return {"state": "sent", "label": f"Notes sent ({fixes} fix{'es' if fixes != 1 else ''})"}
+    return {"state": "open", "label": "Not reviewed"}
+
+
+def _series_status(series: ReviewSeries, store: ReviewStore) -> dict[str, str]:
+    """Name a project review's newest-version status for the list page."""
+    newest = series.versions[-1]
+    approval = None
+    if series.project_dir is not None:
+        try:
+            approval = approval_record(series.project_dir, verify_media=False)
+        except (InputError, ValidationError, OSError):
+            # Treat an unreadable approval.json as unapproved so the list still loads.
+            approval = None
+    if approval is not None and approval["version"] == newest.version_id:
+        return {"state": "approved", "label": "Approved"}
+    if any(
+        round.version == newest.number and round.status in {"sending", "sent"}
+        for round in store.rounds(series.id)
+    ):
+        return {"state": "sent", "label": "Notes sent"}
     return {"state": "open", "label": "Not reviewed"}
 
 
@@ -1451,12 +1471,16 @@ class ReviewServer:
             def _list_json(self) -> dict:
                 videos = []
                 for number, video in enumerate(review.videos, 1):
-                    decision = (review.store.decision(video.sha256)
-                                if video.series is None else None)
+                    if video.series is None:
+                        decision = review.store.decision(video.sha256)
+                        status = decision_status(decision)
+                    else:
+                        decision = None
+                        status = _series_status(video.series, review.store)
                     videos.append({
                         "number": number, "name": video.media.name, "sha256": video.sha256,
                         "url": f"v/{number}/?t={video.token}#list={review.list_token}",
-                        "decision": decision, "status": decision_status(decision),
+                        "decision": decision, "status": status,
                         "cover": is_cover(video.media.path),
                         "cover_for": video.cover_for,
                     })

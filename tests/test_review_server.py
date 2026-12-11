@@ -3199,6 +3199,132 @@ def test_cover_list_groups_all_cover_states_and_starts_with_video(
     assert [item["cover"] for item in data["videos"]] == [True] * 5 + [False]
 
 
+def test_project_with_covers_starts_with_video_and_requires_project_decision(
+    feedback_project: Path, cover_server: ReviewServer,
+) -> None:
+    _json(feedback_project / "cut" / "verify.json", {"status": "PASS", "findings": []})
+    save_version(feedback_project)
+    project_video = version_video([str(feedback_project)], cover_server.store, lambda _: [])
+    cover_for = {
+        "name": project_video.media.name,
+        "sha256": project_video.sha256,
+        "version": project_video.series.versions[-1].version_id,
+    }
+    base_dir = cover_server.media.path.parent
+    covers = []
+    for index in range(1, 4):
+        file = base_dir / f"cover-option-{index}.png"
+        file.write_bytes(f"cover-{index}".encode())
+        covers.append(
+            server_module.ReviewVideo(
+                replace(cover_server.media, path=file, name=file.name),
+                receipt.sha256_file(file),
+                cover_for=cover_for,
+            )
+        )
+    cover_server.videos = (project_video, *covers)
+    cover_server.list_token = "list-token"
+
+    def fetch_list() -> tuple[dict, str]:
+        api_status, _, api_body = _in_process_request(
+            cover_server, "GET", "/api/list", token="list-token",
+        )
+        assert api_status == 200
+        page_status, _, page_body = _in_process_request(
+            cover_server, "GET", "/", token="list-token",
+        )
+        assert page_status == 200
+        return json.loads(api_body), page_body.decode()
+
+    listing, html = fetch_list()
+    assert listing["videos"][0]["decision"] is None
+    assert listing["videos"][0]["status"] == {"state": "open", "label": "Not reviewed"}
+    assert all(item["cover_for"] == cover_for for item in listing["videos"][1:])
+    assert (
+        f'<a id="start-reviewing" class="button-link primary" '
+        f'href="v/1/?t={project_video.token}#list=list-token">Start reviewing</a>'
+    ) in html
+    assert "Every video and cover has a decision." not in html
+
+    cover_server.store.approve_media(covers[0].sha256)
+    cover_server.store.scrap_media(covers[1].sha256)
+    cover_server.store.approve_media(covers[2].sha256)
+    _, html = fetch_list()
+    assert (
+        f'<a id="start-reviewing" class="button-link primary" '
+        f'href="v/1/?t={project_video.token}#list=list-token">Start reviewing</a>'
+    ) in html
+    assert "Every video and cover has a decision." not in html
+
+    release_module.approve(feedback_project, "v1")
+    listing, html = fetch_list()
+    assert listing["videos"][0]["decision"] is None
+    assert listing["videos"][0]["status"] == {"state": "approved", "label": "Approved"}
+    assert "Start reviewing" not in html
+    assert "Every video and cover has a decision." in html
+    _, approved_rows = html.split('<details class="review-approved">', 1)
+    assert f'href="v/1/?t={project_video.token}#list=list-token"' in approved_rows
+
+
+def test_project_list_status_tracks_newest_version_rounds_and_bad_approval(
+    feedback_project: Path, cover_server: ReviewServer,
+) -> None:
+    _json(feedback_project / "cut" / "verify.json", {"status": "PASS", "findings": []})
+    save_version(feedback_project)
+    _cut(feedback_project, label="second release render")
+    _json(feedback_project / "cut" / "verify.json", {"status": "PASS", "findings": []})
+    save_version(feedback_project)
+    project_video = version_video([str(feedback_project)], cover_server.store, lambda _: [])
+    cover_server.videos = (project_video, cover_server.videos[0])
+    cover_server.list_token = "list-token"
+
+    def project_entry() -> dict:
+        status, _, body = _in_process_request(cover_server, "GET", "/api/list", token="list-token")
+        assert status == 200
+        return json.loads(body)["videos"][0]
+
+    # Approval on an older version does not mark the newest version approved.
+    release_module.approve(feedback_project, "v1")
+    entry = project_entry()
+    assert entry["decision"] is None
+    assert entry["status"] == {"state": "open", "label": "Not reviewed"}
+
+    # Unreadable approval.json counts as not approved instead of failing /api/list.
+    (feedback_project / "versions" / "approval.json").write_text("{not-json", encoding="utf-8")
+    assert project_entry()["status"] == {"state": "open", "label": "Not reviewed"}
+
+    # A sent round on an older version or a failed round on the newest version stays open.
+    v1, v2 = project_video.series.versions
+    c1 = cover_server.store.add_comment(
+        v1.sha256, v1.media.facts(v1.sha256), {"text": "Old fix", "start_frame": 0},
+    )
+    r1 = cover_server.store.start_round(project_video.series.id, 1, [c1])
+    cover_server.store.update_round(
+        project_video.series.id, r1.id, status="sent", step=None, batch="b1",
+    )
+    c2 = cover_server.store.add_comment(
+        v2.sha256, v2.media.facts(v2.sha256), {"text": "New fix", "start_frame": 0},
+    )
+    r2 = cover_server.store.start_round(project_video.series.id, 2, [c2])
+    cover_server.store.update_round(
+        project_video.series.id, r2.id, status="failed", step=None,
+        error={"code": "send_failed", "message": "boom"},
+    )
+    assert project_entry()["status"] == {"state": "open", "label": "Not reviewed"}
+
+    # A sending or sent round on the newest version reports "sent" / "Notes sent".
+    cover_server.store.retry_round(project_video.series.id, r2.id)
+    assert project_entry()["status"] == {"state": "sent", "label": "Notes sent"}
+    cover_server.store.update_round(
+        project_video.series.id, r2.id, status="sent", step=None, batch="b2",
+    )
+    assert project_entry()["status"] == {"state": "sent", "label": "Notes sent"}
+
+    # Approving the newest version takes precedence over sent rounds.
+    release_module.approve(feedback_project, "v2")
+    assert project_entry()["status"] == {"state": "approved", "label": "Approved"}
+
+
 def test_list_page_wording_and_argument_order_for_covers_videos_and_mixed(
     cover_server: ReviewServer,
 ) -> None:
