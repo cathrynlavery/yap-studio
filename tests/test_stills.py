@@ -25,12 +25,13 @@ from test_cut import write_json
 from test_stage_captions import set_elements
 from test_stage_graphics import graphic, title
 
-from yap_studio import ffmpeg, receipt
+from yap_studio import cli, ffmpeg, receipt
 from yap_studio.canvas import canvas
+from yap_studio.errors import ValidationError
 from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
 from yap_studio.project.status import ProjectContext
 from yap_studio.stages import assemble as stage
-from yap_studio.stages import stills
+from yap_studio.stages import assemble_picture, stills
 from yap_studio.stages.captions import captions
 from yap_studio.stages.graphics import graphics
 from yap_studio.stages.music import music
@@ -501,3 +502,143 @@ def test_multirow_sheet_and_empty_cleanup(project: Path) -> None:
     assert empty_doc["failed"] == 0
     assert not (project / "stills/001.png").exists()
     assert not (project / "stills/sheet.png").exists()
+
+
+def _forbid_render_picture(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args, **kwargs):
+        raise AssertionError("render_picture must not run")
+
+    monkeypatch.setattr(assemble_picture, "render_picture", boom)
+    monkeypatch.setattr(stage, "render_picture", boom)
+
+
+def test_assemble_stops_before_render_picture_on_cropped_overlay(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _add_overlay(project, box=(120, 400, 400, 400), lavfi="color=red:s=320x160")
+    _forbid_render_picture(monkeypatch)
+
+    with pytest.raises(stage.AssemblyError) as caught:
+        stage.assemble(project)
+
+    assert caught.value.code == "assembly_checks_failed"
+    assert "stills.whole" in caught.value.checks
+    assert '"broll-photo"' in caught.value.message
+    assert '"words"' in caught.value.message
+    assert "stills/sheet.png" in (caught.value.suggested_action or "")
+    assert (project / "stills/sheet.png").is_file()
+    assert (project / "stills/stills.json").is_file()
+    assert not list((project / "final").glob("*.mp4"))
+
+    saved = json.loads((project / "final/receipt.json").read_bytes())
+    assert saved["status"] == "failed"
+    assert saved["asserts"][0]["id"] == "stills"
+    assert saved["asserts"][0]["pass"] is False
+    assert saved["stills"]["failed"] == 1
+
+
+def test_assemble_clean_plan_records_stills_summary_in_receipt(project: Path) -> None:
+    _add_overlay(project, box=(120, 400, 400, 200), lavfi="color=red:s=320x160")
+
+    result = stage.assemble(project)
+    assert result["status"] == "verified"
+    assert (project / result["out"]).is_file()
+    assert (project / "stills/sheet.png").is_file()
+
+    saved = json.loads((project / "final/receipt.json").read_bytes())
+    assert saved["stills"]["count"] == 1
+    assert saved["stills"]["failed"] == 0
+    assert saved["stills"]["warned"] == 0
+    assert saved["stills"]["seconds"] >= 0
+    assert saved["stills"]["sheet"] == "stills/sheet.png"
+
+
+def test_assemble_allow_violations_continues_past_stills_failure(project: Path) -> None:
+    _add_overlay(project, box=(120, 400, 400, 400), lavfi="color=red:s=320x160")
+
+    result = stage.assemble(project, allow_violations=True)
+    assert result["status"] == "verified"
+    assert (project / result["out"]).is_file()
+    assert (project / "stills/sheet.png").is_file()
+
+    saved = json.loads((project / "final/receipt.json").read_bytes())
+    assert saved["stills"]["count"] == 1
+    assert saved["stills"]["failed"] == 1
+
+    # A subsequent normal assemble must not noop past the overridden stills failure.
+    with pytest.raises(stage.AssemblyError) as caught:
+        stage.assemble(project)
+    assert caught.value.code == "assembly_checks_failed"
+
+
+def test_assemble_stills_mode_checks_without_rendering_final(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_render_picture(monkeypatch)
+    _add_overlay(project, box=(120, 400, 400, 400), lavfi="color=red:s=320x160")
+
+    failed = stage.assemble(project, stills=True)
+    assert failed["status"] == "failed"
+    assert failed["stills"] == "stills/stills.json"
+    assert failed["sheet"] == "stills/sheet.png"
+    assert failed["count"] == 1
+    assert failed["failed"] == 1
+    assert failed["warned"] == 0
+    assert failed["seconds"] >= 0
+    assert len(failed["failures"]) == 1
+    assert '"broll-photo"' in failed["failures"][0]
+    assert "refreshed" in failed
+    assert (project / "stills/sheet.png").is_file()
+    assert not (project / "final").exists()
+
+    _add_overlay(project, box=(120, 400, 400, 200), lavfi="color=red:s=320x160")
+    clean = stage.assemble(project, stills=True)
+    assert clean["status"] == "verified"
+    assert clean["failed"] == 0
+    assert clean["count"] == 1
+    assert clean["failures"] == []
+    assert (project / "stills/sheet.png").is_file()
+    assert not (project / "final").exists()
+
+
+def test_cli_assemble_stills_exit_codes_and_output(
+    project: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _forbid_render_picture(monkeypatch)
+    _add_overlay(project, box=(120, 400, 400, 400), lavfi="color=red:s=320x160")
+
+    assert cli.main(["assemble", str(project), "--stills", "--json"]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "failed"
+    assert payload["failed"] == 1
+    assert payload["sheet"] == "stills/sheet.png"
+    assert len(payload["failures"]) == 1
+
+    assert cli.main(["assemble", str(project), "--stills"]) == 1
+    captured = capsys.readouterr()
+    assert f"Stills sheet: {project / 'stills/sheet.png'}" in captured.out
+    assert "1 failed" in captured.out
+    assert "fail: " in captured.err
+    assert '"broll-photo"' in captured.err
+
+    _add_overlay(project, box=(120, 400, 400, 200), lavfi="color=red:s=320x160")
+    assert cli.main(["assemble", str(project), "--stills", "--json"]) == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["status"] == "verified"
+    assert ok_payload["failed"] == 0
+
+    assert cli.main(["assemble", str(project), "--stills"]) == 0
+    ok_captured = capsys.readouterr()
+    assert f"Stills sheet: {project / 'stills/sheet.png'}" in ok_captured.out
+    assert "0 failed" in ok_captured.out
+    assert ok_captured.err == ""
+
+
+def test_assemble_refuses_stills_with_frames(
+    project: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    with pytest.raises(ValidationError, match="cannot combine --stills with --frames"):
+        stage.assemble(project, stills=True, frames=(0, 30))
+
+    assert cli.main(["assemble", str(project), "--stills", "--frames", "0-30"]) == 2
+    assert "cannot combine --stills with --frames" in capsys.readouterr().err

@@ -1113,7 +1113,8 @@ def _assemble(args: argparse.Namespace) -> int:
 
     try:
         result = assemble(Path(args.directory), force=args.force,
-                          allow_violations=args.allow_violations, frames=args.frames)
+                          allow_violations=args.allow_violations, frames=args.frames,
+                          stills=args.stills)
     except (YapError, OSError, ValueError) as exc:
         if not isinstance(exc, YapError):
             exc = InputError(args.directory, f"cannot assemble final: {exc}")
@@ -1127,6 +1128,20 @@ def _assemble(args: argparse.Namespace) -> int:
             return 1
         return 3 if exc.code in {"pilot_range_refused", "unsafe_path", "timeline_refused",
                                 "stale_cut", "stage_running", "base_changed"} else 2
+    if args.stills:
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            if result.get("refreshed"):
+                print(f"Re-ran stale stages: {', '.join(result['refreshed'])}.")
+            count = result["count"]
+            noun = "graphic" if count == 1 else "graphics"
+            sheet = Path(args.directory) / result["sheet"] if result["sheet"] else "none"
+            print(f"Stills sheet: {sheet} ({count} {noun}, {result['failed']} failed, "
+                  f"{result['warned']} to check, {result['seconds']} s)")
+            for line in result.get("failures", []):
+                print(f"fail: {line}", file=sys.stderr)
+        return 1 if result["failed"] > 0 else 0
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
     else:
@@ -1798,6 +1813,11 @@ def _parser() -> argparse.ArgumentParser:
     assemble_parser.add_argument("--frames", type=_frame_range, metavar="A-B",
                                  help="render only frames A-B (inclusive, 30 fps output frames) "
                                       "as a pilot; never a final or a saved version")
+    assemble_parser.add_argument(
+        "--stills", action="store_true",
+        help="write the stills sheet for every card and B-roll and check it, "
+             "without rendering the final",
+    )
     assemble_parser.set_defaults(func=_assemble)
     run_parser = subparsers.add_parser(
         "run", help="run every stage, stop at the first failed check, resume on rerun",
