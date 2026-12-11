@@ -74,6 +74,7 @@ class VersionManifest:
     media: dict
     qa: dict | None
     snapshots: dict
+    changes: list | None = None
 
     @property
     def number(self) -> int:
@@ -87,7 +88,7 @@ class VersionManifest:
 
     def to_dict(self) -> dict:
         """Return the manifest JSON without the runtime folder path."""
-        return copy.deepcopy({
+        data = {
             "schema": VERSION_SCHEMA,
             "project": self.project,
             "id": self.id,
@@ -97,7 +98,10 @@ class VersionManifest:
             "media": self.media,
             "qa": self.qa,
             "snapshots": self.snapshots,
-        })
+        }
+        if self.changes is not None:
+            data["changes"] = self.changes
+        return copy.deepcopy(data)
 
 
 def _read_json(path: Path) -> object:
@@ -310,13 +314,27 @@ def _render_taste_pin(taste: Mapping[str, Any], source_hash: str) -> dict:
         ) from exc
 
 
+def _parse_changes(data: object) -> list:
+    if not isinstance(data, list):
+        raise ValueError("changes must be an array")
+    for item in data:
+        if (not isinstance(item, dict)
+                or not _string(item.get("kind"))
+                or not _string(item.get("text"))):
+            raise ValueError("each change must be an object with string kind and text")
+    return copy.deepcopy(data)
+
+
 def _manifest(path: Path) -> VersionManifest:
     filename = path / "manifest.json"
     data = _read_json(filename)
     try:
-        data = _fields(data, {
+        keys = {
             "schema", "project", "id", "parent", "created_at", "note", "media", "qa", "snapshots"
-        })
+        }
+        if isinstance(data, dict) and "changes" in data:
+            keys.add("changes")
+        data = _fields(data, keys)
         if data["schema"] != VERSION_SCHEMA or not _string(data["project"]):
             raise ValueError("invalid schema or project name")
         if data["id"] != path.name or _VERSION_ID.fullmatch(path.name) is None:
@@ -393,8 +411,9 @@ def _manifest(path: Path) -> VersionManifest:
         if data["qa"] is not None:
             qa = _fields(data["qa"], {"file", "sha256", "status"})
             _snapshot({key: qa[key] for key in ("file", "sha256")}, "qa-report.json")
+        changes = _parse_changes(data["changes"]) if "changes" in data else None
         return VersionManifest(path.resolve(), data["project"], data["id"], data["parent"],
-                               stamp, data["note"], media, data["qa"], snapshots)
+                               stamp, data["note"], media, data["qa"], snapshots, changes)
     except (TypeError, ValueError, ZeroDivisionError, OverflowError) as exc:
         raise InputError(str(filename), str(exc)) from exc
 
@@ -720,13 +739,28 @@ def save_version(
             value = now() if now is not None else datetime.now(UTC)
             if value.tzinfo is None:
                 value = value.replace(tzinfo=UTC)
+            stamp = value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            media_meta = {
+                **media_copy, "source": source_ref, "fps": pieces["fps"],
+                "frame_count": expected_frames,
+                "duration_s": round(float(expected_frames / fps), 4),
+            }
+            parent_id = previous[-1].id if previous else None
+            changes = None
+            if previous:
+                from yap_studio.feedback.changes import diff_versions
+
+                staged = VersionManifest(
+                    temporary, project.name, version_id, parent_id,
+                    stamp, note, media_meta, qa, snapshots,
+                )
+                try:
+                    changes = diff_versions(previous[-1], staged)
+                except YapError:
+                    changes = None
             manifest = VersionManifest(
-                destination, project.name, version_id, previous[-1].id if previous else None,
-                value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), note,
-                {**media_copy, "source": source_ref, "fps": pieces["fps"],
-                 "frame_count": expected_frames,
-                 "duration_s": round(float(expected_frames / fps), 4)},
-                qa, snapshots,
+                destination, project.name, version_id, parent_id,
+                stamp, note, media_meta, qa, snapshots, changes,
             )
             (temporary / "manifest.json").write_text(
                 json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
