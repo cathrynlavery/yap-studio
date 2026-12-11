@@ -320,6 +320,10 @@ other. Text sits directly on the photo with a soft fade for contrast. Check the
 168x94 preview and keep important content clear of the bottom-right duration badge.
 An optional `--inset PHOTO` adds a tilted Polaroid when it clears the face and copy.
 
+After a video is finished and approved (horizontal or a long vertical one), offer
+vertical shorts and follow "Shorts from a finished video" in
+`.claude/skills/edit-video/SKILL.md`.
+
 ## Caption gaps
 
 After the cut, save a timeline fragment with one `caption_gap` on the `agent` lane, starting
