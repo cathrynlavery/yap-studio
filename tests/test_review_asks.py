@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from test_feedback_batch import _export
 from test_review_rounds import round_project as round_project
 from test_review_server import _in_process_request
 from test_review_server import request as http_request
@@ -18,7 +19,7 @@ from test_review_server import request as http_request
 from yap_studio import ffmpeg, receipt
 from yap_studio.cli import main
 from yap_studio.errors import InputError, ValidationError
-from yap_studio.feedback.batch import load_batch
+from yap_studio.feedback.batch import build_batch, load_batch
 from yap_studio.feedback.clarify import automatic_clarification
 from yap_studio.feedback.versions import load_versions
 from yap_studio.review import server as server_module
@@ -691,3 +692,30 @@ def test_series_round_skips_awaiting_asks_and_carries_answered_ask_into_batch(
             store.answer_ask(v2.sha256, v2_ask.id, {"choice": "Keep", "by": "Cat"})
     finally:
         _stop_server(server, thread)
+
+
+def test_build_batch_skips_unanswered_asks_in_current_export(round_project: Path) -> None:
+    unanswered = Comment(
+        "c1", "fix", None, "Keep this pause?", 30, None, 1.0, None,
+        "2026-12-10T20:00:00Z", "2026-12-10T20:00:00Z",
+        ask={"options": ["Keep", "Drop"], "before": None, "after": None, "answer": None},
+    )
+    plain_fix = Comment(
+        "c2", "fix", "caption", "Move caption up", 60, None, 2.0, None,
+        "2026-12-10T20:00:00Z", "2026-12-10T20:00:00Z",
+    )
+    answered = Comment(
+        "c3", "fix", None, "Use alternate take?", 90, None, 3.0, None,
+        "2026-12-10T20:00:00Z", "2026-12-10T20:00:01Z",
+        ask={
+            "options": ["Keep", "Use alternate take"],
+            "before": None,
+            "after": None,
+            "answer": {"choice": "Use alternate take", "by": "Cat", "at": "2026-12-10T20:00:00Z"},
+        },
+    )
+    export = _export(round_project, [unanswered, plain_fix, answered])
+
+    batch = build_batch(round_project, export)
+
+    assert [item["comment"]["id"] for item in batch["items"]] == [plain_fix.id, answered.id]

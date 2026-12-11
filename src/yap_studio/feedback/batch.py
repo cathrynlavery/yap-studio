@@ -462,6 +462,8 @@ def build_batch(
                 consumed.append((old_batch, clarification))
 
         for comment in comments:
+            if awaiting_answer(comment):
+                continue
             add(comment, base.id if base else None, False,
                 locate(comment, fps=fps, duration_s=duration, words=words, pieces=pieces,
                        layers=layer_windows), own_envelope=envelope,
