@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any
 
 import jsonschema
 import pytest
+from test_status import _edit, _finish_cut, _finish_fillers, _finish_ingest
+from test_status import project as status_project
 
 from yap_studio import brief as brief_mod
 from yap_studio import cli
@@ -22,7 +25,10 @@ from yap_studio.project.model import (
     Take,
     parse_document,
 )
+from yap_studio.project.status import status as project_status
 from yap_studio.transcript import Transcript, Word
+
+__all__ = ["status_project"]
 
 
 def _schema() -> dict[str, Any]:
@@ -571,3 +577,184 @@ def test_brief_cli_from_audio_stores_and_prints_transcript(
         shown["brief"]["transcript"] == "This video teaches solo founders one quick hook formula."
     )
     assert len(backend.calls) == 1
+
+
+def test_status_brief_needs_transitions_and_summary(status_project: Path) -> None:
+    quoted = shlex.quote(str(status_project.resolve()))
+
+    # Before ingest, status does not ask for the brief yet.
+    initial = project_status(status_project)
+    assert initial["brief"] is None
+    assert initial["next"].startswith("yap-studio ingest ")
+    assert initial["needs"] == []
+
+    # After ingest with no brief, status puts "write the brief" first.
+    _finish_ingest(status_project)
+    after_ingest = project_status(status_project)
+    expected_write = (
+        "write the brief: ask the creator the brief questions (point, who it is for, hook, "
+        f"ask, platform, length) or take a voice memo, then yap-studio brief set {quoted} ..."
+    )
+    assert after_ingest["brief"] is None
+    assert after_ingest["needs"][0] == expected_write
+    assert after_ingest["next"] == expected_write
+
+    # With an unapproved brief, status asks for approval and overrides edit/fillers/cut next.
+    brief_mod.update_brief(status_project, _complete_fields())
+    expected_approve = (
+        f"approve the brief: show it to the creator (yap-studio brief show {quoted}), "
+        f"then yap-studio brief approve {quoted}"
+    )
+    unapproved = project_status(status_project)
+    assert unapproved["brief"] == {"revision": 1, "approved": False}
+    assert unapproved["needs"][0] == expected_approve
+    assert unapproved["next"] == expected_approve
+
+    # Even once edit.json exists (fillers ready) and after fillers (cut ready), brief comes first.
+    _edit(status_project)
+    assert project_status(status_project)["next"] == expected_approve
+    _finish_fillers(status_project)
+    assert project_status(status_project)["next"] == expected_approve
+
+    # Approving the brief restores the normal next action.
+    brief_mod.approve_brief(status_project)
+    approved = project_status(status_project)
+    assert approved["brief"] == {"revision": 1, "approved": True}
+    assert approved["needs"] == []
+    assert approved["next"].startswith("yap-studio cut ")
+
+
+def test_status_broken_brief_reports_fix_and_cut_receipt_clears_brief_need(
+    status_project: Path,
+) -> None:
+    quoted = shlex.quote(str(status_project.resolve()))
+    _finish_ingest(status_project)
+
+    target = status_project / brief_mod.BRIEF_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("{broken json", encoding="utf-8")
+
+    broken = project_status(status_project)
+    assert broken["brief"] is None
+    assert broken["needs"][0].startswith("fix plans/brief.json: ")
+    assert broken["needs"][0].endswith(f", then yap-studio brief show {quoted}")
+    assert broken["next"] == broken["needs"][0]
+
+    # Once cut has a receipt, status stops surfacing brief needs even without an approved brief.
+    target.unlink()
+    _edit(status_project)
+    _finish_cut(status_project)
+    after_cut = project_status(status_project)
+    assert after_cut["brief"] is None
+    assert not any("brief" in item for item in after_cut["needs"])
+    assert after_cut["next"] is None or "brief" not in after_cut["next"]
+
+
+def test_cut_and_run_gate_unapproved_brief(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    project_dir = tmp_path / "video"
+    _project_file(project_dir)
+
+    # Projects without a brief file are never blocked.
+    assert brief_mod.require_approved_brief(project_dir) is None
+
+    # Create an unapproved brief.
+    brief_mod.update_brief(project_dir, _complete_fields())
+
+    def fail_cut(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("cut must not run when brief is unapproved")
+
+    monkeypatch.setattr("yap_studio.stages.cut.cut", fail_cut)
+    assert cli.main(["cut", str(project_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "The brief (revision 1) is not approved yet." in err
+    assert "fix:" in err
+    assert "yap-studio brief approve" in err
+    assert "--allow-unapproved-brief" in err
+
+    assert cli.main(["cut", str(project_dir), "--json"]) == 2
+    err_json = json.loads(capsys.readouterr().err)["error"]
+    assert err_json["type"] == "validation_error"
+    assert err_json["code"] == "brief_unapproved"
+
+    # edit check is never blocked by the brief gate.
+    edit_check_calls: list[Path] = []
+
+    def stub_edit_check(root: Path) -> dict[str, Any]:
+        edit_check_calls.append(root)
+        return {
+            "pieces": [], "segments": [], "total_frames": 0, "total_samples": 0,
+            "duration_s": 0.0, "end_hold_s": 0.0, "end_hold_source": "default",
+            "listen_joins": [], "warnings": [],
+        }
+
+    monkeypatch.setattr("yap_studio.stages.cut.edit_check", stub_edit_check)
+    assert cli.main(["edit", "check", str(project_dir)]) == 0
+    capsys.readouterr()
+    assert edit_check_calls == [project_dir]
+
+    # --allow-unapproved-brief skips the gate for cut.
+    cut_calls: list[tuple[Path, bool]] = []
+
+    def stub_cut(root: Path, *, force: bool = False) -> dict[str, Any]:
+        cut_calls.append((root, force))
+        return {"noop": True, "status": "verified", "out": "cut/cut.mp4", "warnings": []}
+
+    monkeypatch.setattr("yap_studio.stages.cut.cut", stub_cut)
+    assert cli.main(["cut", str(project_dir), "--allow-unapproved-brief"]) == 0
+    capsys.readouterr()
+    assert cut_calls == [(project_dir, False)]
+
+    # run refuses an unapproved brief before calling stages.run.run.
+    def fail_run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        raise AssertionError("run must not start when brief is unapproved")
+
+    monkeypatch.setattr("yap_studio.stages.run.run", fail_run)
+    assert cli.main(["run", str(project_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "The brief (revision 1) is not approved yet." in err
+    assert "fix:" in err
+    assert "--allow-unapproved-brief" in err
+
+    # run --detach refuses up front before run_detach.start is called.
+    def fail_detach_start(*_args: Any, **_kwargs: Any) -> int:
+        raise AssertionError("run_detach.start must not run when brief is unapproved")
+
+    monkeypatch.setattr("yap_studio.stages.run_detach.start", fail_detach_start)
+    assert cli.main(["run", str(project_dir), "--detach"]) == 2
+    err = capsys.readouterr().err
+    assert "The brief (revision 1) is not approved yet." in err
+    assert "fix:" in err
+
+    # --allow-unapproved-brief skips the gate for run and run --detach.
+    run_calls: list[Path] = []
+
+    def stub_run(root: Path, **_kwargs: Any) -> dict[str, Any]:
+        run_calls.append(root)
+        return {
+            "stopped": None, "warnings": [], "notices": [],
+            "final": "out/final.mp4", "version": "v1", "next": "none",
+        }
+
+    monkeypatch.setattr("yap_studio.stages.run.run", stub_run)
+    assert cli.main(["run", str(project_dir), "--allow-unapproved-brief"]) == 0
+    capsys.readouterr()
+    assert run_calls == [project_dir]
+
+    detach_calls: list[str] = []
+
+    def stub_detach_start(ns: Any) -> int:
+        detach_calls.append(ns.directory)
+        return 0
+
+    monkeypatch.setattr("yap_studio.stages.run_detach.start", stub_detach_start)
+    assert cli.main(["run", str(project_dir), "--detach", "--allow-unapproved-brief"]) == 0
+    assert detach_calls == [str(project_dir)]
+
+    # A broken brief file surfaces ProjectFileError instead of being swallowed.
+    (project_dir / brief_mod.BRIEF_FILE).write_text("{bad json", encoding="utf-8")
+    with pytest.raises(ProjectFileError):
+        brief_mod.require_approved_brief(project_dir)
+    assert cli.main(["cut", str(project_dir)]) == 2
+    assert brief_mod.BRIEF_FILE in capsys.readouterr().err

@@ -75,6 +75,43 @@ def missing_fields(brief: Brief | None) -> list[str]:
     return [name for name in APPROVAL_FIELDS if not getattr(brief, name)]
 
 
+def status_need(root: Path) -> str | None:
+    """Return the brief action needed before cutting, or None once approved."""
+    quoted = shlex.quote(str(root))
+    try:
+        brief = load_brief(root)
+    except ProjectFileError as exc:
+        return f"fix {BRIEF_FILE}: {exc}, then yap-studio brief show {quoted}"
+    if brief is None:
+        return (
+            "write the brief: ask the creator the brief questions (point, who it is for, hook, "
+            f"ask, platform, length) or take a voice memo, then yap-studio brief set {quoted} ..."
+        )
+    if not brief.approved:
+        return (
+            f"approve the brief: show it to the creator (yap-studio brief show {quoted}), "
+            f"then yap-studio brief approve {quoted}"
+        )
+    return None
+
+
+def require_approved_brief(root: Path, *, allow: bool = False) -> None:
+    """Block cutting or running when a brief exists but has not been approved."""
+    brief = load_brief(root)
+    if brief is None or brief.approved or allow:
+        return
+    quoted = shlex.quote(str(root))
+    raise YapError(
+        f"The brief (revision {brief.revision}) is not approved yet.",
+        error_type="validation_error",
+        code="brief_unapproved",
+        suggested_action=(
+            f"Show it to the creator and run yap-studio brief approve {quoted}, "
+            "or add --allow-unapproved-brief to go on without approval."
+        ),
+    )
+
+
 def _normalize_field(key: str, value: Any) -> Any:
     if key in _COLLAPSED_TEXT:
         if not isinstance(value, str):
