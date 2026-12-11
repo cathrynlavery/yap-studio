@@ -10,7 +10,8 @@ function fromVideoNumber(hash) {
 
 function listItems() {
   return [...document.querySelectorAll('.review-list li, .cover-grid li')]
-    .filter((item) => !item.classList?.contains('review-cover-group'));
+    .filter((item) => !item.classList?.contains('review-cover-group')
+      && !item.classList?.contains('review-shorts-group'));
 }
 
 function highlightReturnedRow() {
