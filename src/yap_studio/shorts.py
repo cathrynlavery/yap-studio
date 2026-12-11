@@ -35,7 +35,7 @@ from yap_studio.project.model import (
     parse_document,
 )
 from yap_studio.project.receipts import StageRun, read_receipt, receipt_output_paths
-from yap_studio.project.status import ProjectContext, ingest_inputs
+from yap_studio.project.status import STAGES, ProjectContext, _stage_state, ingest_inputs
 from yap_studio.style.loader import resolve_style_data
 from yap_studio.text_hook import fit_text_hook
 from yap_studio.transcript.words import norm_words
@@ -749,6 +749,18 @@ def make(project_dir: Path, *, detector: Any = None) -> dict[str, Any]:
                     ),
                 ) from exc
             raise
+
+        cut_spec = next(spec for spec in STAGES if spec.name == "cut")
+        cut_state = _stage_state(ProjectContext(root), cut_spec, {"ingest": "done"})
+        if cut_state["state"] != "done":
+            raise _refusal(
+                f"Parent cut is {cut_state['state']}: {cut_state['reason']}.",
+                code="shorts_parent_changed",
+                suggested_action=(
+                    f"Re-run cut, then regenerate proposals: "
+                    f"yap-studio cut {quoted}, then yap-studio shorts {quoted} --force."
+                ),
+            )
 
         accepted_moments = _validate_moments(
             proposals_doc.get("moments"),

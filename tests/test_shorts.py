@@ -16,7 +16,13 @@ from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
 from yap_studio.grade import GradeSpec
 from yap_studio.project.model import CutWord, CutWords, load_project, parse_document
 from yap_studio.project.receipts import StageRun, read_receipt
-from yap_studio.project.status import STAGES, ProjectContext, _stage_state, ingest_inputs
+from yap_studio.project.status import (
+    STAGES,
+    ProjectContext,
+    _stage_state,
+    cut_inputs,
+    ingest_inputs,
+)
 from yap_studio.taste import add_proposals, approve
 
 
@@ -399,7 +405,7 @@ def _build_full_parent(
     removals: list[dict[str, Any]] | None = None,
     end_hold_s: float | None = 0.5,
 ) -> Path:
-    """Build a complete pure-data parent project with StageRun ingest receipt."""
+    """Build a complete pure-data parent project with StageRun ingest and cut receipts."""
     root.mkdir(parents=True, exist_ok=True)
     if takes is None:
         takes = [("t1", "takes/t1.bin", 0.5)]
@@ -547,9 +553,14 @@ def _build_full_parent(
         "words_sha256": words_hashes,
         "words": cut_words,
     }
-    cut_file = root / "cut/cut-words.json"
-    cut_file.parent.mkdir(parents=True, exist_ok=True)
-    cut_file.write_text(json.dumps(cut_doc, indent=2) + "\n", encoding="utf-8")
+    cut_input_hashes = cut_inputs(ProjectContext(root))
+    with StageRun(root, "cut") as stage_run:
+        for key, digest in cut_input_hashes.items():
+            stage_run.record_inputs(key, digest)
+        staged_cut_words = root / ".staged-cut-words.json"
+        staged_cut_words.write_text(json.dumps(cut_doc, indent=2) + "\n", encoding="utf-8")
+        stage_run.replace_output(root / "cut/cut-words.json", staged_cut_words)
+        stage_run.finish()
     return root
 
 
@@ -612,6 +623,25 @@ def test_make_refusal_parent_changed(tmp_path: Path) -> None:
         shorts.make(root)
     assert exc_info2.value.code == "shorts_parent_changed"
     assert "--force" in (exc_info2.value.suggested_action or "")
+
+
+def test_make_refuses_stale_cut_after_edit_change(tmp_path: Path) -> None:
+    root = _build_full_parent(tmp_path / "stale_edit")
+    shorts.propose(root)
+    _set_moments(root, [_valid_moment(mid="opening-hook")])
+
+    edit_path = root / "edit.json"
+    edit_doc = json.loads(edit_path.read_text(encoding="utf-8"))
+    edit_doc["segments"][0]["to"] = {"time": 75.0}
+    edit_path.write_text(json.dumps(edit_doc, indent=2) + "\n", encoding="utf-8")
+
+    with pytest.raises(YapError) as exc_info:
+        shorts.make(root)
+    assert exc_info.value.code == "shorts_parent_changed"
+    assert "edit.json" in exc_info.value.message
+    assert "yap-studio cut" in (exc_info.value.suggested_action or "")
+    assert "--force" in (exc_info.value.suggested_action or "")
+    assert not (root / "shorts/opening-hook").exists()
 
 
 @pytest.mark.parametrize(
