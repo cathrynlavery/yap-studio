@@ -292,6 +292,7 @@ function setOffline(value) {
   el.newComment.disabled = notesLocked() || !review || Boolean(review.media_changed);
   updateComposeSubmit();
   if (review) {
+    if (review.cover?.parts) renderCover();
     renderVersions();
     renderThreads();
     renderSendBar();
@@ -2358,6 +2359,7 @@ async function decideFile(action) {
   if (action === 'approve' && coverMixer && !coverMixer.ready()) return;
   cancelNextVideo();
   decisionBusy = true;
+  coverMixer?.freeze(true);
   renderDecision();
   let decided = false;
   try {
@@ -2367,12 +2369,17 @@ async function decideFile(action) {
     const body = action === 'approve' && coverMixer ? {cover_choice: coverMixer.choice()} : {};
     const result = await api(path, undo ? {method: 'DELETE'} : {method: 'POST', body});
     review.decision = result.decision;
+    if (review.cover?.parts) review.cover.parts.chosen = result.decision.approved?.cover_choice ?? null;
+    if (result.decision.approved?.cover_choice) {
+      await coverMixer?.show(result.decision.approved.cover_choice);
+    }
     decided = !undo;
     showStatus('');
   } catch (error) {
     showStatus(errorMessage(error));
   } finally {
     decisionBusy = false;
+    coverMixer?.freeze(false);
     renderDecision();
   }
   if (decided && !review.decision.approved?.cover_choice) await openNextVideo();
@@ -3247,12 +3254,13 @@ function renderCover() {
   coverMixer = null;
   const partsRoot = $('cover-parts');
   if (partsRoot) partsRoot.hidden = true;
-  if (review.cover.parts) {
+  if (review.cover.parts && !offline) {
     coverMixer = mountCoverParts({parts: review.cover.parts, root: partsRoot,
       image: el.coverImage, token, isBlocked: draftOpen,
       onChange: () => { renderDecision(); renderPin(); }});
+    coverMixer.freeze(decisionBusy);
   }
-  const mockups = review.cover.parts ? [] : review.cover.mockups;
+  const mockups = coverMixer ? [] : review.cover.mockups;
   el.coverFeed.hidden = mockups.length === 0;
   el.coverMockups.replaceChildren();
   for (const mockup of mockups) {

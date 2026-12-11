@@ -229,14 +229,31 @@ def test_cache_and_fake_render(cover, monkeypatch, tmp_path):
     root = tmp_path / "data"
     output = parts.render_parts(look, lines, root)
     assert parts.png_size(output) == (1080, 1920)
-    expected = parts.cache_key(look.template.read_bytes(), look.id, lines)
+    expected = parts.cache_key(look.template.read_bytes(), look.id, lines, look.template)
     assert output == root / "cover-parts" / f"{expected}.png"
     stamp = output.stat().st_mtime_ns
     monkeypatch.setenv("YAP_STUDIO_CHROME", "missing")
     assert parts.render_parts(look, lines, root).stat().st_mtime_ns == stamp
-    assert expected != parts.cache_key(look.template.read_bytes() + b" ", look.id, lines)
-    assert expected != parts.cache_key(look.template.read_bytes(), "b", lines)
-    assert expected != parts.cache_key(look.template.read_bytes(), look.id, ("Different",))
+    assert expected != parts.cache_key(
+        look.template.read_bytes() + b" ", look.id, lines, look.template
+    )
+    assert expected != parts.cache_key(look.template.read_bytes(), "b", lines, look.template)
+    assert expected != parts.cache_key(
+        look.template.read_bytes(), look.id, ("Different",), look.template
+    )
+
+
+def test_cache_key_includes_resolved_template_path(tmp_path):
+    templates = [tmp_path / project / "look.html" for project in ("first", "second")]
+    for template in templates:
+        template.parent.mkdir()
+        template.write_text('<h1 data-cover-words>Headline</h1><img src="local.png">')
+    first, second = templates
+    key = parts.cache_key(first.read_bytes(), "a", ("Same words",), first)
+    assert key != parts.cache_key(second.read_bytes(), "a", ("Same words",), second)
+    assert key == parts.cache_key(
+        first.read_bytes(), "a", ("Same words",), first.parent / ".." / "first" / first.name
+    )
 
 
 def test_same_key_waits_and_global_limit(cover, tmp_path, monkeypatch):

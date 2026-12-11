@@ -303,9 +303,10 @@ def find_chrome() -> str:
     raise RenderError("Mix and match needs Chrome or Chromium; set YAP_STUDIO_CHROME")
 
 
-def cache_key(template: bytes, look_id: str, lines: tuple[str, ...]) -> str:
+def cache_key(template: bytes, look_id: str, lines: tuple[str, ...], template_path: Path) -> str:
     return hashlib.sha256(
-        template + b"\0" + look_id.encode() + b"\0" + lines_json(lines).encode()
+        str(template_path.resolve()).encode() + b"\0" + template + b"\0"
+        + look_id.encode() + b"\0" + lines_json(lines).encode()
     ).hexdigest()
 
 
@@ -315,7 +316,7 @@ def render_parts(look: CoverLook, lines: tuple[str, ...], root: Path | None = No
 
     try:
         template = look.template.read_bytes()
-        key = cache_key(template, look.id, lines)
+        key = cache_key(template, look.id, lines, look.template)
         directory = (root if root is not None else data_dir()) / "cover-parts"
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f"{key}.png"

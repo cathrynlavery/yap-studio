@@ -157,13 +157,16 @@ test('client ids, sizes, storage text, page addresses and pending rows', () => {
 test('offline covers include every mockup with its token, prefix and selected version', () => {
   for (const prefix of ['', 'v/2/']) {
     for (const current of [null, 3]) {
-      const review = {series: current === null ? null : {current}, cover: {mockups: [
+      const review = {series: current === null ? null : {current}, cover: {parts: {
+        feed: [{url: 'api/cover-feed?i=0'}],
+      }, mockups: [
         {url: 'api/cover-mockup?view=feed-1'}, {url: 'api/cover-mockup?view=grid'},
       ]}};
       const urls = offlineUrls(prefix, 'cover-token', review);
       const version = current === null ? '' : '&version=3';
       assert.ok(urls.data.includes(`${prefix}api/cover-mockup?view=feed-1${version}&t=cover-token`));
       assert.ok(urls.data.includes(`${prefix}api/cover-mockup?view=grid${version}&t=cover-token`));
+      assert.equal(urls.data.some((url) => /cover-(compose|feed)/u.test(url)), false);
     }
   }
 });

@@ -54,6 +54,7 @@ export function mountCoverParts({parts, root, image, token, onChange = () => {},
   let generation = 0;
   let busy = true;
   let disposed = false;
+  let frozen = false;
   const make = (tag, text, className) => {
     const node = document.createElement(tag);
     if (text) node.textContent = text;
@@ -163,13 +164,21 @@ export function mountCoverParts({parts, root, image, token, onChange = () => {},
     tiles.push(overlay);
   }
   function controls() {
-    for (const [id, button] of lookButtons) button.setAttribute('aria-pressed', String(id === selection.look));
-    for (const [id, button] of wordButtons) button.setAttribute('aria-pressed', String(id === selection.words));
+    for (const [id, button] of lookButtons) {
+      button.setAttribute('aria-pressed', String(id === selection.look));
+      button.disabled = frozen;
+    }
+    for (const [id, button] of wordButtons) {
+      button.setAttribute('aria-pressed', String(id === selection.words));
+      button.disabled = frozen;
+    }
+    textarea.disabled = use.disabled = frozen;
     use.setAttribute('aria-pressed', String(selection.words == null));
     const look = parts.looks.find((item) => item.id === selection.look);
     summary.textContent = `Look: ${look.label} · Words: ${selectionLines(parts, selection).join(' / ')}`;
   }
-  async function select(choice) {
+  async function select(choice, force = false) {
+    if (disposed || (frozen && !force)) return;
     selection = choice;
     const request = ++generation;
     busy = true;
@@ -220,8 +229,16 @@ export function mountCoverParts({parts, root, image, token, onChange = () => {},
   return {
     choice: () => shown,
     ready: () => !busy && shown !== null,
+    freeze: (value) => { frozen = value; controls(); },
+    show: (chosen) => {
+      const choice = defaultSelection({...parts, chosen});
+      textarea.value = choice.lines?.join('\n') ?? '';
+      error.textContent = '';
+      return select(choice, true);
+    },
     prefix: () => {
-      const current = shown ?? selection;
+      if (!shown) return '';
+      const current = shown;
       const look = parts.looks.find((item) => item.id === current.look);
       return notePrefix(look.label, selectionLines(parts, current));
     },

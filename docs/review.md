@@ -107,6 +107,7 @@ if it is not in a standard location. Font fitting runs immediately and after
 web fonts load, with a 5-second virtual-time budget. Each render has a 60-second timeout;
 the server caches 1080×1920 PNGs under its data directory's `cover-parts/`
 folder and runs at most two Chrome processes at once.
+Mix and match needs a live connection; offline downloads keep the flat cover.
 
 Pick a look, then a wording, or type up to four lines and press **Use these
 words**. The large preview and Discover tiles update together after rendering;

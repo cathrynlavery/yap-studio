@@ -98,7 +98,12 @@ test('picker keeps the previous render on errors and ignores stale responses', a
   t.after(() => picker.dispose());
   await settle();
   assert.equal(picker.ready(), false);
+  assert.equal(picker.prefix(), '', 'notes cannot name a composition before it is shown');
   assert.equal(root.children[1].textContent, 'Rendering…');
+  responses.shift().resolve({ok: false, json: async () => ({error: {message: 'First render failed'}})});
+  await settle();
+  assert.equal(picker.prefix(), '', 'a failed first render still has no shown composition');
+  root.children[3].children[0].click();
   responses.shift().resolve({ok: true});
   await settle();
   assert.equal(picker.ready(), true);
@@ -179,25 +184,43 @@ test('the review page prefixes new notes and posts the displayed choice for appr
     review = {cover: {mockups: [], parts: {}}, media: {name: 'option.png'},
       decision: {approved: null, scrapped: null, notes_sent: null}, comments: []};
     coverMixer = {ready: () => true, choice: () => ({look: 'a', lines: ['Typed', 'headline']}),
+      freeze: (value) => { globalThis.frozen = value; },
+      show: async (choice) => {
+        if (!globalThis.frozen) throw new Error('Unfrozen before the approved choice was shown');
+        globalThis.shown = choice;
+      },
       prefix: () => '[Look: Bold boxes · Words: "Typed / headline"] '};
     updateComposeSubmit = renderSendBar = renderVersions = renderDecision = () => {};
     closeCompose = clearSelection = () => {};
     postNote = async (fields) => { globalThis.note = fields; return null; };
-    api = async (path, options) => {
+    api = (path, options) => new Promise((resolve, reject) => {
       globalThis.approval = {path, ...options};
-      return {decision: {approved: {cover_choice: {look: 'a'}}}};
-    };
+      globalThis.finishApproval = resolve;
+      globalThis.failApproval = reject;
+    });
   `, context);
   get('compose-text').value = 'Raise the headline';
   await context.page.submitCompose();
   assert.equal(context.note.text, '[Look: Bold boxes · Words: "Typed / headline"] Raise the headline');
   assert.equal(context.note.start_s, 0);
-  await context.page.decideFile('approve');
+  const approving = context.page.decideFile('approve');
+  assert.equal(context.frozen, true);
   assert.equal(context.approval.path, 'api/approve');
   assert.equal(context.approval.method, 'POST');
   assert.deepEqual(JSON.parse(JSON.stringify(context.approval.body)), {
     cover_choice: {look: 'a', lines: ['Typed', 'headline']},
   });
+  const saved = {look: 'b', words: 'w1', lines: ['First headline']};
+  context.finishApproval({decision: {approved: {cover_choice: saved}}});
+  await approving;
+  assert.deepEqual(context.shown, saved);
+  assert.deepEqual(vm.runInContext('review.cover.parts.chosen', context), saved);
+  assert.equal(context.frozen, false);
+  const failed = context.page.decideFile('approve');
+  assert.equal(context.frozen, true);
+  context.failApproval(new Error('Approval failed'));
+  await failed;
+  assert.equal(context.frozen, false, 'an approval failure unlocks the mixer');
 });
 
 
@@ -289,6 +312,37 @@ for (const available of [true, false]) {
     assert.notEqual(image.src, original);
     assert.equal(miniImage.src, image.src);
     assert.equal(loading.hidden, true);
+    picker.freeze(true);
+    const lookButtons = root.children[3].children;
+    const wordButtons = root.children[5].children;
+    const textarea = root.children[8].children[0];
+    const use = root.children[10];
+    for (const control of [...lookButtons, ...wordButtons, textarea, use]) {
+      assert.equal(control.disabled, true);
+    }
+    lookButtons[0].click();
+    wordButtons[0].click();
+    textarea.value = 'Ignored while approving';
+    use.click();
+    assert.equal(responses.length, 0, 'select calls are ignored while frozen');
+    assert.equal(image.src, miniImage.src);
+    const showing = picker.show({look: 'a', words: 'w1', lines: ['Saved', 'wording']});
+    responses.shift()({ok: true});
+    await showing;
+    assert.deepEqual(picker.choice(), {look: 'a', lines: ['Saved', 'wording']});
+    assert.equal(textarea.value, 'Saved\nwording');
+    assert.equal(lookButtons[0].attrs['aria-pressed'], 'true');
+    assert.equal(wordButtons[0].attrs['aria-pressed'], 'false', 'changed saved words become custom');
+    assert.equal(use.attrs['aria-pressed'], 'true');
+    const overlay = root.children[7].children[0].children[0].children[1];
+    assert.equal(overlay.src, image.src);
+    assert.equal(miniImage.src, image.src);
+    assert.equal(new URL(image.src, 'https://review.test/').searchParams.get('lines'),
+      JSON.stringify(['Saved', 'wording']));
+    picker.freeze(false);
+    for (const control of [...lookButtons, ...wordButtons, textarea, use]) {
+      assert.equal(control.disabled, false);
+    }
     const latest = image.src;
     root.children[5].children[0].click();
     responses.shift()({ok: false, json: async () => ({error: {message: 'Render failed'}})});
@@ -306,7 +360,7 @@ for (const available of [true, false]) {
   });
 }
 
-test('mixing hides the static feed, restores it for flat covers, and disposes on leave', async () => {
+test('mixing restores flat covers and static mockups offline, reconnects, and disposes on leave', async () => {
   const {readFileSync} = await import('node:fs');
   const vm = await import('node:vm');
   const timeline = await import('../../src/yap_studio/review/static/timeline.mjs');
@@ -321,22 +375,45 @@ test('mixing hides the static feed, restores it for flat covers, and disposes on
     return nodes.get(id);
   };
   let disposed = false;
+  let mounts = 0;
   const context = vm.createContext({
     ...timeline, URL, URLSearchParams,
     location: new URL('https://review.test/?t=token'),
     document: {getElementById: get, createElement: (tag) => new Node(tag), body: get('body')},
     window: {addEventListener() {}}, setInterval() {},
-    mountCoverParts: () => ({dispose: () => { disposed = true; }}),
+    mountCoverParts: () => {
+      mounts += 1;
+      get('cover-parts').hidden = false;
+      return {freeze() {}, dispose: () => { disposed = true; }};
+    },
   });
   const source = readFileSync(new URL('../../src/yap_studio/review/static/app.mjs', import.meta.url), 'utf8')
     .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
-    .replace(/start\(\);\s*$/u, 'globalThis.page = {renderCover, leaveCover};');
+    .replace(/start\(\);\s*$/u, 'globalThis.page = {renderCover, leaveCover, setOffline};');
   vm.runInContext(source, context);
   vm.runInContext(`review = {media: {name: 'option.png'}, cover: {parts: {},
-    mockups: [{label: 'Feed 1', url: 'api/cover-mockup?view=feed-1'}]}};`, context);
+    mockups: [{label: 'Feed 1', url: 'api/cover-mockup?view=feed-1'}]}};
+    renderPin = renderPlayerRecovery = updateComposeSubmit = renderVersions = renderThreads
+      = renderSendBar = updateTasteControls = updateVoiceFixControls = updateAskControls
+      = schedulePoll = () => {};`, context);
   context.page.renderCover();
   assert.equal(get('cover-feed').hidden, true);
   assert.equal(get('cover-mockups').children.length, 0);
+  assert.equal(mounts, 1);
+  context.page.setOffline(true);
+  assert.equal(disposed, true);
+  assert.equal(mounts, 1, 'going offline must not mount another mixer');
+  assert.equal(get('cover-parts').hidden, true);
+  assert.equal(get('cover-image').src, 'media?t=token');
+  assert.equal(get('cover-feed').hidden, false);
+  assert.equal(get('cover-mockups').children.length, 1);
+  context.page.renderCover();
+  assert.equal(mounts, 1, 'a downloaded cover must not mount a mixer on load');
+  context.page.setOffline(false);
+  assert.equal(mounts, 2);
+  assert.equal(get('cover-parts').hidden, false);
+  assert.equal(get('cover-feed').hidden, true);
+  disposed = false;
   context.page.leaveCover();
   assert.equal(disposed, true);
   vm.runInContext('delete review.cover.parts;', context);
