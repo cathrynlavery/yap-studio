@@ -508,6 +508,7 @@ def test_assemble_refuses_behind_grid_over_smooth_join(
                            "id": grid.id, "kind": "graphic", "layer": "behind",
                            "path": "cut/cut.mp4", "start_frame": 0, "frames": 90,
                            "x": 0, "y": 0, "width": 1080, "height": 1920,
+                           "parts": [{"x": 160, "y": 400, "width": 200, "height": 200}],
                            "clearance": {"status": "behind_head", "gap_px": 1,
                                          "tiles": [{"gap_px": 1}]},
                        }])
@@ -945,7 +946,9 @@ def test_retained_source_name_stays_out_of_published_records(project: Path) -> N
     fragment = project / "insert-fragment.json"
     write_json(fragment, {"schema": "yap-studio/timeline@1", "elements": [{
         "id": "broll-photo", "kind": "insert", "motion": "still", "start": {"time": 0},
-        "end": {"time": 1}, "media": {"path": image.name, "sha256": receipt.sha256_file(image)},
+        "end": {"time": 1}, "media": {
+            "path": image.name, "sha256": receipt.sha256_file(image), "fit": "contain",
+        },
     }]})
     add_timeline(project, fragment, lane="broll").require_valid()
     result = stage.assemble(project)

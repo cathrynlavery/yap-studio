@@ -38,7 +38,7 @@ from yap_studio.checks.caption_contrast import (
 )
 from yap_studio.checks.caption_layout import LAYOUT_SUFFIX, write_layout_record
 from yap_studio.checks.model import Thresholds, TransitionWindow, format_time
-from yap_studio.errors import InputError, ProcessingError, YapError
+from yap_studio.errors import InputError, ProcessingError, ValidationError, YapError
 from yap_studio.faces.clearance import Layout, caption_gap_px, check_layout, face_clearance_px
 from yap_studio.faces.detect import write_faces
 from yap_studio.faces.final import drawn_boxes, final_layout
@@ -71,6 +71,7 @@ from yap_studio.render import layer_checks
 from yap_studio.render.moment_clones import CLONE_RENDER_VERSION
 from yap_studio.render.moments import MOMENT_RENDER_VERSION
 from yap_studio.sfx import bleep
+from yap_studio.stages import stills as stills_stage
 from yap_studio.stages import tall_box
 from yap_studio.stages.assemble_audio import (
     decode,
@@ -1447,9 +1448,11 @@ def _pilot_assemble(context: ProjectContext, snapshot: AssemblySnapshot,
 
 def _assemble_impl(project_dir: Path, *, force: bool = False,
                    allow_violations: bool = False, frames: tuple[int, int] | None = None,
-                   halo_added: list[str] | None = None,
+                   stills: bool = False, halo_added: list[str] | None = None,
                    ) -> dict[str, Any]:
     """Render and verify a final, publishing its owned outputs and receipt last."""
+    if stills and frames is not None:
+        raise ValidationError("stills", "cannot combine --stills with --frames")
     with paths.operation():
         context = ProjectContext(project_dir)
         validate_voice_chain(context.project.audio, context.render_style().data["voice"])
@@ -1546,6 +1549,28 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 assert phrases is not None
                 return {**_pilot_assemble(context, snapshot, frames, commands, *phrases,
                                           force=force), "refreshed": refreshed}
+            if stills:
+                root = context.project_dir
+                work_root = paths.validate_output_dir(root / ".yap/work")
+                with tempfile.TemporaryDirectory(prefix="stills-", dir=work_root) as folder:
+                    retained = Path(folder) / "snapshot"
+                    timeline = _retained(snapshot, retained)
+                    doc = stills_stage.make_stills(
+                        root, snapshot, retained, timeline,
+                        frame=canvas(context.project.shape),
+                        platform=context.project.platform,
+                    )
+                return {
+                    "status": "verified" if doc["failed"] == 0 else "failed",
+                    "stills": "stills/stills.json",
+                    "sheet": doc["sheet"],
+                    "count": len(doc["stills"]),
+                    "failed": doc["failed"],
+                    "warned": doc["warned"],
+                    "seconds": doc["seconds"],
+                    "failures": stills_stage.failure_lines(doc),
+                    "refreshed": refreshed,
+                }
             root = context.project_dir
             # The public stage is assemble; the delivery artifacts live under final.
             run = StageRun(root, "final")
@@ -1569,7 +1594,10 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                     for phrase in previous.get("caption_contrast", {}).get("weak", [])
                 )
                 if not needs_halo and (
-                    allow_violations or not previous.get("allowed_layout_violations")
+                    allow_violations or (
+                        not previous.get("allowed_layout_violations")
+                        and not previous.get("stills", {}).get("failed")
+                    )
                 ):
                     with project_lock(root):
                         _clear_stale(root)
@@ -1601,6 +1629,46 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 run.outputs.update(retained_before)
                 retained = work / "snapshot"
                 timeline = _retained(snapshot, retained)
+                run.progress("checking stills", 0.05)
+                stills_doc = stills_stage.make_stills(
+                    root, snapshot, retained, timeline,
+                    frame=canvas(context.project.shape),
+                    platform=context.project.platform,
+                )
+                stills_summary = {
+                    "count": len(stills_doc["stills"]),
+                    "failed": stills_doc["failed"],
+                    "warned": stills_doc["warned"],
+                    "seconds": stills_doc["seconds"],
+                    "sheet": stills_doc["sheet"],
+                }
+                if stills_doc["failed"] and not allow_violations:
+                    lines = stills_stage.failure_lines(stills_doc)
+                    failed_checks = tuple(dict.fromkeys(
+                        check["check"]
+                        for still in stills_doc["stills"]
+                        for check in still["checks"]
+                        if check["status"] == "fail"
+                    ))
+                    run.finish(
+                        "failed",
+                        asserts=[{
+                            "id": "stills",
+                            "pass": False,
+                            "failed": stills_doc["failed"],
+                            "checks": list(failed_checks),
+                        }],
+                        extra={"stills": stills_summary},
+                    )
+                    raise AssemblyError(
+                        "Stills check failed before the full render: " + "; ".join(lines),
+                        failed_checks=True,
+                        checks=failed_checks,
+                        suggested_action=(
+                            "Open stills/sheet.png, fix each graphic named (move or resize "
+                            "the card, show the B-roll whole), then run assemble again."
+                        ),
+                    )
                 run.progress("assembling picture", 0.1)
                 picture_path = work / "picture.mp4"
                 base_picture = getattr(snapshot, "picture", None)
@@ -1738,6 +1806,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                                 "actual": report["status"]})
                 audio_details = {**sound.to_dict(), "output": measured.to_dict()}
                 extra = {"audio": audio_details, "picture": picture.to_dict(),
+                         "stills": stills_summary,
                          "timeline": snapshot.timeline.to_dict(),
                          "allow_violations": allow_violations,
                          "tools": ffmpeg.tool_versions(),
@@ -1830,25 +1899,27 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
 
 
 def assemble(project_dir: Path, *, force: bool = False, allow_violations: bool = False,
-             frames: tuple[int, int] | None = None
+             frames: tuple[int, int] | None = None, stills: bool = False,
              ) -> dict[str, Any]:
     """Render a final and mark any owned predecessor stale on failure."""
     with paths.operation():
         try:
             try:
                 return _assemble_impl(project_dir, force=force,
-                                      allow_violations=allow_violations, frames=frames)
+                                      allow_violations=allow_violations, frames=frames,
+                                      stills=stills)
             except _HaloRedo as redo:
                 return _assemble_impl(project_dir, force=force, allow_violations=allow_violations,
                                       halo_added=redo.keys)
         except BaseException as exc:
             if isinstance(exc, ProcessingError) and not exc.suggested_action:
-                rerun = f"yap-studio run {shlex.quote(str(project_dir))}"
+                rerun = (f"yap-studio assemble {shlex.quote(str(project_dir))} --stills"
+                         if stills else f"yap-studio run {shlex.quote(str(project_dir))}")
                 if frames is not None:
                     rerun += f" --frames {frames[0]}-{frames[1]}"
                 exc.suggested_action = ("Run yap-studio doctor to check ffmpeg, then run "
                                         f"{rerun} again.")
-            if frames is None and getattr(exc, "code", None) not in {
+            if frames is None and not stills and getattr(exc, "code", None) not in {
                 "stage_running", "project_locked",
             }:
                 try:

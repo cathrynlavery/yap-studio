@@ -118,7 +118,7 @@ def _render_requests(root: Path, catalog_items: list[dict], suggestions: dict, *
     requests = root / "broll-requests.json"
     write_json(requests, {"schema": REQUESTS_SCHEMA, "broll": [{
         "id": "broll-insert", "item": screen["item"], "kind": screen["kind"],
-        "start": starts[0], "hold_s": 0.5, "fit": "cover",
+        "start": starts[0], "hold_s": 0.5, "fit": "contain",
         "matches": first["text"],
     }, {
         "id": "broll-photo", "item": photo["item"], "kind": photo["kind"],
@@ -185,7 +185,7 @@ def corrected_project(
                                     "items": [{
         "comment": "v1:c1", "operations": [{
             "id": "move-photo", "kind": "broll_place", "element": "broll-photo",
-            "placement": "side_right", "motion": "none",
+            "placement": "side_right", "fit": "contain", "motion": "none",
         }],
     }, {"comment": "v1:c2", "operations": [{"id": "keep-insert", "kind": "keep"}]}, {
         "comment": "v1:c3", "operations": [{
@@ -317,7 +317,7 @@ def test_feedback_moves_photo_and_keeps_insert_in_next_render(corrected_project:
     record = read_layout_record(_final(root), width=1080, height=1920)
     (overlay,) = [item for item in record.layout.elements if item.kind == "overlay"]
     assert (overlay.id, overlay.start_frame, overlay.end_frame, overlay.box) == (
-        "broll-photo", 20, 47, Box(580, 680, 440, 560),
+        "broll-photo", 20, 47, Box(580, 850, 440, 220),
     )
 
 

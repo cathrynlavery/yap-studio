@@ -191,7 +191,8 @@ def test_voiceover_status_points_to_coverage_after_music(tmp_path: Path) -> None
     cover = root / "cover.json"
     cover.write_text(json.dumps({"schema": "yap-studio/timeline@1", "elements": [{
         "id": "broll-cover", "kind": "insert", "start": {"time": 0}, "end": {"time": 3},
-        "media": {"path": "source.mov", "sha256": receipt.sha256_file(root / "source.mov")},
+        "media": {"path": "source.mov", "sha256": receipt.sha256_file(root / "source.mov"),
+                  "fit": "contain"},
     }]}))
     assert add_timeline(root, cover, lane="broll").valid
     result = status(root)
@@ -325,7 +326,8 @@ def test_voiceover_final_requires_and_accepts_complete_broll(
     fragment.write_text(json.dumps({"schema": "yap-studio/timeline@1", "elements": [{
         "id": "broll-cover", "kind": "insert", "start": {"time": 0},
         "end": {"time": 65 / 30}, "media": {"path": broll.name,
-                                     "sha256": receipt.sha256_file(broll)},
+                                     "sha256": receipt.sha256_file(broll),
+                                     "fit": "contain"},
     }]}), encoding="utf-8")
     add_timeline(root, fragment, lane="broll").require_valid()
     captions(root)
@@ -341,7 +343,8 @@ def test_voiceover_final_requires_and_accepts_complete_broll(
     fragment.write_text(json.dumps({"schema": "yap-studio/timeline@1", "elements": [{
         "id": "broll-cover", "kind": "insert", "start": {"time": 0},
         "end": {"time": 4}, "media": {"path": broll.name,
-                                     "sha256": receipt.sha256_file(broll)},
+                                     "sha256": receipt.sha256_file(broll),
+                                     "fit": "contain"},
     }]}), encoding="utf-8")
     add_timeline(root, fragment, lane="broll").require_valid()
     captions(root)
