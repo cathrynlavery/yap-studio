@@ -313,9 +313,13 @@ def test_render_layer_passes_start_end_for_span_and_omits_without(
     def fake_run_renderer(executable: Path, args: list[str], *, timeout_s: float) -> str:
         calls.append(list(args))
         out_path = Path(args[args.index("-o") + 1])
-        start_s = int(args[args.index("--start") + 1]) if "--start" in args else 0
-        end_s = int(args[args.index("--end") + 1]) if "--end" in args else None
-        span_frames = (end_s - start_s) * fps if end_s is not None else frames - start_s * fps
+        start_s = float(args[args.index("--start") + 1]) if "--start" in args else 0.0
+        end_s = float(args[args.index("--end") + 1]) if "--end" in args else None
+        span_frames = (
+            round(end_s * fps) - round(start_s * fps)
+            if end_s is not None
+            else frames - round(start_s * fps)
+        )
         produced = _make_prores_layer(
             out_path.parent,
             out_path.name + ".gen.mov",
@@ -375,7 +379,7 @@ def test_render_layer_passes_start_end_for_span_and_omits_without(
     assert _packet_hashes(mid_out)[60:] == _packet_hashes(base)[60:]
     assert _packet_hashes(mid_out)[30:60] != _packet_hashes(base)[30:60]
 
-    # Tail span ending at non-whole-second `frames`: passes --start 2 and omits --end.
+    # Tail span ending at non-whole-second `frames`: passes --start 2 and fractional --end.
     tail_out = tmp_path / "tail.mov"
     tail_result = render_layer(
         comp, tail_out, frames=frames, variables={}, fps=fps, install=install,
@@ -383,7 +387,8 @@ def test_render_layer_passes_start_end_for_span_and_omits_without(
     )
     tail_args = calls[-1]
     assert tail_args[tail_args.index("--start") + 1] == "2"
-    assert "--end" not in tail_args
+    assert "--end" in tail_args
+    assert round(float(tail_args[tail_args.index("--end") + 1]) * fps) == 95
     assert tail_result.frames == frames
     assert _packet_hashes(tail_out)[:60] == _packet_hashes(base)[:60]
     assert _packet_hashes(tail_out)[60:] != _packet_hashes(base)[60:]
@@ -488,19 +493,24 @@ def test_render_layer_rejects_bad_span_or_base(
 
 
 def _gsap_span_composition(
-    root: Path, *, middle_color: str, frames: int = 90, fps: int = 30
+    root: Path,
+    *,
+    middle_color: str,
+    last_color: str = "rgba(120,220,80,1)",
+    frames: int = 90,
+    fps: int = 30,
 ) -> Path:
-    """Build a 3-second GSAP composition whose middle second depends on middle_color."""
+    """Build a 3-second GSAP composition with configurable middle and final bar colours."""
     root.mkdir(parents=True, exist_ok=True)
     duration = layer_duration_s(frames, fps)
-    # Isolate each box to its own 1-second window so splicing [30, 60) matches a full render.
+    # Isolate each box to its own 1-second window so splicing one second matches a full render.
     html = (
         "<!doctype html><html data-composition-variables='[]'><head><style>"
         "html,body{margin:0;background:transparent}"
         ".bar{position:absolute;left:0;width:40px;height:20px;opacity:0}"
         "#a{top:10px;background:rgba(40,180,220,1)}"
         f"#b{{top:35px;background:{middle_color}}}"
-        "#c{top:60px;background:rgba(120,220,80,1)}"
+        f"#c{{top:60px;background:{last_color}}}"
         f'</style><script src="{GSAP_SCRIPT}"></script></head><body>'
         f'<div data-composition-id="span-test" data-duration="{duration}" '
         'data-width="160" data-height="90" style="position:relative;width:160px;height:90px">'
@@ -563,3 +573,48 @@ def test_real_gsap_span_splice_matches_changed_full_render(tmp_path: Path) -> No
     assert _packet_hashes(spliced_v2)[:30] == _packet_hashes(full_v1)[:30]
     assert _packet_hashes(spliced_v2)[60:] == _packet_hashes(full_v1)[60:]
     assert _packet_hashes(spliced_v2)[30:60] != _packet_hashes(full_v1)[30:60]
+
+
+@pytest.mark.render
+def test_real_gsap_span_to_layer_end_matches_changed_full_render(tmp_path: Path) -> None:
+    frames = 90
+    fps = 30
+    comp_v1 = _gsap_span_composition(
+        tmp_path / "v1",
+        middle_color="rgba(220,60,40,1)",
+        last_color="rgba(120,220,80,1)",
+        frames=frames,
+    )
+    comp_v2 = _gsap_span_composition(
+        tmp_path / "v2",
+        middle_color="rgba(220,60,40,1)",
+        last_color="rgba(200,80,220,1)",
+        frames=frames,
+    )
+    full_v1 = tmp_path / "full-v1.mov"
+    full_v2 = tmp_path / "full-v2.mov"
+    spliced_v2 = tmp_path / "spliced-v2.mov"
+
+    render_layer(
+        comp_v1, full_v1, frames=frames, variables={}, fps=fps, checks=False, browser_gpu=False
+    )
+    render_layer(
+        comp_v2, full_v2, frames=frames, variables={}, fps=fps, checks=False, browser_gpu=False
+    )
+    result = render_layer(
+        comp_v2,
+        spliced_v2,
+        frames=frames,
+        variables={},
+        fps=fps,
+        checks=False,
+        browser_gpu=False,
+        span=(60, 90),
+        base=full_v1,
+    )
+
+    assert result.frames == frames
+    assert math.isclose(result.duration_s, layer_duration_s(frames, fps))
+    assert _decoded_hashes(spliced_v2) == _decoded_hashes(full_v2)
+    assert _packet_hashes(spliced_v2)[:60] == _packet_hashes(full_v1)[:60]
+    assert _packet_hashes(spliced_v2)[60:] != _packet_hashes(full_v1)[60:]

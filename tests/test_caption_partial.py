@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 import synth
 from test_cli_captions import fake_layers as fake_layers
+from test_stage_captions import _disable_face_helper, set_elements
 from test_stage_captions import no_face_helper as no_face_helper
-from test_stage_captions import set_elements
 from test_timeline import write
 
 from yap_studio import ffmpeg, receipt
@@ -603,3 +603,33 @@ def test_render_layer_plan_omits_span_and_base_when_span_is_none(
     )
     caption_stage.render_layer_plan(plan, tmp_path, tmp_path / "out.mov")
     assert len(seen) == 1
+
+
+@pytest.mark.render
+def test_real_partial_render_when_last_phrase_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.undo()
+    _disable_face_helper(monkeypatch)
+    root = _make_long_project(tmp_path)
+    first = captions(root)
+    assert first["render"] == {"mode": "full", "reason": "no_previous_layer"}
+
+    layer_path = root / "captions/captions.mov"
+    before_hashes = _packet_hashes(layer_path)
+    assert len(before_hashes) == 300
+
+    project = json.loads((root / "project.json").read_bytes())
+    project["word_text_fixes"] = {"t1:4": "Closing"}
+    write(root / "project.json", project)
+
+    second = captions(root)
+    assert not second["noop"]
+    assert second["render"]["mode"] == "partial"
+    span_start, span_end = second["render"]["frames"]
+    assert span_end == 300
+    assert ffmpeg.probe(layer_path).video_frames == 300
+    after_hashes = _packet_hashes(layer_path)
+    assert len(after_hashes) == 300
+    assert after_hashes[:span_start] == before_hashes[:span_start]
+    assert after_hashes[span_start:] != before_hashes[span_start:]
