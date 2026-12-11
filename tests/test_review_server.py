@@ -3718,7 +3718,7 @@ def test_approve_parts_writes_exact_picks(parts_cover_server, custom):
     png, square = Path(record["png"]), Path(record["square"])
     assert png.is_absolute() and square.is_absolute()
     assert png.parent == server.media.path.with_suffix(".picks")
-    assert re.fullmatch(r"b--[0-9a-f]{12}\.png", png.name)
+    assert re.fullmatch(r"b--[0-9a-f]{16}\.png", png.name)
     assert square.stem == png.stem + "-square"
     assert png_size(png) == (1080, 1920)
     assert png_size(square) == (1080, 1080)

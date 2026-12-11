@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -18,7 +20,7 @@ from yap_studio.covers import parts
 from yap_studio.errors import ValidationError
 
 
-def write_png(path: Path, width=1080, height=1920) -> Path:
+def write_png(path: Path, width=1080, height=1920, *, fill=b"\x80") -> Path:
     def chunk(kind, data):
         return (
             struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
@@ -27,7 +29,7 @@ def write_png(path: Path, width=1080, height=1920) -> Path:
     path.write_bytes(
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress((b"\0" + b"\x80" * width * 3) * height))
+        + chunk(b"IDAT", zlib.compress((b"\0" + fill * width * 3) * height))
         + chunk(b"IEND", b"")
     )
     return path
@@ -457,3 +459,43 @@ def test_save_choice_and_compose_html_with_relative_paths(cover, monkeypatch, tm
     assert square.is_absolute() and parts.png_size(square) == (1080, 1080)
     composed = parts.compose_html(Path("look.html"), ("Headline",))
     assert f'<base href="{tmp_path.resolve().as_uri()}/">' in composed
+
+
+def test_save_choice_never_overwrites_approved_picks(cover, monkeypatch, tmp_path):
+    monkeypatch.setenv("YAP_STUDIO_CHROME", str(fake_chrome(tmp_path)))
+    root = tmp_path / "data"
+    loaded = parts.load_parts(cover)
+    look, words = loaded.looks[0], loaded.words[0]
+
+    first = parts.save_choice(cover, look, words.id, words.lines, root)
+    first_png, first_square = Path(first["png"]), Path(first["square"])
+    first_png_bytes = first_png.read_bytes()
+    first_square_bytes = first_square.read_bytes()
+    expected_hash = hashlib.sha256(first_png_bytes).hexdigest()[:16]
+    assert first_png.name == f"{look.id}--{expected_hash}.png"
+    assert first_square.name == f"{look.id}--{expected_hash}-square.png"
+
+    os.utime(first_png, (1_000_000_000, 1_000_000_000))
+    os.utime(first_square, (1_000_000_000, 1_000_000_000))
+    first_mtimes = (first_png.stat().st_mtime_ns, first_square.stat().st_mtime_ns)
+    repeat = parts.save_choice(cover, look, words.id, words.lines, root)
+    assert repeat == first
+    assert (first_png.stat().st_mtime_ns, first_square.stat().st_mtime_ns) == first_mtimes
+
+    first_square.unlink()
+    repaired = parts.save_choice(cover, look, words.id, words.lines, root)
+    assert repaired == first
+    assert first_png.stat().st_mtime_ns == first_mtimes[0]
+    assert first_square.read_bytes() == first_square_bytes
+
+    look.template.write_text(look.template.read_text() + "<!-- revised -->")
+    write_png(tmp_path / "render-source.png", fill=b"\x40")
+    second = parts.save_choice(cover, look, words.id, words.lines, root)
+    second_png, second_square = Path(second["png"]), Path(second["square"])
+    assert second_png != first_png and second_square != first_square
+    assert first_png.read_bytes() == first_png_bytes
+    assert first_square.read_bytes() == first_square_bytes
+    assert parts.png_size(second_png) == (1080, 1920)
+    assert parts.png_size(second_square) == (1080, 1080)
+    assert second_png.read_bytes() != first_png_bytes
+    assert second_square.read_bytes() != first_square_bytes

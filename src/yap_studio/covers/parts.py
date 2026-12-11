@@ -364,34 +364,41 @@ def save_choice(
     """Publish portrait and square picks before recording an approval."""
     rendered = render_parts(look, lines, root)
     directory = cover.resolve().with_suffix(".picks")
-    directory.mkdir(parents=True, exist_ok=True)
-    name = look.id + "--" + hashlib.sha256(lines_json(lines).encode()).hexdigest()[:12]
-    png = directory / f"{name}.png"
-    square = directory / f"{name}-square.png"
     try:
-        with tempfile.TemporaryDirectory(dir=directory) as temp:
-            portrait_tmp = Path(temp) / "portrait.png"
-            square_tmp = Path(temp) / "square.png"
-            shutil.copyfile(rendered, portrait_tmp)
-            ffmpeg.run(
-                [
-                    "ffmpeg",
-                    "-v",
-                    "error",
-                    "-i",
-                    str(portrait_tmp),
-                    "-vf",
-                    "crop=1080:1080:0:420",
-                    "-frames:v",
-                    "1",
-                    str(square_tmp),
-                ],
-                timeout_s=60,
-            )
-            if png_size(square_tmp) != (1080, 1080):
-                raise RenderError("Mix and match square render must be a 1080x1080 PNG")
-            os.replace(portrait_tmp, png)
-            os.replace(square_tmp, square)
+        portrait_bytes = rendered.read_bytes()
+        name = look.id + "--" + hashlib.sha256(portrait_bytes).hexdigest()[:16]
+        png = directory / f"{name}.png"
+        square = directory / f"{name}-square.png"
+        need_png = not png.exists()
+        need_square = not square.exists()
+        if need_png or need_square:
+            directory.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=directory) as temp:
+                portrait_tmp = Path(temp) / "portrait.png"
+                portrait_tmp.write_bytes(portrait_bytes)
+                if need_square:
+                    square_tmp = Path(temp) / "square.png"
+                    ffmpeg.run(
+                        [
+                            "ffmpeg",
+                            "-v",
+                            "error",
+                            "-i",
+                            str(portrait_tmp),
+                            "-vf",
+                            "crop=1080:1080:0:420",
+                            "-frames:v",
+                            "1",
+                            str(square_tmp),
+                        ],
+                        timeout_s=60,
+                    )
+                    if png_size(square_tmp) != (1080, 1080):
+                        raise RenderError("Mix and match square render must be a 1080x1080 PNG")
+                if need_png and not png.exists():
+                    os.replace(portrait_tmp, png)
+                if need_square and not square.exists():
+                    os.replace(square_tmp, square)
     except (OSError, ValueError, YapError) as exc:
         raise RenderError(f"Mix and match could not save the approved cover: {exc}") from exc
     return {

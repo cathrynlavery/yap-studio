@@ -117,12 +117,14 @@ pixel box fully inside the image. New notes include the displayed look and
 words as a prefix; existing notes keep their text.
 
 Approving saves the exact combination to
-`option.picks/<look-id>--<12-character-lines-hash>.png` and a centred 1080×1080
-crop named `...-square.png`. The approval's `cover_choice` records `look`,
-`look_label`, `words` (null for custom lines), `lines`, and absolute `png` and
-`square` paths. Approved hook events include this object; other events keep
-their existing shape. An empty approval request still approves the original
-flat image without a choice. Reloading a choice approval restores its selection.
+`option.picks/<look-id>--<16-character-image-hash>.png` and a centred 1080×1080
+crop named `...-square.png`, hashed from the rendered portrait so a revised look
+saves new files and saved picks are never overwritten. The approval's
+`cover_choice` records `look`, `look_label`, `words` (null for custom lines),
+`lines`, and absolute `png` and `square` paths. Approved hook events include
+this object; other events keep their existing shape. An empty approval request
+still approves the original flat image without a choice. Reloading a choice
+approval restores its selection.
 
 Choice approvals queue separate visual-style and wording taste proposals,
 with `cover_part: "look"` and `look_id`, or `cover_part: "words"` and `lines`
