@@ -361,6 +361,36 @@ def test_ask_clip_storage_reuses_files_and_enforces_limits(tmp_path: Path) -> No
         store.ask_clip(SHA, second.id, "after")
 
 
+def test_ask_rejects_unreadable_clip_names_without_corrupting_review(tmp_path: Path) -> None:
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW)
+    facts = _facts()
+    plain = store.add_comment(SHA, facts, {"text": "Existing note", "start_frame": 15})
+    good_clip = tmp_path / "good.mp4"
+    good_clip.write_bytes(b"good-clip-bytes")
+
+    for bad_name in ("take\\one.mp4", "take\none.mp4"):
+        bad_clip = tmp_path / bad_name
+        bad_clip.write_bytes(b"bad-clip-bytes")
+        with pytest.raises(ValidationError):
+            store.add_ask(
+                SHA, facts, {"text": "Keep this?", "start_frame": 30},
+                options=["Keep", "Drop"], before=bad_clip,
+            )
+        assert store.comments(SHA) == [plain]
+        assert not (store.root / "ask-clips").exists()
+
+    # Validating both clips before copying either leaves no orphan file if after is invalid.
+    bad_after = tmp_path / "after\\bad.mp4"
+    bad_after.write_bytes(b"bad-after-bytes")
+    with pytest.raises(ValidationError):
+        store.add_ask(
+            SHA, facts, {"text": "Compare?", "start_frame": 45},
+            options=["Before", "After"], before=good_clip, after=bad_after,
+        )
+    assert store.comments(SHA) == [plain]
+    assert not (store.root / "ask-clips").exists()
+
+
 def test_awaiting_and_answered_asks_in_file_decisions_and_sends(tmp_path: Path) -> None:
     store = ReviewStore(tmp_path / "data", now=lambda: NOW)
     facts = _facts()

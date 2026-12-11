@@ -25,9 +25,9 @@ from yap_studio.project.lock import pid_alive
 from yap_studio.review.export import comment_from_dict, comment_to_dict
 from yap_studio.review.media import file_identity, stat_identity
 from yap_studio.review.model import (
-    ASK_CLIP_SUFFIXES,
     Comment,
     MediaFacts,
+    _validate_ask_clip,
     awaiting_answer,
     conform_comment,
     normalize_answer,
@@ -641,17 +641,15 @@ class ReviewStore:
                     + timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         return timestamp
 
-    def _store_ask_clip(
+    def _prepare_ask_clip(
         self, clip: str | os.PathLike[str] | None, parameter: str
-    ) -> dict | None:
+    ) -> tuple[Path, dict] | None:
         if clip is None:
             return None
         if not isinstance(clip, (str, os.PathLike)):
             raise ValidationError(parameter, "must be a clip path or null")
         given = Path(os.fspath(clip))
-        suffix = given.suffix.lower()
-        if suffix not in ASK_CLIP_SUFFIXES:
-            raise ValidationError(parameter, "must end with .mp4, .mov, .m4v or .webm")
+        _validate_ask_clip({"name": given.name, "sha256": "0" * 64}, parameter)
         source = paths.validate_input(clip)
         try:
             if source.stat().st_size > _MAX_ASK_CLIP_BYTES:
@@ -659,8 +657,16 @@ class ReviewStore:
             digest = receipt.sha256_file(source)
         except OSError as exc:
             raise InputError(str(source), _HASH_READ_ERROR) from exc
+        record = {"name": given.name, "sha256": digest}
+        return source, record
+
+    def _copy_ask_clip(self, prepared: tuple[Path, dict] | None) -> dict | None:
+        if prepared is None:
+            return None
+        source, record = prepared
+        suffix = Path(record["name"]).suffix.lower()
         clips_dir = self.root / "ask-clips"
-        target = clips_dir / f"{digest}{suffix}"
+        target = clips_dir / f"{record['sha256']}{suffix}"
         if not (target.is_file() and not target.is_symlink()):
             tmp_path: Path | None = None
             try:
@@ -673,7 +679,7 @@ class ReviewStore:
             finally:
                 if tmp_path is not None:
                     tmp_path.unlink(missing_ok=True)
-        return {"name": given.name, "sha256": digest}
+        return record
 
     def add_ask(
         self,
@@ -692,8 +698,10 @@ class ReviewStore:
             raise ValidationError("ask", "must be a fix with no target or request")
         with self._write_lock():
             review = self._review(sha256)
-            before_ref = self._store_ask_clip(before, "before")
-            after_ref = self._store_ask_clip(after, "after")
+            prepared_before = self._prepare_ask_clip(before, "before")
+            prepared_after = self._prepare_ask_clip(after, "after")
+            before_ref = self._copy_ask_clip(prepared_before)
+            after_ref = self._copy_ask_clip(prepared_after)
             timestamp = self._timestamp()
             ask = {
                 "options": clean_options,

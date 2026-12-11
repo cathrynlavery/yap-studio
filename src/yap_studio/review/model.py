@@ -153,8 +153,11 @@ def _validate_ask_clip(value: object, parameter: str) -> dict | None:
         or "\\" in name
         or name in (".", "..")
         or Path(name).name != name
-        or Path(name).suffix.lower() not in ASK_CLIP_SUFFIXES
     ):
+        raise ValidationError(
+            f"{parameter}.name", "must be a single-line filename without slashes"
+        )
+    if Path(name).suffix.lower() not in ASK_CLIP_SUFFIXES:
         raise ValidationError(f"{parameter}.name", "must end with .mp4, .mov, .m4v or .webm")
     sha256 = value["sha256"]
     if not isinstance(sha256, str) or _SHA256.fullmatch(sha256) is None:
