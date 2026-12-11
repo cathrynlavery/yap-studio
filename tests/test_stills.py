@@ -351,6 +351,74 @@ def test_face_check_strict_overlap_and_behind_skip(
     assert _check_map(by_id["agent-tag"])["stills.face"]["status"] == "skipped"
 
 
+def test_contain_overlay_uses_visible_content_box_and_no_padding_bars(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2:1 image (320x160) in a tall 400x800 box -> fitted 400x200 at (120, 700),
+    # leaving top padding y in [400, 700) and bottom padding y in [900, 1200).
+    _add_overlay(project, box=(120, 400, 400, 800), fit="contain", lavfi="color=red:s=320x160")
+    cut_path = project / "cut/cut.mp4"
+    cut_sha = receipt.sha256_file(cut_path)
+
+    def make_faces(box: Box) -> FacesData:
+        frame = (FaceBox(box, 0.95, "detected"),)
+        return FacesData(
+            "measured", None,
+            VideoIdentity("cut.mp4", cut_sha, 120, Fraction(30), 1080, 1920),
+            {"name": "fake"}, {"every": 2}, (frame,) * 120, (),
+        )
+
+    # Face overlaps the empty top padding (y=450..590) but clears the content (y=700..900).
+    monkeypatch.setattr(
+        stills, "cached_cut_faces",
+        lambda root, cut: make_faces(Box(200, 450, 120, 140)),
+    )
+    doc = _run_stills(project, retained_name="retained-contain")
+    assert doc["failed"] == 0, f"unexpected failures: {stills.failure_lines(doc)}"
+    entry, = doc["stills"]
+    assert _check_map(entry)["stills.face"]["status"] == "pass"
+    assert entry["box"] == {"x": 120, "y": 700, "w": 400, "h": 200}
+
+    # The still PNG must keep the cut picture (not black padding) above and below the content.
+    still_raw = ffmpeg.run([
+        "ffmpeg", "-nostdin", "-v", "error", "-i", str(project / entry["image"]),
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ], timeout_s=60, binary=True).stdout
+    still_px = np.frombuffer(still_raw, dtype=np.uint8).reshape(1920, 1080, 3)
+
+    cut_raw = ffmpeg.run([
+        "ffmpeg", "-nostdin", "-v", "error",
+        *stills._seek_args(entry["frame"]), "-i", str(cut_path),
+        "-vf", "trim=end_frame=1,setpts=0,format=rgb24",
+        "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+    ], timeout_s=60, binary=True).stdout
+    cut_px = np.frombuffer(cut_raw, dtype=np.uint8).reshape(1920, 1080, 3)
+
+    top_pad = still_px[400:700, 120:520]
+    bottom_pad = still_px[900:1200, 120:520]
+    cut_top = cut_px[400:700, 120:520]
+    cut_bottom = cut_px[900:1200, 120:520]
+    assert float(cut_top.mean()) > 20.0
+    assert float(cut_bottom.mean()) > 20.0
+    assert np.array_equal(top_pad, cut_top)
+    assert np.array_equal(bottom_pad, cut_bottom)
+
+    # Visible content region shows the red overlay.
+    content = still_px[700:900, 120:520]
+    assert float(content[:, :, 0].mean()) > 200.0
+    assert float(content[:, :, 1].mean()) < 40.0
+    assert float(content[:, :, 2].mean()) < 40.0
+
+    # A face overlapping the visible content itself must still fail stills.face.
+    monkeypatch.setattr(
+        stills, "cached_cut_faces",
+        lambda root, cut: make_faces(Box(200, 720, 120, 140)),
+    )
+    doc_hit = _run_stills(project, retained_name="retained-contain-hit")
+    assert doc_hit["failed"] == 1
+    assert _check_map(doc_hit["stills"][0])["stills.face"]["status"] == "fail"
+
+
 def test_insert_fits_and_skipped_full_frame_items(project: Path) -> None:
     # Landscape 320x160 insert on vertical canvas:
     # cover fails, contain passes, explicit crop warns, split skips.

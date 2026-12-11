@@ -36,6 +36,7 @@ from yap_studio.stages.assemble_picture import (
     _Graph,
     _insert,
     _overlay_filters,
+    _overlay_size,
     _Source,
     _source,
     _timeout,
@@ -397,6 +398,15 @@ def _render_still(
         )
         overlay = graph.filter(overlay, "trim=end_frame=1,setpts=0,setsar=1")
         ox, oy, _, _ = graphic.element.payload["box_px"]
+        if local_item.payload.get("fit", "cover") == "contain" and not page:
+            content_box = _overlay_content_box(media_source.info, graphic.element)
+            pad_x = int(content_box.x) - ox
+            pad_y = int(content_box.y) - oy
+            overlay = graph.filter(
+                overlay,
+                f"crop={int(content_box.w)}:{int(content_box.h)}:{pad_x}:{pad_y}:exact=1",
+            )
+            ox, oy = int(content_box.x), int(content_box.y)
         base = graph.filter(
             f"{base}][{overlay}",
             f"overlay=x={ox}:y={oy}:format=auto:shortest=1",
@@ -559,17 +569,38 @@ def _union_box(boxes: Sequence[Box]) -> Box | None:
     return Box(left, top, right - left, bottom - top)
 
 
+def _overlay_content_box(info: ffmpeg.MediaInfo, item: ResolvedElement) -> Box:
+    """Return an overlay's visible content box on the canvas."""
+    x, y, width, height = item.payload["box_px"]
+    if (
+        item.payload.get("fit", "cover") == "contain"
+        and item.payload.get("motion") != "scroll"
+        and item.payload.get("placement") != "tall_behind"
+    ):
+        fitted_w, fitted_h = _overlay_size(info, item)
+        return Box(
+            x + (width - fitted_w) // 2,
+            y + (height - fitted_h) // 2,
+            fitted_w,
+            fitted_h,
+        )
+    return Box(x, y, width, height)
+
+
 def _drawn_boxes_for(
-    graphic: _Graphic, alpha: np.ndarray | None, frame: Canvas,
+    graphic: _Graphic,
+    alpha: np.ndarray | None,
+    frame: Canvas,
+    *,
+    media_source: _Source | None = None,
 ) -> tuple[list[Box], Box | None]:
     """Return check boxes and the summary box for one graphic at its midpoint."""
     if graphic.kind == "insert":
         box = Box(0, 0, frame.width, frame.height)
         return [box], box
     if graphic.kind == "overlay":
-        assert graphic.element is not None
-        x, y, w, h = graphic.element.payload["box_px"]
-        box = Box(x, y, w, h)
+        assert graphic.element is not None and media_source is not None
+        box = _overlay_content_box(media_source.info, graphic.element)
         return [box], box
     assert graphic.placement is not None and alpha is not None
     placement = graphic.placement
@@ -1108,7 +1139,9 @@ def make_stills(
                     alpha_out=alpha_out,
                     source_cache=source_cache,
                 )
-                boxes, summary_box = _drawn_boxes_for(graphic, alpha, frame)
+                boxes, summary_box = _drawn_boxes_for(
+                    graphic, alpha, frame, media_source=media_source,
+                )
                 exact_time_s = graphic.midpoint / FPS
                 word = _word_at(words, exact_time_s)
                 subject = _subject(graphic, word, exact_time_s)
