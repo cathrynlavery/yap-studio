@@ -291,6 +291,10 @@ stop while a brief exists that is not approved. Pass `--allow-unapproved-brief` 
 creator asks to go on without approving it. Videos started before briefs existed keep working
 without one.
 
+`yap-studio cut`, `yap-studio verify FILE` and each saved version check the video against the
+brief (length, platform, must-say lines, ask, hook). Before showing a version, fix a missed
+must-say line or ask, or say why in the version note so the creator sees it in the review.
+
 ## Make a voiceover video
 
 A voiceover video is told in the creator's recorded voice over their own photos and clips, with
