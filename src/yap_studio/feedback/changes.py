@@ -497,19 +497,31 @@ def _text_hook_changes(old: VersionManifest, new: VersionManifest) -> list[dict]
         return []
     old_chosen = _active_text_hook(old)
     new_chosen = _active_text_hook(new)
-    if old_chosen == new_chosen:
-        return []
+    element = f"agent/{TEXT_HOOK_ID}"
+    changes: list[dict] = []
+    if old_chosen != new_chosen:
+        if old_chosen is not None and new_chosen is not None:
+            text = (
+                f'Changed the text hook from "{_text_snippet(old_chosen)}" '
+                f'to "{_text_snippet(new_chosen)}"'
+            )
+        elif new_chosen is not None:
+            text = f'Added the text hook "{_text_snippet(new_chosen)}"'
+        else:
+            assert old_chosen is not None
+            text = f'Removed the text hook "{_text_snippet(old_chosen)}"'
+        changes.append(_change("text_hook", text, element=element))
     if old_chosen is not None and new_chosen is not None:
-        text = (
-            f'Changed the text hook from "{_text_snippet(old_chosen)}" '
-            f'to "{_text_snippet(new_chosen)}"'
-        )
-    elif new_chosen is not None:
-        text = f'Added the text hook "{_text_snippet(new_chosen)}"'
-    else:
-        assert old_chosen is not None
-        text = f'Removed the text hook "{_text_snippet(old_chosen)}"'
-    return [_change("text_hook", text, element=f"agent/{TEXT_HOOK_ID}")]
+        old_whole = bool(old.snapshots["text_hook"].get("whole_video"))
+        new_whole = bool(new.snapshots["text_hook"].get("whole_video"))
+        if old_whole != new_whole:
+            timing = (
+                "Text hook now stays on for the whole video"
+                if new_whole
+                else "Text hook now shows only at the opening"
+            )
+            changes.append(_change("text_hook", timing, element=element))
+    return changes
 
 
 def _style_ref_name(ref: str) -> str:

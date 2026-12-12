@@ -1669,6 +1669,77 @@ def test_text_hook_change_between_finals_and_note_linking(
     assert version_changes(root, store=store)["changes"] == []
 
 
+def test_text_hook_whole_video_change_between_finals_and_note_linking(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from test_feedback_versions import _render_media
+
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    root = feedback_project
+    _json(root / "plans" / "text-hook.json", {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": [],
+        "chosen": "Keep it simple",
+        "source": "typed",
+        "kind": "text_hook",
+        "whole_video": False,
+    })
+    final = root / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 120, label="final v1")
+    v1 = save_version(root, media=final, now=lambda: NOW)
+
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW + timedelta(minutes=1))
+    video = version_video([str(root)], store, lambda _: [])
+    facts = video.media.facts(v1.media["sha256"])
+    comment = store.add_comment(v1.media["sha256"], facts, {
+        "kind": "fix",
+        "target": "video",
+        "text": "Keep the text hook up for the whole video",
+        "start_frame": 3,
+    })
+    round_ = store.start_round(video.series.id, 1, [comment])
+    send_round(
+        store, video.series, video.series.versions[0], round_.id,
+        now=NOW + timedelta(minutes=1),
+    )
+
+    _json(root / "plans" / "text-hook.json", {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": [],
+        "chosen": "Keep it simple",
+        "source": "typed",
+        "kind": "text_hook",
+        "whole_video": True,
+    })
+    _render_media(final, 120, label="final v2")
+    v2 = save_version(root, media=final, now=lambda: NOW + timedelta(minutes=5))
+
+    expected = {
+        "kind": "text_hook",
+        "text": "Text hook now stays on for the whole video",
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }
+    assert v2.changes == [expected]
+    assert diff_versions(v1, v2) == [expected]
+
+    report = version_changes(root, store=store)
+    assert report["from"] == "v1" and report["to"] == "v2"
+    assert report["changes"] == [{
+        **expected,
+        "notes": [{
+            "version": "v1",
+            "id": "c1",
+            "text": "Keep the text hook up for the whole video",
+        }],
+    }]
+
+
 def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
     no_hook = _synthetic_manifest(tmp_path, "v1", text_hook=None)
     hook_a = _synthetic_manifest(
@@ -1688,8 +1759,19 @@ def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
         text_hook={"chosen": "b", "kind": "opening", "whole_video": False},
     )
     legacy = _synthetic_manifest(tmp_path, "v6")
+    hook_b_whole = _synthetic_manifest(
+        tmp_path, "v9",
+        text_hook={"chosen": "b", "kind": "text_hook", "whole_video": True},
+    )
 
     assert diff_versions(no_hook, hook_a) == [{
+        "kind": "text_hook",
+        "text": 'Added the text hook "a"',
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }]
+    assert diff_versions(no_hook, hook_a_whole) == [{
         "kind": "text_hook",
         "text": 'Added the text hook "a"',
         "words": [],
@@ -1703,7 +1785,43 @@ def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
         "element": "agent/agent-text-hook",
         "section": None,
     }]
-    assert diff_versions(hook_a, hook_a_whole) == []
+    assert diff_versions(hook_a_whole, no_hook) == [{
+        "kind": "text_hook",
+        "text": 'Removed the text hook "a"',
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }]
+    assert diff_versions(hook_a, hook_a_whole) == [{
+        "kind": "text_hook",
+        "text": "Text hook now stays on for the whole video",
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }]
+    assert diff_versions(hook_a_whole, hook_a) == [{
+        "kind": "text_hook",
+        "text": "Text hook now shows only at the opening",
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }]
+    assert diff_versions(hook_a, hook_b_whole) == [
+        {
+            "kind": "text_hook",
+            "text": 'Changed the text hook from "a" to "b"',
+            "words": [],
+            "element": "agent/agent-text-hook",
+            "section": None,
+        },
+        {
+            "kind": "text_hook",
+            "text": "Text hook now stays on for the whole video",
+            "words": [],
+            "element": "agent/agent-text-hook",
+            "section": None,
+        },
+    ]
     assert diff_versions(opening_a, opening_b) == []
     assert diff_versions(legacy, hook_a) == []
     assert diff_versions(hook_a, legacy) == []
