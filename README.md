@@ -156,9 +156,9 @@ Made something with it? Share it in [Discussions](https://github.com/cathrynlave
   them fails its check. Otherwise, verify reports face clearance as "not measured".
 - Hook treatments if you want them: text in a box, words behind you, or a cutout reveal over
   your video.
-- Covers and YouTube thumbnails, reviewed under the video they belong to. Take the look from
-  one option and the words from another, or type your own, see it in a Discover feed (yours,
-  or screenshots you add of other people's), then approve it.
+- Covers and YouTube thumbnails, reviewed under the video they belong to. On a vertical cover,
+  take the look from one option and the words from another, or type your own, and see it in a
+  Discover feed (yours, or screenshots you add of other people's) before you approve it.
 - Review in your browser with comments pinned to a frame, a range or a spot on the picture,
   versions side by side with earlier comments carried over, and Approve or Send notes when
   you're done. On a phone, a review can be saved for watching with no connection.
@@ -174,7 +174,7 @@ Made something with it? Share it in [Discussions](https://github.com/cathrynlave
 - See which footage your videos used, which you never touched, and where a clip ended up, even
   after it was moved or renamed.
 - See how much disk each project takes, clear what can be rebuilt, and archive a finished
-  project to restore later.
+  project to restore later. The archive leaves your raw takes out, so keep them where they are.
 
 [Versions](https://github.com/cathrynlavery/yap-studio/blob/main/docs/review.md#versions),
 [brief checks](https://github.com/cathrynlavery/yap-studio/blob/main/docs/verify.md#brief-checks),
