@@ -13,9 +13,10 @@ from test_feedback_batch import feedback_project as feedback_project
 from test_feedback_versions import NOW, _json, _render_media, _update_cut
 from test_feedback_versions import project as project
 
-from yap_studio.errors import InputError
+from yap_studio.errors import InputError, ValidationError
 from yap_studio.feedback import release
 from yap_studio.feedback.release import (
+    MIX_SCHEMA,
     PARTS,
     _plan_restore,
     _write_restore,
@@ -23,6 +24,7 @@ from yap_studio.feedback.release import (
     approve,
     approved_version,
     clear_approval,
+    mix,
     rollback,
 )
 from yap_studio.feedback.versions import (
@@ -441,11 +443,13 @@ def _full_final_versions(root: Path) -> tuple:
     })
     _json(root / "timeline" / "agent.json", {
         "schema": "yap-studio/timeline@1",
+        "words_sha256": {},
         "elements": [{"id": "t1", "kind": "title", "start": {"time": 0.0},
                       "hold_s": 2.0, "lines": ["v1 title"]}],
     })
     _json(root / "timeline" / "broll.json", {
         "schema": "yap-studio/timeline@1",
+        "words_sha256": {},
         "elements": [{"id": "b1", "kind": "insert", "start": {"time": 1.0}, "hold_s": 1.0,
                       "media": {"path": "assets/clip.mp4", "sha256": "a" * 64}}],
     })
@@ -492,12 +496,14 @@ def _full_final_versions(root: Path) -> tuple:
     })
     _json(root / "timeline" / "agent.json", {
         "schema": "yap-studio/timeline@1",
+        "words_sha256": {},
         "elements": [{"id": "t2", "kind": "title", "start": {"time": 0.5},
                       "hold_s": 1.5, "lines": ["v2 title"]}],
     })
     (root / "timeline" / "broll.json").unlink()
     _json(root / "timeline" / "extra.json", {
         "schema": "yap-studio/timeline@1",
+        "words_sha256": {},
         "elements": [],
     })
     _json(root / "edit.json", {
@@ -883,3 +889,308 @@ def test_journal_validation_accepts_old_and_rejects_unsafe_targets(project: Path
         (first.path / "edit.json").read_text(),
     )
     assert load_version(project, "v1").id == "v1"
+
+
+@pytest.mark.parametrize("part", PARTS)
+def test_mix_single_part_leaves_other_parts_untouched(
+    feedback_project: Path,  # noqa: F811
+    part: str,
+) -> None:
+    root = feedback_project
+    v1, v2 = _full_final_versions(root)
+    _json(root / "versions" / "current.json", {
+        "schema": "yap-studio/version-pointer@1", "current": v2.id,
+        "set_at": "2026-10-05T22:00:00Z", "reason": "rollback",
+    })
+    pointer_before = (root / "versions" / "current.json").read_bytes()
+    edit_before = (root / "edit.json").read_bytes()
+    removals_before = (root / "removals.json").read_bytes()
+    agent_before = (root / "timeline" / "agent.json").read_bytes()
+    extra_before = (root / "timeline" / "extra.json").read_bytes()
+    hook_before = (root / "plans" / "text-hook.json").read_bytes()
+    brief_before = (root / "plans" / "brief.json").read_bytes()
+
+    result = mix(root, {part: "v1"})
+    assert result["parts"] == {part: "v1"}
+    assert result["not_restored"] == []
+    assert result["dropped"] == []
+    assert result["cut_stale"] is True
+    assert result["next"] == f"yap-studio run {root}"
+    assert "versions/mix.json" not in result["restored"]
+    assert (root / "versions" / "current.json").read_bytes() == pointer_before
+    assert (root / "plans" / "brief.json").read_bytes() == brief_before
+
+    if part == "cut":
+        assert json.loads((root / "edit.json").read_text()) == json.loads(
+            (v1.path / "edit.json").read_text(),
+        )
+        assert json.loads((root / "removals.json").read_text()) == json.loads(
+            (v1.path / "removals.json").read_text(),
+        )
+    else:
+        assert (root / "edit.json").read_bytes() == edit_before
+        assert (root / "removals.json").read_bytes() == removals_before
+
+    if part == "graphics":
+        assert (root / "timeline" / "agent.json").read_bytes() == (
+            v1.path / "timeline" / "agent.json"
+        ).read_bytes()
+        assert (root / "timeline" / "broll.json").read_bytes() == (
+            v1.path / "timeline" / "broll.json"
+        ).read_bytes()
+        assert not (root / "timeline" / "extra.json").exists()
+    else:
+        assert (root / "timeline" / "agent.json").read_bytes() == agent_before
+        assert (root / "timeline" / "extra.json").read_bytes() == extra_before
+        assert not (root / "timeline" / "broll.json").exists()
+
+    project_after = json.loads((root / "project.json").read_text())
+    if part == "style":
+        assert project_after["style"] == "styles/a.json"
+        assert (root / "styles" / "a.json").read_bytes() == (v1.path / "style.json").read_bytes()
+    else:
+        assert project_after["style"] == "styles/b.json"
+        style_b = json.loads((root / "styles" / "b.json").read_text())
+        assert style_b["theme"] == "cool"
+        if part == "captions":
+            assert style_b["captions"] == {"font": "Geist", "size_px": 64}
+        else:
+            assert style_b["captions"] == {"font": "Inter", "size_px": 72}
+
+    if part == "text_hook":
+        assert json.loads((root / "plans" / "text-hook.json").read_text())["chosen"] == "Hook one"
+    else:
+        assert (root / "plans" / "text-hook.json").read_bytes() == hook_before
+
+    if part == "music":
+        assert project_after["music"]["file"] == "music/track-a.wav"
+    else:
+        assert project_after["music"]["file"] == "music/track-b.wav"
+
+    if part == "grade":
+        assert project_after["grade"] == {"look": "film", "strength": 0.4}
+    else:
+        assert project_after["grade"] == {"look": "eyedropper", "color": "#112233", "strength": 0.7}
+
+
+def test_mix_captions_keeps_other_style_keys_and_refuses_preset(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    _full_final_versions(root)
+
+    res = mix(root, {"style": "v2", "captions": "v1"})
+    assert list(res["parts"]) == ["captions", "style"]
+    assert json.loads((root / "styles" / "b.json").read_text()) == {
+        "schema": "yap-studio/style@1",
+        "theme": "cool",
+        "captions": {"font": "Geist", "size_px": 64},
+    }
+
+    # Save v3 with a preset style and confirm caption mixes refuse and write nothing.
+    project_data = json.loads((root / "project.json").read_text())
+    project_data["style"] = "preset:hi_fi"
+    _json(root / "project.json", project_data)
+    final = root / "final" / "sample-video.mp4"
+    _render_media(final, 135, label="final v3 preset")
+    save_version(root, media=final, now=lambda: NOW + timedelta(minutes=10))
+
+    watched = [root / "project.json", root / "styles" / "b.json", root / "versions" / "mix.json"]
+    before = {path: path.read_bytes() for path in watched}
+
+    for bad_parts in ({"captions": "v1"}, {"style": "v3", "captions": "v1"},
+                      {"style": "v2", "captions": "v3"}):
+        with pytest.raises(VersionError, match="style file"):
+            mix(root, bad_parts)
+        assert {path: path.read_bytes() for path in watched} == before
+
+
+def _anchored_versions(root: Path) -> tuple:
+    from yap_studio.project.model import CutWord, CutWords
+    from yap_studio.receipt import sha256_file
+
+    words_path = root / "ingest" / "t1" / "words.json"
+    _json(words_path, {
+        "schema": "yap-studio/words@1",
+        "take": "t1",
+        "take_sha256": "b" * 64,
+        "time_base": "source",
+        "audio_offset_s": 0.0,
+        "engine": "none",
+        "model": None,
+        "transcript_sha256": "c" * 64,
+        "words": [
+            {"id": "t1:0", "text": "Keep", "start": 0.1, "end": 0.4},
+            {"id": "t1:1", "text": "this", "start": 0.5, "end": 0.8},
+            {"id": "t1:2", "text": "cut", "start": 0.9, "end": 1.2},
+            {"id": "t1:3", "text": "out", "start": 1.3, "end": 1.6},
+        ],
+    })
+    words_hash = sha256_file(words_path)
+
+    # v1 cut keeps only t1:0 and t1:1 (removes t1:2 and t1:3).
+    _json(root / "edit.json", {
+        "schema": "yap-studio/edit@1",
+        "words_sha256": {"t1": words_hash},
+        "segments": [{
+            "id": "s1",
+            "take": "t1",
+            "from": {"word": "t1:0", "text": "Keep"},
+            "to": {"word": "t1:1", "text": "this"},
+        }],
+        "end_hold_s": 0,
+    })
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "words_sha256": {"t1": words_hash},
+        "elements": [
+            {"id": "agent-v1", "kind": "title",
+             "start": {"word": "t1:0", "text": "Keep"}, "hold_s": 1.0, "lines": ["v1"]},
+        ],
+    })
+    v1_words = CutWords("output", {"t1": words_hash}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.4),
+        CutWord("t1:1", "s1", "this", 0.5, 0.8),
+    ))
+    _cut(root, words=v1_words, label="anchored v1", segments=("s1",))
+    v1 = save_version(root, now=lambda: NOW)
+
+    # v2 cut keeps all 4 words; graphics has one kept element and two referencing removed words.
+    _json(root / "edit.json", {
+        "schema": "yap-studio/edit@1",
+        "words_sha256": {"t1": words_hash},
+        "segments": [{
+            "id": "s1",
+            "take": "t1",
+            "from": {"word": "t1:0", "text": "Keep"},
+            "to": {"word": "t1:3", "text": "out"},
+        }],
+        "end_hold_s": 0,
+    })
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "words_sha256": {"t1": words_hash},
+        "elements": [
+            {"id": "agent-kept", "kind": "title",
+             "start": {"word": "t1:0", "text": "Keep"}, "hold_s": 1.0, "lines": ["kept"]},
+            {"id": "agent-card-1", "kind": "graphic",
+             "start": {"word": "t1:2", "text": "cut"}, "hold_s": 1.0,
+             "template": "card", "slots": {}},
+            {"id": "agent-end-dropped", "kind": "title",
+             "start": {"word": "t1:0", "text": "Keep"},
+             "end": {"word": "t1:3", "text": "out"}, "lines": ["end cut"]},
+        ],
+    })
+    v2_words = CutWords("output", {"t1": words_hash}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.4),
+        CutWord("t1:1", "s1", "this", 0.5, 0.8),
+        CutWord("t1:2", "s1", "cut", 0.9, 1.2),
+        CutWord("t1:3", "s1", "out", 1.3, 1.6),
+    ))
+    _cut(root, words=v2_words, label="anchored v2", segments=("s1",))
+    v2 = save_version(root, now=lambda: NOW + timedelta(minutes=5))
+    return v1, v2
+
+
+def test_mix_cut_and_graphics_anchor_check_refuses_or_drops(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    _anchored_versions(root)
+    edit_before = (root / "edit.json").read_bytes()
+    agent_before = (root / "timeline" / "agent.json").read_bytes()
+
+    # Refused by default when v2 graphics anchor to words removed by v1 cut; nothing written.
+    with pytest.raises(VersionError) as exc_info:
+        mix(root, {"cut": "v1", "graphics": "v2"})
+    assert "agent/agent-card-1" in str(exc_info.value)
+    assert "agent/agent-end-dropped" in str(exc_info.value)
+    assert exc_info.value.suggested_action == (
+        "Take graphics from the same version as the cut, or pass --allow-dropped to leave them out."
+    )
+    assert (root / "edit.json").read_bytes() == edit_before
+    assert (root / "timeline" / "agent.json").read_bytes() == agent_before
+    assert not (root / "versions" / "mix.json").exists()
+
+    # Mixing only cut against current v2 graphics also refuses, and drops them with allow_dropped.
+    with pytest.raises(VersionError, match="agent/agent-card-1"):
+        mix(root, {"cut": "v1"})
+    assert (root / "edit.json").read_bytes() == edit_before
+    assert not (root / "versions" / "mix.json").exists()
+
+    res_cut_only = mix(root, {"cut": "v1"}, allow_dropped=True)
+    assert res_cut_only["dropped"] == ["agent/agent-card-1", "agent/agent-end-dropped"]
+    assert "timeline/agent.json" in res_cut_only["restored"]
+    assert [item["id"] for item in json.loads(
+        (root / "timeline" / "agent.json").read_text(),
+    )["elements"]] == ["agent-kept"]
+
+    # Explicit cut + graphics with allow_dropped drops the unanchored elements and keeps the rest.
+    res_both = mix(root, {"cut": "v1", "graphics": "v2"}, allow_dropped=True)
+    assert res_both["dropped"] == ["agent/agent-card-1", "agent/agent-end-dropped"]
+    assert [item["id"] for item in json.loads(
+        (root / "timeline" / "agent.json").read_text(),
+    )["elements"]] == ["agent-kept"]
+    assert json.loads((root / "edit.json").read_text())["segments"][0]["to"]["word"] == "t1:1"
+
+    # Unreadable words.json skips the check with a note instead of crashing or refusing.
+    words_bytes = (root / "ingest" / "t1" / "words.json").read_bytes()
+    (root / "ingest" / "t1" / "words.json").unlink()
+    res_unreadable = mix(root, {"cut": "v1", "graphics": "v2"})
+    assert res_unreadable["dropped"] == []
+    assert any(
+        note.startswith("graphics not checked against the cut: ")
+        for note in res_unreadable["not_restored"]
+    )
+
+    # An invalid timeline lane gets a note instead of crashing.
+    (root / "ingest" / "t1" / "words.json").write_bytes(words_bytes)
+    _json(root / "timeline" / "agent.json", {"elements": []})
+    res_invalid_lane = mix(root, {"cut": "v1"})
+    assert res_invalid_lane["dropped"] == []
+    assert any(
+        note.startswith("graphics not checked against the cut: ")
+        for note in res_invalid_lane["not_restored"]
+    )
+
+
+def test_mix_provenance_merges_and_rollback_deletes(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    _full_final_versions(root)
+
+    first = mix(root, {"grade": "v1", "cut": "v1"})
+    assert list(first["parts"]) == ["cut", "grade"]
+    mix_path = root / "versions" / "mix.json"
+    first_doc = json.loads(mix_path.read_text(encoding="utf-8"))
+    assert first_doc == {"schema": MIX_SCHEMA, "parts": {"cut": "v1", "grade": "v1"}}
+    assert list(first_doc["parts"]) == ["cut", "grade"]
+
+    second = mix(root, {"grade": "v2", "style": "v1"})
+    assert list(second["parts"]) == ["style", "grade"]
+    second_doc = json.loads(mix_path.read_text(encoding="utf-8"))
+    assert second_doc == {
+        "schema": MIX_SCHEMA,
+        "parts": {"cut": "v1", "style": "v1", "grade": "v2"},
+    }
+    assert list(second_doc["parts"]) == ["cut", "style", "grade"]
+
+    rollback(root, "v2")
+    assert not mix_path.exists()
+
+
+def test_mix_rejects_empty_and_unknown_parts(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    _full_final_versions(root)
+
+    with pytest.raises(ValidationError) as empty_exc:
+        mix(root, {})
+    assert empty_exc.value.parameter == "parts"
+
+    with pytest.raises(ValidationError) as unknown_exc:
+        mix(root, {"cut": "v1", "bogus": "v2"})
+    assert unknown_exc.value.parameter == "parts"
+    assert not (root / "versions" / "mix.json").exists()

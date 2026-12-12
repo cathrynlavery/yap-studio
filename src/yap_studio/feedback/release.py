@@ -8,14 +8,15 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import cast
 
 from yap_studio import paths
-from yap_studio.errors import InputError, ValidationError
+from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.feedback.versions import (
+    _VERSION_ID,
     VersionError,
     VersionManifest,
     _digest,
@@ -24,13 +25,22 @@ from yap_studio.feedback.versions import (
     _snapshot_json,
     current_version,
     load_version,
+    version_cut_words,
     version_report,
 )
 from yap_studio.project.lock import project_lock, write_json_cas
-from yap_studio.project.model import parse_document
+from yap_studio.project.model import (
+    CutWords,
+    Edit,
+    ProjectFileError,
+    TimelineLane,
+    Words,
+    parse_document,
+)
 from yap_studio.receipt import sha256_file
 
 APPROVAL_SCHEMA = "yap-studio/version-approval@1"
+MIX_SCHEMA = "yap-studio/mix@1"
 POINTER_SCHEMA = "yap-studio/version-pointer@1"
 ROLLBACK_SCHEMA = "yap-studio/rollback-journal@1"
 PARTS = ("cut", "captions", "graphics", "style", "text_hook", "music", "grade")
@@ -641,6 +651,215 @@ def rollback(
             "reason": "rollback",
         }
         return _write_restore(root, plan, pointer=pointer, result=result)
+
+
+def _existing_mix_parts(root: Path) -> dict[str, str]:
+    path = root / "versions" / "mix.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = _read_json(path)
+    except InputError:
+        return {}
+    if (not isinstance(data, dict) or set(data) != {"schema", "parts"}
+            or data["schema"] != MIX_SCHEMA or not isinstance(data["parts"], dict)):
+        return {}
+    if any(
+        not isinstance(key, str) or key not in PARTS
+        or not isinstance(value, str) or _VERSION_ID.fullmatch(value) is None
+        for key, value in data["parts"].items()
+    ):
+        return {}
+    return dict(data["parts"])
+
+
+def _check_graphics_anchors(
+    root: Path,
+    sources: dict[str, VersionManifest],
+    plan: dict[str, object],
+    notes: list[str],
+    *,
+    allow_dropped: bool,
+) -> list[str]:
+    if "graphics" in sources:
+        lane_sources: list[tuple[str, str, bytes | Path]] = [
+            (name.removeprefix("timeline/").removesuffix(".json"), name, cast(bytes, value))
+            for name, value in plan.items()
+            if name.startswith("timeline/") and value is not None
+        ]
+    else:
+        lane_sources = [
+            (path.stem, f"timeline/{path.stem}.json", path)
+            for path in sorted((root / "timeline").glob("*.json"))
+            if _LANE_NAME.fullmatch(path.stem) is not None
+        ]
+    if not lane_sources:
+        return []
+
+    try:
+        if "cut" in sources:
+            cut_words = version_cut_words(sources["cut"])
+            edit = cast(
+                Edit,
+                parse_document("edit", cast(dict, plan["edit.json"]), filename="edit.json"),
+            )
+        else:
+            raw_cut_words = _read_json(root / "cut" / "cut-words.json")
+            if not isinstance(raw_cut_words, dict):
+                raise InputError(str(root / "cut" / "cut-words.json"), "expected a JSON object")
+            cut_words = cast(
+                CutWords,
+                parse_document("cut-words", raw_cut_words, filename="cut/cut-words.json"),
+            )
+            raw_edit = _read_json(root / "edit.json")
+            if not isinstance(raw_edit, dict):
+                raise InputError(str(root / "edit.json"), "expected a JSON object")
+            edit = cast(Edit, parse_document("edit", raw_edit, filename="edit.json"))
+    except (OSError, ValueError, YapError) as exc:
+        notes.append(f"graphics not checked against the cut: {exc}")
+        return []
+
+    parsed_lanes: list[tuple[str, str, dict, TimelineLane]] = []
+    for lane, target, source in lane_sources:
+        try:
+            raw_bytes = source.read_bytes() if isinstance(source, Path) else source
+            raw_doc = json.loads(raw_bytes)
+            if not isinstance(raw_doc, dict):
+                raise ValueError("expected a JSON object")
+            parsed = cast(
+                TimelineLane,
+                parse_document("timeline", raw_doc, filename=target, lane=lane),
+            )
+        except (OSError, UnicodeError, ValueError, YapError) as exc:
+            reason = str(exc) if isinstance(exc, YapError) else f"{target}: {exc}"
+            notes.append(f"graphics not checked against the cut: {reason}")
+            continue
+        parsed_lanes.append((lane, target, raw_doc, parsed))
+
+    if not parsed_lanes:
+        return []
+
+    takes: set[str] = set(cut_words.words_sha256)
+    for segment in edit.segments:
+        takes.add(segment.take)
+    for _, _, _, parsed in parsed_lanes:
+        for element in parsed.elements:
+            for anchor in (element.start, element.end):
+                if anchor is not None and anchor.word is not None:
+                    takes.add(anchor.word.split(":")[0])
+
+    source_words: dict[str, Words] = {}
+    for take in sorted(takes):
+        words_path = root / "ingest" / take / "words.json"
+        try:
+            raw_words = _read_json(words_path)
+            if not isinstance(raw_words, dict):
+                raise InputError(str(words_path), "expected a JSON object")
+            source_words[take] = cast(
+                Words,
+                parse_document("words", raw_words, filename=f"ingest/{take}/words.json"),
+            )
+        except (OSError, ValueError, YapError) as exc:
+            notes.append(f"graphics not checked against the cut: {exc}")
+            return []
+
+    from yap_studio.project.anchors import resolve_anchor
+
+    dropped: list[str] = []
+    updated_lanes: dict[str, dict] = {}
+    for lane, target, raw_doc, parsed in parsed_lanes:
+        dropped_ids: set[str] = set()
+        for element in parsed.elements:
+            anchors = (element.start,) if element.end is None else (element.start, element.end)
+            for anchor in anchors:
+                try:
+                    resolve_anchor(anchor, cut_words, source_words, edit)
+                except ProjectFileError:
+                    dropped_ids.add(element.id)
+                    dropped.append(f"{lane}/{element.id}")
+                    break
+        if dropped_ids:
+            updated = copy.deepcopy(raw_doc)
+            updated["elements"] = [
+                item for item in updated["elements"] if item["id"] not in dropped_ids
+            ]
+            updated_lanes[target] = updated
+
+    if dropped and not allow_dropped:
+        raise VersionError(
+            f"Graphics anchored to words the chosen cut removed: {', '.join(dropped)}.",
+            suggested_action=(
+                "Take graphics from the same version as the cut, "
+                "or pass --allow-dropped to leave them out."
+            ),
+        )
+    for target, updated in updated_lanes.items():
+        plan[target] = updated
+    return dropped
+
+
+def mix(
+    project_dir: Path | str,
+    parts: Mapping[str, str],
+    *,
+    allow_dropped: bool = False,
+) -> dict:
+    """Restore chosen parts from saved versions into the project without rendering."""
+    if not isinstance(parts, Mapping) or not parts:
+        raise ValidationError("parts", "choose at least one part to mix")
+    unknown = sorted(str(key) for key in parts if not isinstance(key, str) or key not in PARTS)
+    if unknown:
+        raise ValidationError(
+            "parts",
+            f"unknown part(s): {', '.join(unknown)}; valid parts: {', '.join(PARTS)}",
+        )
+    root = Path(project_dir).resolve()
+    with project_lock(root):
+        _complete_pending_rollback(root)
+        manifests: dict[str, VersionManifest] = {}
+        sources: dict[str, VersionManifest] = {}
+        for part in PARTS:
+            if part not in parts:
+                continue
+            version_id = parts[part]
+            manifest = manifests.get(version_id) if isinstance(version_id, str) else None
+            if manifest is None:
+                manifest = load_version(root, version_id)
+                _verify_media(manifest)
+                manifests[version_id] = manifest
+            sources[part] = manifest
+        plan, notes = _plan_restore(root, sources)
+        dropped: list[str] = []
+        if ("cut" in sources or "graphics" in sources) and not (
+            "cut" in sources and "graphics" in sources
+            and sources["cut"].id == sources["graphics"].id
+        ):
+            dropped = _check_graphics_anchors(
+                root, sources, plan, notes, allow_dropped=allow_dropped,
+            )
+        ordered_parts = {part: sources[part].id for part in PARTS if part in sources}
+        restored = list(plan)
+        merged = {**_existing_mix_parts(root), **ordered_parts}
+        mix_doc = {
+            "schema": MIX_SCHEMA,
+            "parts": {part: merged[part] for part in PARTS if part in merged},
+        }
+        plan["versions/mix.json"] = (
+            json.dumps(mix_doc, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        result = {
+            "parts": ordered_parts,
+            "restored": restored,
+            "not_restored": notes,
+            "dropped": dropped,
+            "cut_stale": True,
+            "next": f"yap-studio run {project_dir}",
+        }
+        written = _write_restore(root, plan, pointer=None, result=result)
+        return {
+            **written,
+            "parts": {part: written["parts"][part] for part in PARTS if part in written["parts"]},
+        }
 
 
 def approve(
