@@ -1345,6 +1345,101 @@ def test_range_links_later_note_only_to_later_nonadjacent_cut_despite_shared_seg
     ]
 
 
+def test_range_does_not_link_later_note_to_earlier_addition_via_shared_neighbour(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    root = feedback_project
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "A", 0.1, 0.3),
+        CutWord("t1:1", "s1", "B", 0.4, 0.6),
+        CutWord("t1:2", "s1", "C", 0.7, 0.9),
+    ))
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:10", "s1", "X", 0.1, 0.3),
+        CutWord("t1:0", "s1", "A", 0.4, 0.6),
+        CutWord("t1:1", "s1", "B", 0.7, 0.9),
+        CutWord("t1:2", "s1", "C", 1.0, 1.2),
+    ))
+    v3_words = CutWords("output", {}, (
+        CutWord("t1:10", "s1", "X", 0.1, 0.3),
+        CutWord("t1:0", "s1", "A", 0.4, 0.6),
+        CutWord("t1:11", "s1", "Y", 0.7, 0.9),
+        CutWord("t1:1", "s1", "B", 1.0, 1.2),
+        CutWord("t1:2", "s1", "C", 1.3, 1.5),
+    ))
+    store, v3 = _v2_cut_note_round(
+        root, tmp_path / "data",
+        v1_words=v1_words, v2_words=v2_words, v3_words=v3_words,
+        note_start_frame=12, note_end_frame=18,
+        note_text="Add Y after A",
+    )
+    expected_note = [{"version": "v2", "id": "c1", "text": "Add Y after A"}]
+
+    ranged = version_changes(root, to_version="v3", from_version="v1", store=store)
+    assert [(item["text"], item["notes"]) for item in ranged["changes"]] == [
+        ('Added "X"', []),
+        ('Added "Y"', expected_note),
+    ]
+
+    adjacent = version_changes(root, to_version="v3", store=store)
+    assert adjacent["from"] == "v2" and adjacent["to"] == "v3"
+    assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
+        ('Added "Y"', expected_note),
+    ]
+
+    manifest_path = v3.path / "manifest.json"
+    legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del legacy["changes"]
+    _json(manifest_path, legacy)
+    assert version_changes(root, to_version="v3", from_version="v1", store=store) == ranged
+    assert version_changes(root, to_version="v3", store=store) == adjacent
+
+
+def test_range_does_not_link_later_note_on_kept_word_to_earlier_cut_despite_segment(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    root = feedback_project
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "A", 0.1, 0.3),
+        CutWord("t1:1", "s1", "B", 0.4, 0.6),
+        CutWord("t1:2", "s1", "C", 0.7, 0.9),
+        CutWord("t1:3", "s1", "D", 1.0, 1.2),
+        CutWord("t1:4", "s1", "E", 1.3, 1.5),
+    ))
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "A", 0.1, 0.3),
+        CutWord("t1:2", "s1", "C", 0.4, 0.6),
+        CutWord("t1:3", "s1", "D", 0.7, 0.9),
+        CutWord("t1:4", "s1", "E", 1.0, 1.2),
+    ))
+    v3_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "A", 0.1, 0.3),
+        CutWord("t1:2", "s1", "C", 0.4, 0.6),
+        CutWord("t1:4", "s1", "E", 0.7, 0.9),
+    ))
+    store, _ = _v2_cut_note_round(
+        root, tmp_path / "data",
+        v1_words=v1_words, v2_words=v2_words, v3_words=v3_words,
+        note_start_frame=12, note_end_frame=18,
+        note_text="Cut D",
+        operations=[{"id": "op-trim-s1", "kind": "trim", "segment": "s1"}],
+    )
+    expected_note = [{"version": "v2", "id": "c1", "text": "Cut D"}]
+
+    ranged = version_changes(root, to_version="v3", from_version="v1", store=store)
+    assert [(item["text"], item["notes"]) for item in ranged["changes"]] == [
+        ('Cut "B"', []),
+        ('Cut "D"', expected_note),
+    ]
+
+    adjacent = version_changes(root, to_version="v3", store=store)
+    assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
+        ('Cut "D"', expected_note),
+    ]
+
+
 def test_replaced_word_reported_and_linked_to_review_note(
     feedback_project: Path,  # noqa: F811
     tmp_path: Path,

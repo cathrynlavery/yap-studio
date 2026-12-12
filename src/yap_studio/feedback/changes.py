@@ -1020,8 +1020,27 @@ def _link_changes(
     from_manifest: VersionManifest | None = None,
     to_manifest: VersionManifest | None = None,
     by_id: dict[str, VersionManifest] | None = None,
+    get_cut_words: Callable[[VersionManifest], CutWords] | None = None,
 ) -> list[dict]:
-    since_by_version: dict[str, dict[_ChangeScope, set[tuple[str, str | None]]]] = {}
+    since_by_version: dict[
+        str, dict[_ChangeScope, list[tuple[dict, set[tuple[str, str | None]]]]]
+    ] = {}
+    word_keys_by_version: dict[str, set[tuple[str, str]]] = {}
+    load_cut_words = get_cut_words if get_cut_words is not None else _make_cut_words_loader()
+
+    def version_word_keys(manifest: VersionManifest) -> set[tuple[str, str]]:
+        keys = word_keys_by_version.get(manifest.id)
+        if keys is None:
+            keys = {_word_key(word) for word in load_cut_words(manifest).words}
+            word_keys_by_version[manifest.id] = keys
+        return keys
+
+    def own_words(change: dict, older: VersionManifest) -> set[tuple[str, str | None]]:
+        words = _change_words(change)
+        if change.get("kind") != "added":
+            return set(words)
+        older_keys = version_word_keys(older)
+        return {pair for pair in words if pair not in older_keys}
 
     def note_allows_change(note: _CandidateNote, change: dict) -> bool:
         if (
@@ -1045,18 +1064,20 @@ def _link_changes(
                     else diff_versions(note_manifest, to_manifest)
                 )
                 for item in since_note:
-                    by_scope.setdefault(_change_scope(item), set()).update(_change_words(item))
+                    by_scope.setdefault(_change_scope(item), []).append(
+                        (item, own_words(item, note_manifest)),
+                    )
             since_by_version[note.version] = by_scope
-        since_words = by_scope.get(_change_scope(change))
-        if since_words is None:
+        since_items = by_scope.get(_change_scope(change))
+        if not since_items:
             return False
-        words = _change_words(change)
-        if not words:
+        if not _change_words(change):
             return True
-        shared = [[word_id, seg] for word_id, seg in words if (word_id, seg) in since_words]
-        if not shared:
-            return False
-        return _change_matches_note({**change, "words": shared}, note)
+        change_own = own_words(change, from_manifest)
+        return any(
+            not change_own.isdisjoint(since_own) and _change_matches_note(since_change, note)
+            for since_change, since_own in since_items
+        )
 
     linked: list[dict] = []
     for change in raw_changes:
@@ -1133,8 +1154,9 @@ def version_changes(
 
     batches = _load_batches(root)
     series = _load_series(versions, store)
+    get_cut_words = _make_cut_words_loader()
     notes = _candidate_notes(
-        from_manifest, to_manifest, versions, batches, series, store, _make_cut_words_loader(),
+        from_manifest, to_manifest, versions, batches, series, store, get_cut_words,
     )
     return {
         "project": to_manifest.project,
@@ -1146,6 +1168,7 @@ def version_changes(
             from_manifest=from_manifest,
             to_manifest=to_manifest,
             by_id=by_id,
+            get_cut_words=get_cut_words,
         ),
     }
 
