@@ -1895,6 +1895,163 @@ def test_brief_refresh_skips_when_final_words_are_stale(
     assert receipt_path.read_bytes() == before
 
 
+def test_brief_refresh_reaches_final_from_before_brief_tracking(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-tracking final still refreshes its brief report when render inputs pin cut words."""
+    update_brief(
+        project,
+        {
+            "point": "Show brief refresh reaches pre-tracking finals",
+            "audience": "Solo creators",
+            "hook": "First words",
+            "ask": "First words",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 4,
+            "must_say": ["First words"],
+        },
+    )
+    approve_brief(project)
+
+    first = stage.assemble(project)
+    assert first["noop"] is False
+
+    legacy = read_receipt(project / "final")
+    assert legacy is not None
+    legacy.pop("brief_inputs", None)
+    _write_json(project / "final/receipt.json", legacy)
+
+    update_brief(project, {"must_say": ["First words", "Tickets are on sale"]})
+    approve_brief(project)
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Brief edits must refresh the report without re-rendering or full verify")
+
+    original_brief_report = stage.brief_report
+    calls = 0
+
+    def counted_brief_report(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return original_brief_report(*args, **kwargs)
+
+    monkeypatch.setattr(stage, "render_audio", unexpected)
+    monkeypatch.setattr(stage, "verify", unexpected)
+    monkeypatch.setattr(stage, "brief_report", counted_brief_report)
+
+    second = stage.assemble(project)
+    assert second["noop"] is True
+    assert "brief_note" not in second
+    assert calls == 1
+    refreshed = read_receipt(project / "final")
+    assert refreshed is not None
+    assert refreshed["verify"]["brief"]["revision"] == 2
+    must_say = refreshed["verify"]["brief"]["checks"]["brief.must_say"]
+    assert must_say["met"] is False
+    assert "Tickets are on sale" in must_say["missing"]
+    expected_live_hashes = {
+        relative: (
+            receipt.sha256_file(project / relative)
+            if (project / relative).is_file()
+            else None
+        )
+        for relative in stage._BRIEF_FILE_PATHS
+    }
+    assert refreshed["brief_inputs"] == expected_live_hashes
+    assert refreshed["brief_inputs"]["plans/brief.json"] == receipt.sha256_file(
+        project / "plans/brief.json"
+    )
+
+
+def test_brief_refresh_skips_older_final_when_words_unpinned(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-tracking final skips brief refresh with a note when cut words are not pinned."""
+    update_brief(
+        project,
+        {
+            "point": "Show unpinned pre-tracking final skips brief refresh",
+            "audience": "Solo creators",
+            "hook": "First words",
+            "ask": "First words",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 4,
+            "must_say": ["First words"],
+        },
+    )
+    approve_brief(project)
+
+    first = stage.assemble(project)
+    assert first["noop"] is False
+
+    legacy = read_receipt(project / "final")
+    assert legacy is not None
+    legacy.pop("brief_inputs", None)
+    _write_json(project / "final/receipt.json", legacy)
+
+    update_brief(project, {"must_say": ["First words", "Tickets are on sale"]})
+    approve_brief(project)
+
+    receipt_path = project / "final/receipt.json"
+    before = receipt_path.read_bytes()
+
+    real_snapshot = stage.assembly_snapshot
+
+    def unpinned_snapshot(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_snapshot(*args, **kwargs), words_input=None)
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Unpinned pre-tracking final must skip brief refresh without work")
+
+    monkeypatch.setattr(stage, "assembly_snapshot", unpinned_snapshot)
+    monkeypatch.setattr(stage, "render_audio", unexpected)
+    monkeypatch.setattr(stage, "verify", unexpected)
+    monkeypatch.setattr(stage, "brief_report", unexpected)
+
+    second = stage.assemble(project)
+    assert second["noop"] is True
+    assert second["brief_note"] == (
+        "Brief checks not refreshed: this final predates brief tracking and its words "
+        "can't be confirmed; the next rebuild records them."
+    )
+    assert receipt_path.read_bytes() == before
+
+
+def test_older_final_without_brief_returns_no_note(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pre-tracking final with no brief skips quietly even when words are unpinned."""
+    assert not (project / "plans/brief.json").exists()
+    first = stage.assemble(project)
+    assert first["noop"] is False
+
+    legacy = read_receipt(project / "final")
+    assert legacy is not None
+    legacy.pop("brief_inputs", None)
+    _write_json(project / "final/receipt.json", legacy)
+
+    receipt_path = project / "final/receipt.json"
+    before = receipt_path.read_bytes()
+
+    real_snapshot = stage.assembly_snapshot
+
+    def unpinned_snapshot(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_snapshot(*args, **kwargs), words_input=None)
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Pre-tracking final without a brief must skip quietly without work")
+
+    monkeypatch.setattr(stage, "assembly_snapshot", unpinned_snapshot)
+    monkeypatch.setattr(stage, "render_audio", unexpected)
+    monkeypatch.setattr(stage, "verify", unexpected)
+    monkeypatch.setattr(stage, "brief_report", unexpected)
+
+    second = stage.assemble(project)
+    assert second["noop"] is True
+    assert "brief_note" not in second
+    assert receipt_path.read_bytes() == before
+
+
 def test_no_transition_assembly_does_not_render_shaders(
     project: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

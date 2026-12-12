@@ -108,6 +108,10 @@ _COMMANDS: ContextVar[list[list[str]] | None] = ContextVar("assembly_commands", 
 FACES_CLEARANCE_CHECK = "faces.clearance"
 CAPTIONS_CARDS_CHECK = "captions.cards"
 _BRIEF_FILE_PATHS = ("plans/brief.json", "cut/cut-words.json", "plans/text-hook.json")
+_UNPINNED_BRIEF_NOTE = (
+    "Brief checks not refreshed: this final predates brief tracking and its words "
+    "can't be confirmed; the next rebuild records them."
+)
 
 
 def _brief_hashes(source: Any) -> dict[str, str | None]:
@@ -177,18 +181,24 @@ def _refresh_final_brief(
     previous: dict[str, Any],
     snapshot: Any,
     platform: str,
-) -> None:
+) -> str | None:
     """Refresh the saved brief report on noop without overwriting a newer refresh."""
     expected = previous.get("brief_inputs")
     files: dict[str, bytes] = getattr(snapshot, "brief_files", {}) or {}
     checked = _brief_hashes(files)
     # Only refresh against the words the final was rendered from; newer words mean a stale final.
-    if (
-        not isinstance(expected, dict)
-        or checked["cut/cut-words.json"] != expected.get("cut/cut-words.json", object())
-        or expected == checked
-    ):
-        return
+    if isinstance(expected, dict):
+        expected_words: Any = expected.get("cut/cut-words.json", object())
+    elif expected is None:
+        if checked["plans/brief.json"] is None:
+            return None
+        expected_words = getattr(snapshot, "words_input", None)
+        if expected_words is None:
+            return _UNPINNED_BRIEF_NOTE
+    else:
+        return None
+    if checked["cut/cut-words.json"] != expected_words or expected == checked:
+        return None
     try:
         info = ffmpeg.probe(final)
         with tempfile.TemporaryDirectory(
@@ -203,12 +213,12 @@ def _refresh_final_brief(
                 project_dir=folder,
             )
     except (OSError, YapError):
-        return
+        return None
     with project_lock(root):
         data = read_receipt(run.stage_dir)
         verify_data = _same_verified_receipt(data, previous)
         if data is None or verify_data is None:
-            return
+            return None
         if (
             data.get("brief_inputs") == expected
             and _brief_hashes(_read_live_brief_files(root)) == checked
@@ -221,6 +231,7 @@ def _refresh_final_brief(
                     item["actual"] = updated["status"]
             data["brief_inputs"] = checked
             _write_json(run.receipt_path, data)
+    return None
 
 
 def require_voiceover_picture(total_frames: int, elements: list[dict[str, Any]],
@@ -482,6 +493,8 @@ class AssemblySnapshot:
     layer_check_status: dict[str, str] = field(default_factory=dict)
     # Brief inputs the final brief checks read, retained with the render.
     brief_files: dict[str, bytes] = field(default_factory=dict)
+    # Sha256 of the kept cut words when a render input pins them, else None.
+    words_input: str | None = None
 
 
 def _visual_media_key(item: ResolvedElement) -> str:
@@ -712,6 +725,7 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
         return key
 
     stage_receipts = {}
+    captions_current: dict[str, Any] = {}
     for name, folder in (("captions", "captions"), ("graphics", "graphics"), ("music", "music")):
         try:
             record = context.json(f"{folder}/receipt.json")
@@ -726,6 +740,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                 (context.project_dir / folder / "receipt.pending.json").exists()):
             raise StaleStageError(name)
         inputs[f"stage:{name}"] = projection_sha256(current)
+        if name == "captions":
+            captions_current = current
         stage_receipts[name] = record
         for output in record.get("outputs", []):
             target = (context.project_dir / output["path"]).resolve()
@@ -881,6 +897,12 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
         **{layer["id"]: layer_checks.check_status(graphics_checks.get(layer["id"]))
            for layer in titles},
     }
+    words_input = (
+        hashlib.sha256(brief_files["cut/cut-words.json"]).hexdigest()
+        if "cut/cut-words.json" in brief_files
+        and ("cut/cut-words.json" in small or "cut/cut-words.json" in captions_current)
+        else None
+    )
     return AssemblySnapshot(timeline, caption, titles, spans, bed, small, media,
                             sources, audio_streams, inputs, sfx_info, grade=grade,
                             layer_findings=tuple(layer_findings),
@@ -893,7 +915,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                                 "text_color", "highlight_color", "highlight_text_color",
                                 "highlight_style",
                             )},
-                            brief_files=brief_files)
+                            brief_files=brief_files,
+                            words_input=words_input)
 
 
 def _audio_clips(snapshot: AssemblySnapshot) -> list[dict[str, Any]]:
@@ -1725,12 +1748,12 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                         and not previous.get("stills", {}).get("failed")
                     )
                 ):
-                    _refresh_final_brief(
+                    note = _refresh_final_brief(
                         root, run, root / out, previous, snapshot, context.project.platform,
                     )
                     with project_lock(root):
                         _clear_stale(root)
-                    return {**result, "noop": True}
+                    return {**result, "noop": True, **({"brief_note": note} if note else {})}
             targets = [out, str(Path(out).with_suffix(LAYOUT_SUFFIX)),
                        str(Path(out).with_suffix(CONTRAST_SUFFIX)),
                        str(Path(out).with_suffix(".faces.json")), "final/verify-edl.json", *[
