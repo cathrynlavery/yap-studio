@@ -1,23 +1,37 @@
-"""Record which cataloged source media a saved project version used."""
+"""Record and query which cataloged source media saved project versions used."""
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
+import os
 import re
+import stat
+from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
-from yap_studio.errors import YapError
+from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.media.catalog import add_paths, catalog_path, load_catalog, update_catalog
+from yap_studio.receipt import sha256_file
+from yap_studio.review.media import stat_identity
 
 if TYPE_CHECKING:
     from yap_studio.feedback.versions import LayerWindow, VersionManifest
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
+_DATE_FIND = re.compile(r"([0-9]{4})[-:]([0-9]{2})[-:]([0-9]{2})")
+_VERSION_DIR = re.compile(r"v[1-9][0-9]*\Z")
 _BROLL_KINDS = frozenset({"insert", "overlay", "background"})
+_MEDIA_TYPES = frozenset({"clip", "photo", "screenshot", "screen_recording"})
+_USED_SCHEMA = "yap-studio/media-used@1"
+_UNUSED_SCHEMA = "yap-studio/media-unused@1"
+_WHERE_SCHEMA = "yap-studio/media-where@1"
+_BACKFILL_SCHEMA = "yap-studio/media-backfill@1"
 
 
 def _is_digest(value: object) -> bool:
@@ -271,3 +285,276 @@ def record_version_usage(project_dir: Path, manifest: VersionManifest) -> dict |
             "footage library not updated for %s %s: %s", manifest.project, manifest.id, exc,
         )
         return None
+
+
+def _parse_date(value: str | None, param: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or _ISO_DATE.fullmatch(value) is None:
+        raise ValidationError(param, "use a date like 2026-12-11")
+    try:
+        datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValidationError(param, "use a date like 2026-12-11") from exc
+    return value
+
+
+def _latest_path(item: dict) -> str | None:
+    locations = item.get("locations") or []
+    if not locations:
+        return None
+    latest = max(enumerate(locations), key=lambda pair: (pair[1]["seen_at"], pair[0]))[1]
+    return latest["path"]
+
+
+def _extract_date(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    for match in _DATE_FIND.finditer(value):
+        candidate = f"{match.group(1)}-{match.group(2)}-{match.group(3)}"
+        try:
+            datetime.strptime(candidate, "%Y-%m-%d")
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
+def _item_date(item: dict) -> str:
+    camera = item.get("camera")
+    if isinstance(camera, dict):
+        for key in ("captured_at", "container_time"):
+            found = _extract_date(camera.get(key))
+            if found is not None:
+                return found
+    found = _extract_date(item.get("added_at"))
+    if found is not None:
+        return found
+    return str(item.get("added_at", ""))[:10]
+
+
+def _newest_uses(uses: list[dict]) -> list[dict]:
+    ordered = [copy.deepcopy(entry) for entry in uses]
+    ordered.sort(key=lambda entry: (entry["project_dir"], entry["as"]))
+    ordered.sort(
+        key=lambda entry: (entry["saved_at"], int(entry["version"][1:])),
+        reverse=True,
+    )
+    return ordered
+
+
+def media_used(since: str | None = None) -> dict:
+    """List cataloged media used in saved project versions.
+
+    Args:
+        since: Only count uses in versions saved on or after this date (YYYY-MM-DD).
+    """
+    since_date = _parse_date(since, "since")
+    rows: list[dict] = []
+    for item in load_catalog()["items"]:
+        used = item.get("used") or []
+        if since_date is not None:
+            used = [entry for entry in used if entry["saved_at"][:10] >= since_date]
+        if not used:
+            continue
+        rows.append({
+            "id": item["id"],
+            "media_type": item["media_type"],
+            "kind": item["kind"],
+            "path": _latest_path(item),
+            "uses": _newest_uses(used),
+        })
+    rows.sort(key=lambda row: int(row["id"][1:]))
+    rows.sort(key=lambda row: row["uses"][0]["saved_at"], reverse=True)
+    return {"schema": _USED_SCHEMA, "items": rows}
+
+
+def media_unused(
+    folder: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    media_type: Literal["clip", "photo", "screenshot", "screen_recording"] | None = None,
+) -> dict:
+    """List cataloged media not yet used in any saved project version.
+
+    Args:
+        folder: Only media with a location inside this folder (an exported album is a folder).
+        since: Only media shot (or, when unknown, added) on or after this date (YYYY-MM-DD).
+        until: Only media shot (or, when unknown, added) on or before this date (YYYY-MM-DD).
+        media_type: Only this media type.
+    """
+    since_date = _parse_date(since, "since")
+    until_date = _parse_date(until, "until")
+    if media_type is not None and media_type not in _MEDIA_TYPES:
+        raise ValidationError("media_type", "choose clip, photo, screenshot, or screen_recording")
+    folder_root: Path | None = None
+    if folder is not None:
+        if not isinstance(folder, str) or not folder.strip():
+            raise ValidationError("folder", "folder path must not be empty")
+        folder_root = Path(folder).expanduser().resolve()
+
+    rows: list[dict] = []
+    for item in load_catalog()["items"]:
+        if item.get("used"):
+            continue
+        if media_type is not None and item["media_type"] != media_type:
+            continue
+        if folder_root is not None and not any(
+            Path(location["path"]).is_relative_to(folder_root)
+            for location in item["locations"]
+        ):
+            continue
+        item_date = _item_date(item)
+        if since_date is not None and item_date[:10] < since_date:
+            continue
+        if until_date is not None and item_date[:10] > until_date:
+            continue
+        rows.append({
+            "id": item["id"],
+            "media_type": item["media_type"],
+            "kind": item["kind"],
+            "duration_s": item["duration_s"],
+            "date": item_date,
+            "path": _latest_path(item),
+        })
+    rows.sort(key=lambda row: int(row["id"][1:]))
+    return {"schema": _UNUSED_SCHEMA, "items": rows}
+
+
+def media_where(file: str) -> dict:
+    """Find a local media file in the catalog and list where it has been used.
+
+    Args:
+        file: Path to a clip or still on this computer.
+    """
+    target = Path(file).expanduser()
+    try:
+        resolved = target.resolve(strict=True)
+        file_stat = resolved.stat()
+    except FileNotFoundError as exc:
+        raise InputError(file, "file not found") from exc
+    except OSError as exc:
+        raise InputError(file, f"cannot read file: {exc}") from exc
+    if not stat.S_ISREG(file_stat.st_mode):
+        raise InputError(file, "file not found")
+
+    document = load_catalog()
+    resolved_str = str(resolved)
+    entry = document["index"].get(resolved_str)
+    identity = stat_identity(file_stat)
+    if (
+        os.name == "posix"
+        and entry is not None
+        and identity == (
+            entry["dev"], entry["ino"], entry["size"], entry["mtime_ns"], entry["ctime_ns"],
+        )
+    ):
+        digest = entry["sha256"]
+    else:
+        try:
+            digest = sha256_file(resolved)
+        except OSError as exc:
+            raise InputError(file, f"cannot read file: {exc}") from exc
+
+    item = next((row for row in document["items"] if row["sha256"] == digest), None)
+    uses = _newest_uses(item.get("used") or []) if item is not None else []
+    return {
+        "schema": _WHERE_SCHEMA,
+        "file": resolved_str,
+        "sha256": digest,
+        "id": item["id"] if item is not None else None,
+        "catalogued": item is not None,
+        "uses": uses,
+    }
+
+
+def _discover_projects() -> list[Path]:
+    from yap_studio.review.store import ReviewStore, data_dir
+
+    try:
+        index = ReviewStore(data_dir())._index()
+    except (YapError, OSError):
+        return []
+    discovered: set[Path] = set()
+    for raw_path in index:
+        media_path = Path(raw_path)
+        if not media_path.name.startswith("media.") or len(media_path.name) <= len("media."):
+            continue
+        version_dir = media_path.parent
+        versions_dir = version_dir.parent
+        if (
+            _VERSION_DIR.fullmatch(version_dir.name) is None
+            or versions_dir.name != "versions"
+        ):
+            continue
+        project_root = versions_dir.parent
+        if project_root == versions_dir:
+            continue
+        try:
+            if not (project_root / "project.json").is_file():
+                continue
+            discovered.add(project_root.resolve())
+        except OSError:
+            continue
+    return sorted(discovered, key=str)
+
+
+def _resolve_projects(projects: list[str] | None) -> list[Path]:
+    if projects is None:
+        return _discover_projects()
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for raw in projects:
+        candidate = Path(raw).expanduser()
+        try:
+            has_project = (candidate / "project.json").is_file()
+        except OSError:
+            has_project = False
+        if not has_project:
+            raise InputError(raw, "not a project folder")
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
+def media_backfill(projects: list[str] | None = None) -> dict:
+    """Scan saved project versions and record their source media in the catalog.
+
+    Args:
+        projects: Project folders to scan; omit to scan every project the review page knows.
+    """
+    from yap_studio.feedback.versions import load_versions
+
+    roots = _resolve_projects(projects)
+    versions_scanned = 0
+    recorded_versions = 0
+    missing_shas: set[str] = set()
+    errors: list[dict[str, str | None]] = []
+
+    for root in roots:
+        try:
+            manifests = load_versions(root)
+        except (YapError, OSError, ValueError) as exc:
+            errors.append({"project": str(root), "version": None, "error": str(exc)})
+            continue
+        for manifest in manifests:
+            versions_scanned += 1
+            try:
+                result = _record_version(root, manifest)
+            except (YapError, OSError, ValueError) as exc:
+                errors.append({"project": str(root), "version": manifest.id, "error": str(exc)})
+                continue
+            if result["recorded"]:
+                recorded_versions += 1
+            missing_shas.update(result["missing"])
+
+    return {
+        "schema": _BACKFILL_SCHEMA,
+        "projects": [str(root) for root in roots],
+        "versions": versions_scanned,
+        "recorded": recorded_versions,
+        "missing": sorted(missing_shas),
+        "errors": errors,
+    }
