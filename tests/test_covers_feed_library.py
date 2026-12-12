@@ -25,7 +25,7 @@ from yap_studio.covers.feed_library import (
     sidecar_path,
 )
 from yap_studio.covers.parts import CoverFeed
-from yap_studio.errors import ValidationError
+from yap_studio.errors import InputError, ValidationError
 from yap_studio.watch.images import png_bytes
 
 
@@ -607,3 +607,65 @@ def test_discover_registry_op_actions(
     library_dir().mkdir(parents=True, exist_ok=True)
     os.symlink(ext, library_dir() / "linked_dir")
     assert entries() == []
+
+
+def test_read_pixels_refuses_oversized_dimensions_without_decoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+    oversized = tmp_path / "oversized.png"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=white:s=8000x6000:d=1",
+            "-frames:v",
+            "1",
+            str(oversized),
+        ],
+        timeout_s=30,
+    )
+    assert oversized.stat().st_size < feed_library._MAX_IMAGE_BYTES
+
+    def fail_run_stream(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ffmpeg.run_stream must not be called for oversized images")
+
+    monkeypatch.setattr(ffmpeg, "run_stream", fail_run_stream)
+
+    with pytest.raises(InputError, match="megapixels"):
+        read_pixels(oversized)
+
+    result = add([oversized])
+    assert result["added"] == []
+    assert len(result["skipped"]) == 1
+    assert "megapixels" in result["skipped"][0]["reason"]
+
+
+def test_read_pixels_stops_stream_when_decoded_bytes_exceed_expected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small = tmp_path / "small.png"
+    small.write_bytes(png_bytes(np.zeros((16, 16, 3), dtype=np.uint8)))
+    expected = 16 * 16 * 3
+
+    yielded = 0
+    exhausted = False
+
+    def fake_run_stream(*_args: object, **_kwargs: object):
+        nonlocal yielded, exhausted
+        for chunk in (b"\x00" * expected, b"\x00", b"\x00" * 64):
+            yielded += 1
+            yield chunk
+        exhausted = True
+
+    monkeypatch.setattr(ffmpeg, "run_stream", fake_run_stream)
+
+    with pytest.raises(InputError):
+        read_pixels(small)
+    assert yielded == 2
+    assert not exhausted

@@ -25,6 +25,7 @@ from yap_studio.style.library import config_root
 
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg"})
 _MAX_IMAGE_BYTES = 40 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 40_000_000
 _MIN_WIDTH = 150
 _MIN_HEIGHT = 300
 _MANUAL_TILE_HINT = "pass --tile X0,Y0,X1,Y1 to set it by hand"
@@ -120,6 +121,8 @@ def read_pixels(path: str | os.PathLike[str]) -> np.ndarray:
     info = ffmpeg.probe(source, count_frames=False)
     if not info.has_video or not info.width or not info.height:
         raise InputError(str(source), "cannot read image dimensions")
+    if info.width * info.height > _MAX_IMAGE_PIXELS:
+        raise InputError(str(source), "image is larger than 40 megapixels")
     command = [
         "ffmpeg",
         "-v",
@@ -137,11 +140,13 @@ def read_pixels(path: str | os.PathLike[str]) -> np.ndarray:
         "rawvideo",
         "-",
     ]
+    expected = info.width * info.height * 3
     storage = bytearray()
     with closing(ffmpeg.run_stream(command, timeout_s=ffmpeg.PROBE_TIMEOUT_S)) as chunks:
         for chunk in chunks:
+            if len(storage) + len(chunk) > expected:
+                raise InputError(str(source), "image decode exceeded expected byte count")
             storage.extend(chunk)
-    expected = info.width * info.height * 3
     if len(storage) != expected:
         raise InputError(str(source), "image decode ended with unexpected byte count")
     return np.frombuffer(storage, dtype=np.uint8).reshape(info.height, info.width, 3).copy()
