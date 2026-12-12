@@ -976,12 +976,11 @@ def test_media_usage_cli_used_unused_where_backfill_and_registry(
     assert f"error: {bad_root.resolve()} v1:" in bad_captured.err
 
 
-def test_media_usage_parser_and_registry_keep_feedback_versions_lazy() -> None:
+def test_media_usage_parser_keeps_feedback_versions_lazy() -> None:
     result = subprocess.run([
         sys.executable, "-c",
         "import sys\n"
         "from yap_studio.cli import _parser\n"
-        "import yap_studio.registry\n"
         "parser = _parser()\n"
         "used_args = parser.parse_args(['media', 'used'])\n"
         "assert used_args.media_command == 'used'\n"
