@@ -15,7 +15,6 @@ from typing import Any
 
 from yap_studio import background, cache, paths, receipt
 from yap_studio.errors import InputError, OutputPathError, ValidationError, YapError
-from yap_studio.feedback import release
 from yap_studio.project.lock import pid_alive, project_lock, timestamp, write_json_cas
 from yap_studio.project.model import load_project, parse_document
 from yap_studio.project.receipts import IdentityCache, read_receipt
@@ -544,6 +543,8 @@ def archive(
         final_entry: dict[str, Any] | None = None
         final_rel: str | None = None
         if with_final:
+            from yap_studio.feedback import release  # lazy: keeps the CLI parser light
+
             approved = release.approved_version(root)
             if approved is None:
                 raise YapError(
