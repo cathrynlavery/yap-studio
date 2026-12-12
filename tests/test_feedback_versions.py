@@ -1243,3 +1243,97 @@ def test_load_refuses_malformed_text_hook_snapshot(project: Path, bad: object) -
     _json(manifest.path / "manifest.json", data)
     with pytest.raises(InputError):
         load_versions(project)
+
+
+def test_save_final_music_and_grade_snapshots_and_legacy_manifest(project: Path) -> None:
+    track = project / "music" / "warm-bed.wav"
+    track.parent.mkdir(parents=True, exist_ok=True)
+    track.write_bytes(b"synthetic audio bytes v1")
+    project_data = json.loads((project / "project.json").read_text(encoding="utf-8"))
+    project_data["music"] = {
+        "mode": "file",
+        "file": "music/warm-bed.wav",
+        "description": "Warm ambient bed",
+    }
+    project_data["grade"] = {"look": "film", "strength": 0.6}
+    _json(project / "project.json", project_data)
+
+    cut_manifest = save_version(project, now=lambda: NOW)
+    assert "music" not in cut_manifest.snapshots
+    assert "grade" not in cut_manifest.snapshots
+
+    final = project / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 60, label="final with music and grade")
+    final_manifest = save_version(project, media=final, now=lambda: NOW + timedelta(minutes=1))
+    expected_music = {
+        "mode": "file",
+        "file": "music/warm-bed.wav",
+        "description": "Warm ambient bed",
+        "sha256": sha256_file(track),
+    }
+    expected_grade = {"look": "film", "strength": 0.6}
+    assert final_manifest.snapshots["music"] == expected_music
+    assert final_manifest.snapshots["grade"] == expected_grade
+    assert not (final_manifest.path / "music").exists()
+    assert not list(final_manifest.path.rglob("*.wav"))
+    reloaded = load_version(project, "v2")
+    assert reloaded.snapshots["music"] == expected_music
+    assert reloaded.snapshots["grade"] == expected_grade
+
+    track.unlink()
+    del project_data["grade"]
+    _json(project / "project.json", project_data)
+    _render_media(final, 60, label="final missing track and no grade")
+    missing_manifest = save_version(project, media=final, now=lambda: NOW + timedelta(minutes=2))
+    assert missing_manifest.snapshots["music"] == {
+        "mode": "file",
+        "file": "music/warm-bed.wav",
+        "description": "Warm ambient bed",
+        "sha256": None,
+    }
+    assert "grade" in missing_manifest.snapshots
+    assert missing_manifest.snapshots["grade"] is None
+    assert load_version(project, "v3").snapshots["grade"] is None
+
+    document = final_manifest.to_dict()
+    del document["snapshots"]["music"]
+    del document["snapshots"]["grade"]
+    _json(final_manifest.path / "manifest.json", document)
+    legacy = load_version(project, "v2")
+    assert "music" not in legacy.snapshots
+    assert "grade" not in legacy.snapshots
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    [],
+    {},
+    {"mode": "file", "file": None, "description": None, "sha256": None, "extra": True},
+    {"mode": "file", "file": None, "description": None},
+    {"mode": "", "file": None, "description": None, "sha256": None},
+    {"mode": None, "file": None, "description": None, "sha256": None},
+    {"mode": 123, "file": None, "description": None, "sha256": None},
+    {"mode": "file", "file": 123, "description": None, "sha256": None},
+    {"mode": "file", "file": None, "description": 123, "sha256": None},
+    {"mode": "file", "file": "music/a.wav", "description": None, "sha256": "not-a-digest"},
+    {"mode": "file", "file": "music/a.wav", "description": None, "sha256": "z" * 64},
+    {"mode": "file", "file": "music/a.wav", "description": None, "sha256": 123},
+])
+def test_load_refuses_malformed_music_snapshot(project: Path, bad: object) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    data = manifest.to_dict()
+    data["snapshots"]["music"] = bad
+    _json(manifest.path / "manifest.json", data)
+    with pytest.raises(InputError):
+        load_versions(project)
+
+
+@pytest.mark.parametrize("bad", [[], "film", 123, True])
+def test_load_refuses_malformed_grade_snapshot(project: Path, bad: object) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    data = manifest.to_dict()
+    data["snapshots"]["grade"] = bad
+    _json(manifest.path / "manifest.json", data)
+    with pytest.raises(InputError):
+        load_versions(project)

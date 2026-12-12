@@ -597,6 +597,45 @@ def _style_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return changes
 
 
+def _effective_music(music: dict) -> tuple[str | None, ...]:
+    mode = music.get("mode")
+    music_file = music.get("file")
+    if mode == "elevenlabs":
+        return ("elevenlabs", music.get("description"))
+    if mode == "file" or (mode == "auto" and music_file):
+        return ("file", music_file, music.get("sha256"))
+    return ("none",)
+
+
+def _music_change_text(music: dict, effective: tuple[str | None, ...]) -> str:
+    if effective[0] == "none":
+        return "Removed the music"
+    music_file = music.get("file")
+    has_file = isinstance(music_file, str) and bool(music_file.strip())
+    name = Path(music_file).stem if has_file else ""
+    if not name:
+        description = music.get("description")
+        name = description.strip() if isinstance(description, str) else ""
+    if name:
+        return f'Changed the music to "{name}"'
+    return "Changed the music"
+
+
+def _render_setting_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
+    changes: list[dict] = []
+    if "music" in old.snapshots and "music" in new.snapshots:
+        old_music = old.snapshots["music"]
+        new_music = new.snapshots["music"]
+        if isinstance(old_music, dict) and isinstance(new_music, dict):
+            new_effective = _effective_music(new_music)
+            if _effective_music(old_music) != new_effective:
+                changes.append(_change("music", _music_change_text(new_music, new_effective)))
+    if "grade" in old.snapshots and "grade" in new.snapshots:
+        if old.snapshots["grade"] != new.snapshots["grade"]:
+            changes.append(_change("grade", "Changed the colour grade"))
+    return changes
+
+
 def _taste_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     old_taste = old.snapshots.get("taste")
     new_taste = new.snapshots.get("taste")
@@ -678,6 +717,7 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
     changes.extend(_element_changes(old, new))
     changes.extend(_text_hook_changes(old, new))
     changes.extend(_style_changes(old, new))
+    changes.extend(_render_setting_changes(old, new))
     changes.extend(_taste_changes(old, new))
     changes.extend(_end_hold_changes(old, new))
     if old.media["source"] == "cut/cut.mp4" and new.media["source"].startswith("final/"):
@@ -690,7 +730,7 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _UNLINKED_KINDS = frozenset({"length", "pauses"})
 _SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
-_WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste", "text_hook"})
+_WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste", "text_hook", "music", "grade"})
 _UNACTED_STATUSES = frozenset({"declined", "needs_clarification"})
 
 

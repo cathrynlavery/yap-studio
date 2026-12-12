@@ -51,6 +51,8 @@ def _synthetic_manifest(
     duration_s: float = 10.0,
     caption_phrases: dict | None = None,
     text_hook: object = _UNSET,
+    music: object = _UNSET,
+    grade: object = _UNSET,
 ) -> VersionManifest:
     folder = tmp_path / "versions" / version_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -103,6 +105,10 @@ def _synthetic_manifest(
         })
     if text_hook is not _UNSET:
         snapshots["text_hook"] = text_hook
+    if music is not _UNSET:
+        snapshots["music"] = music
+    if grade is not _UNSET:
+        snapshots["grade"] = grade
     media = {
         "file": "media.mp4",
         "source": source,
@@ -1722,3 +1728,207 @@ def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
     assert [item["kind"] for item in ordered] == ["element", "text_hook", "style"]
     assert ordered[1]["text"].startswith('Changed the text hook from "Short" to "word ')
     assert ordered[1]["text"].endswith('…"')
+
+
+def test_music_and_grade_changes_between_finals_and_note_linking(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from test_feedback_versions import _render_media
+
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    root = feedback_project
+    music_dir = root / "music"
+    music_dir.mkdir(exist_ok=True)
+    track_a = music_dir / "track-a.wav"
+    track_b = music_dir / "track-b.wav"
+    track_a.write_bytes(b"track a v1")
+    track_b.write_bytes(b"track b v1")
+
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    project_data["music"] = {"mode": "file", "file": "music/track-a.wav"}
+    project_data["grade"] = {"look": "film", "strength": 0.4}
+    _json(root / "project.json", project_data)
+
+    final = root / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 120, label="final v1")
+    v1 = save_version(root, media=final, now=lambda: NOW)
+
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW + timedelta(minutes=1))
+    video = version_video([str(root)], store, lambda _: [])
+    facts = video.media.facts(v1.media["sha256"])
+    comment = store.add_comment(v1.media["sha256"], facts, {
+        "kind": "fix",
+        "target": "video",
+        "text": "Try warmer music and grade",
+        "start_frame": 3,
+    })
+    round_ = store.start_round(video.series.id, 1, [comment])
+    send_round(
+        store, video.series, video.series.versions[0], round_.id,
+        now=NOW + timedelta(minutes=1),
+    )
+
+    # v2: differs from v1 only by switching to a different music file.
+    project_data["music"] = {"mode": "file", "file": "music/track-b.wav"}
+    _json(root / "project.json", project_data)
+    _render_media(final, 120, label="final v2")
+    v2 = save_version(root, media=final, now=lambda: NOW + timedelta(minutes=5))
+
+    expected_music_b = {
+        "kind": "music",
+        "text": 'Changed the music to "track-b"',
+        "words": [],
+        "element": None,
+        "section": None,
+    }
+    assert v2.changes == [expected_music_b]
+    assert diff_versions(v1, v2) == [expected_music_b]
+    v2_report = version_changes(root, to_version="v2", store=store)
+    assert v2_report["changes"] == [{
+        **expected_music_b,
+        "notes": [{"version": "v1", "id": "c1", "text": "Try warmer music and grade"}],
+    }]
+
+    # v3: differs from v2 only by replacing the music file bytes at the same path.
+    track_b.write_bytes(b"track b replaced bytes")
+    _render_media(final, 120, label="final v3")
+    v3 = save_version(root, media=final, now=lambda: NOW + timedelta(minutes=10))
+    assert v3.changes == [expected_music_b]
+    assert diff_versions(v2, v3) == [expected_music_b]
+
+    # v4: differs from v3 only by changing project.grade.
+    project_data["grade"] = {"look": "film", "strength": 0.8}
+    _json(root / "project.json", project_data)
+    _render_media(final, 120, label="final v4")
+    v4 = save_version(root, media=final, now=lambda: NOW + timedelta(minutes=15))
+
+    expected_grade = {
+        "kind": "grade",
+        "text": "Changed the colour grade",
+        "words": [],
+        "element": None,
+        "section": None,
+    }
+    assert v4.changes == [expected_grade]
+    assert diff_versions(v3, v4) == [expected_grade]
+
+    # Ranged v1 -> v4 links the whole-video note to both music and grade changes.
+    ranged = version_changes(root, from_version="v1", to_version="v4", store=store)
+    expected_note = [{"version": "v1", "id": "c1", "text": "Try warmer music and grade"}]
+    assert ranged["changes"] == [
+        {**expected_music_b, "notes": expected_note},
+        {**expected_grade, "notes": expected_note},
+    ]
+
+    # Older manifest without music/grade next to a new one reports neither and raises nothing.
+    v1_doc = json.loads((v1.path / "manifest.json").read_text(encoding="utf-8"))
+    del v1_doc["snapshots"]["music"]
+    del v1_doc["snapshots"]["grade"]
+    _json(v1.path / "manifest.json", v1_doc)
+    assert diff_versions(load_version(root, "v1"), load_version(root, "v4")) == []
+    assert version_changes(root, from_version="v1", to_version="v4", store=store)["changes"] == []
+
+
+def test_render_setting_diff_variants_and_ordering(tmp_path: Path) -> None:
+    track_a = {
+        "mode": "file", "file": "music/intro-bed.mp3", "description": None, "sha256": "a" * 64,
+    }
+    mode_none = {"mode": "none", "file": "music/intro-bed.mp3", "description": None, "sha256": None}
+    auto_empty = {"mode": "auto", "file": None, "description": "ignored", "sha256": None}
+    el_desc = {"mode": "elevenlabs", "file": None, "description": "warm lo-fi", "sha256": None}
+    el_bare = {"mode": "elevenlabs", "file": None, "description": None, "sha256": None}
+
+    v1 = _synthetic_manifest(tmp_path, "v1", music=track_a, grade={"look": "film"})
+    v2 = _synthetic_manifest(tmp_path, "v2", music=mode_none, grade={"look": "film"})
+    v3 = _synthetic_manifest(tmp_path, "v3", music=auto_empty, grade={"look": "film"})
+    v4 = _synthetic_manifest(tmp_path, "v4", music=el_desc, grade={"look": "film"})
+    v5 = _synthetic_manifest(tmp_path, "v5", music=el_bare, grade=None)
+    legacy = _synthetic_manifest(tmp_path, "v6")
+
+    assert diff_versions(v1, v2) == [{
+        "kind": "music", "text": "Removed the music", "words": [], "element": None, "section": None,
+    }]
+    assert diff_versions(v1, v3) == [{
+        "kind": "music", "text": "Removed the music", "words": [], "element": None, "section": None,
+    }]
+    assert diff_versions(v1, v4) == [{
+        "kind": "music",
+        "text": 'Changed the music to "warm lo-fi"',
+        "words": [],
+        "element": None,
+        "section": None,
+    }]
+    assert diff_versions(v4, v5) == [
+        {
+            "kind": "music",
+            "text": "Changed the music",
+            "words": [],
+            "element": None,
+            "section": None,
+        },
+        {
+            "kind": "grade",
+            "text": "Changed the colour grade",
+            "words": [],
+            "element": None,
+            "section": None,
+        },
+    ]
+    assert diff_versions(legacy, v1) == []
+    assert diff_versions(v1, legacy) == []
+
+    # Ordering: right after style changes and before taste changes.
+    before = _synthetic_manifest(
+        tmp_path, "v7",
+        style={"captions": {"size_px": 64}},
+        music=track_a,
+        grade=None,
+        taste={"revision": 1, "sha256": "a" * 64, "applied": ["r-000000000001"]},
+    )
+    after = _synthetic_manifest(
+        tmp_path, "v8",
+        style={"captions": {"size_px": 72}},
+        music=el_desc,
+        grade={"look": "film"},
+        taste={"revision": 2, "sha256": "b" * 64, "applied": ["r-000000000002"]},
+    )
+    assert [item["kind"] for item in diff_versions(before, after)] == [
+        "style", "music", "grade", "taste",
+    ]
+
+
+def test_music_diff_compares_effective_playback(tmp_path: Path) -> None:
+    auto_no_file_a = _synthetic_manifest(
+        tmp_path, "v1",
+        music={"mode": "auto", "file": None, "description": "upbeat", "sha256": None},
+    )
+    auto_no_file_b = _synthetic_manifest(
+        tmp_path, "v2",
+        music={"mode": "auto", "file": None, "description": "chill", "sha256": None},
+    )
+    auto_with_file = _synthetic_manifest(
+        tmp_path, "v3",
+        music={
+            "mode": "auto", "file": "music/intro-bed.mp3", "description": "old", "sha256": "a" * 64,
+        },
+    )
+    file_same_track = _synthetic_manifest(
+        tmp_path, "v4",
+        music={
+            "mode": "file", "file": "music/intro-bed.mp3", "description": "new", "sha256": "a" * 64,
+        },
+    )
+
+    assert diff_versions(auto_no_file_a, auto_no_file_b) == []
+    assert diff_versions(auto_with_file, file_same_track) == []
+    assert diff_versions(auto_no_file_a, file_same_track) == [{
+        "kind": "music",
+        "text": 'Changed the music to "intro-bed"',
+        "words": [],
+        "element": None,
+        "section": None,
+    }]

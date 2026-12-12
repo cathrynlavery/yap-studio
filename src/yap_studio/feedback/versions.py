@@ -301,6 +301,25 @@ def _text_hook_snapshot(data: object) -> dict:
     return copy.deepcopy(data)
 
 
+def _music_snapshot(data: object) -> dict:
+    data = _fields(data, {"mode", "file", "description", "sha256"})
+    if not _string(data["mode"]):
+        raise ValueError("music mode must be a nonempty string")
+    if data["file"] is not None and not isinstance(data["file"], str):
+        raise ValueError("music file must be a string or null")
+    if data["description"] is not None and not isinstance(data["description"], str):
+        raise ValueError("music description must be a string or null")
+    if data["sha256"] is not None and not _digest(data["sha256"]):
+        raise ValueError("music sha256 must be a SHA256 digest or null")
+    return copy.deepcopy(data)
+
+
+def _grade_snapshot(data: object) -> dict | None:
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("grade snapshot must be an object or null")
+    return copy.deepcopy(data)
+
+
 def _render_taste_pin(taste: Mapping[str, Any], source_hash: str) -> dict:
     try:
         if not isinstance(taste, Mapping):
@@ -385,7 +404,9 @@ def _manifest(path: Path) -> VersionManifest:
             "style", "taste"
         }
         # Earlier versions have no delivery evidence or saved check report.
-        for optional in ("voice_envelope", "verify", "caption_layout", "brief", "text_hook"):
+        for optional in (
+            "voice_envelope", "verify", "caption_layout", "brief", "text_hook", "music", "grade",
+        ):
             if isinstance(data["snapshots"], dict) and optional in data["snapshots"]:
                 snapshot_keys.add(optional)
         snapshots = _fields(data["snapshots"], snapshot_keys)
@@ -399,6 +420,10 @@ def _manifest(path: Path) -> VersionManifest:
             _snapshot(snapshots["brief"], "brief.json")
         if snapshots.get("text_hook") is not None:
             _text_hook_snapshot(snapshots["text_hook"])
+        if "music" in snapshots:
+            _music_snapshot(snapshots["music"])
+        if "grade" in snapshots:
+            _grade_snapshot(snapshots["grade"])
         for key, name in (("edit", "edit.json"), ("spans", "spans.json"),
                           ("cut_words", "cut-words.json"), ("cut_pieces", "cut-pieces.json")):
             _snapshot(snapshots[key], name)
@@ -748,6 +773,19 @@ def save_version(
                     }
                 else:
                     snapshots["text_hook"] = None
+                music_file = project.music.get("file")
+                music_path = root / music_file if music_file else None
+                snapshots["music"] = {
+                    "mode": project.music["mode"],
+                    "file": music_file,
+                    "description": project.music.get("description"),
+                    "sha256": (
+                        sha256_file(music_path)
+                        if music_path is not None and music_path.is_file()
+                        else None
+                    ),
+                }
+                snapshots["grade"] = copy.deepcopy(project.grade)
             if envelope is not None:
                 envelope_path = temporary / "voice-envelope.json"
                 envelope_path.write_text(json.dumps(envelope) + "\n", encoding="utf-8")
