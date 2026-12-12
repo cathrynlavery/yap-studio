@@ -184,6 +184,26 @@ and other graphics do not invalidate captions, and caption-style changes do not
 invalidate titles. Standalone `captions CLIP --style STYLE --out OUT.mp4` keeps its
 existing behavior, including optional `--title` and `--srt`.
 
+## Free disk space and archive
+
+`yap-studio disk [DIR ...]` reports space used by each project and by shared caches. Each project
+is split into decisions, rebuildable outputs, saved versions and finals, and raw takes. Omit `DIR`
+to inspect shared caches on their own.
+
+`yap-studio disk DIR --clean` lists the rebuildable files it would remove: cut, music, captions
+and graphics outputs, plus `pilot/`, `stills/` and `.yap/work/`. Add `--yes` to delete them.
+Cleaning refuses to run while a stage or background run is active. It never removes takes,
+decisions, `.yap/cache/`, saved versions, finals, files referenced by a saved review or decision,
+or shared caches. Stage receipts stay in place, so `yap-studio status DIR` marks cleaned stages
+stale and `yap-studio run DIR` rebuilds them.
+
+`yap-studio archive DIR [--to DIR] [--with-final]` packs a project's decisions, version records
+and take hashes into `<name>-archive.zip` in the project's parent folder (or `--to`). Raw takes
+stay outside the zip; `--with-final` includes the approved final video and refuses when no
+version is approved. `yap-studio restore ARCHIVE DIR` unpacks into a new or empty folder after
+checking that every take still matches its saved size and SHA-256 hash. If a take is missing or
+changed, restore refuses before writing anything; otherwise run `yap-studio run DIR` to rebuild.
+
 ## Timeline elements
 
 Timeline element kinds include `title`, `chapter`, `graphic`, `insert`, `overlay`,

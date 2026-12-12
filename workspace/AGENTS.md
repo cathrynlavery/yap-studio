@@ -357,3 +357,14 @@ at `{"time": 0}` and ending at the full cut duration, including the end hold. Ad
 documented `yap-studio timeline add FRAGMENT DIR --lane agent` command (see
 [Timeline elements](https://github.com/cathrynlavery/yap-studio/blob/main/docs/editing.md#timeline-elements)). This hides captions for the whole video without changing
 the style format.
+
+## When the disk is full
+
+Run `yap-studio disk projects/*/` first and show the creator the sizes. To free space in a
+project, run `yap-studio disk DIR --clean` to preview the rebuildable files it would remove.
+Ask the creator before running `yap-studio disk DIR --clean --yes`. Cleaned stages rebuild
+automatically on the next `yap-studio run DIR`. For a finished project with an approved
+version, offer `yap-studio archive DIR --with-final` to save its decisions and final video
+into a zip file. The zip lists the raw takes by path and hash but does not hold them, so keep
+the takes in `inbox/`. `yap-studio restore ARCHIVE DIR` brings the project back and refuses if
+a take changed. Never delete raw takes, saved versions or shared caches by hand.

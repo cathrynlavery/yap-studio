@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
+from yap_studio.disk import archive, disk, restore
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
 from yap_studio.verify import verify
@@ -91,7 +92,15 @@ async def _call_tool(arguments: dict):
 
 def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     listed = asyncio.run(_list_tools())
-    expected_tools = ["verify", "brief_show", "brief_set", "brief_approve"]
+    expected_tools = [
+        "verify",
+        "brief_show",
+        "brief_set",
+        "brief_approve",
+        "disk",
+        "archive",
+        "restore",
+    ]
     assert [tool.name for tool in listed.tools] == expected_tools
     assert REGISTRY["verify"].fn is verify
     tools = {tool.name: tool for tool in listed.tools}
@@ -106,6 +115,17 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     assert loudness["enum"] == ["check", "note"]
     assert loudness["default"] == "check"
     assert "intermediate render" in loudness["description"]
+    for tool, name, fn in (
+        (tools["disk"], "disk", disk),
+        (tools["archive"], "archive", archive),
+        (tools["restore"], "restore", restore),
+    ):
+        tool_mcp_names = set(tool.inputSchema["properties"])
+        tool_registry_names = {param.name for param in REGISTRY[name].params()}
+        tool_signature_names = (
+            set(inspect.signature(fn).parameters) - REGISTRY[name].excluded_params
+        )
+        assert tool_mcp_names == tool_registry_names == tool_signature_names
 
 
 @pytest.mark.parametrize("loudness", ["check", "note"])
@@ -287,6 +307,9 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
             "brief_show",
             "brief_set",
             "brief_approve",
+            "disk",
+            "archive",
+            "restore",
         ]
 
         process.stdin.close()

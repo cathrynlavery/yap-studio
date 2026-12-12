@@ -62,6 +62,9 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `templates list`, `show`, `preview` | Inspect and preview card templates. |
 | `faces detect`, `check` | Measure faces and check video clearance. |
 | `matte make`, `composite`, `check` | Make a person matte for an upright video. |
+| `disk [DIR ...] [--clean] [--yes] [--json]` | Report project and shared-cache disk usage; `--clean` previews removing rebuildable outputs and `--clean --yes` deletes them. |
+| `archive DIR [--to DIR] [--with-final] [--json]` | Pack a project's decisions, version records and take hashes into `<name>-archive.zip`; `--with-final` includes the approved final. |
+| `restore ARCHIVE DIR [--json]` | Unpack an archive into a new or empty folder after verifying every take's size and SHA-256 hash. |
 | `doctor` | Check runtime dependencies and quietly show newer releases, checking GitHub at most once every 24 hours. See [install.md](install.md) and [release notices](feedback.md#release-notices). |
 | `update-notice on\|off` | Enable or disable release notices in Home and doctor. `YAP_STUDIO_NO_UPDATE_NOTICE=1` also turns them off. |
 | `auto-covers on\|off` | Turn automatic cover options after each finished video on or off. `YAP_STUDIO_NO_AUTO_COVERS=1` also turns them off. |
