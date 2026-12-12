@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,7 +57,12 @@ def _build_brief_server(
              "kind": "filler", "status": "applied"},
         ] if version == 1 else []})
         receipt_path = root / "cut" / "receipt.json"
+        cut_brief = root / "cut" / "brief.json"
+        shutil.copyfile(root / "plans" / "brief.json", cut_brief)
         data = json.loads(receipt_path.read_text())
+        data["outputs"] = [
+            item for item in data["outputs"] if item["path"] != "cut/brief.json"
+        ] + [{"path": "cut/brief.json", "sha256": receipt.sha256_file(cut_brief)}]
         data["inputs"]["words:t1"] = receipt.sha256_file(words_path)
         data["plan"]["pieces"][1].update(
             segment_id="s1" if version == 1 else "s2",

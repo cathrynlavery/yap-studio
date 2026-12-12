@@ -17,6 +17,7 @@ from typing import Any, cast
 import numpy as np
 
 from yap_studio import audio, ffmpeg, paths, receipt
+from yap_studio.brief import load_brief
 from yap_studio.canvas import canvas, require_supported, unsupported
 from yap_studio.checks.platform import load_presets
 from yap_studio.edl.model import EditList, Source
@@ -1462,6 +1463,16 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                 staged_report = work / "verify.json"
                 _write_json(staged_report, _portable_report(report, root))
                 run.replace_output(root / "cut/verify.json", staged_report)
+                brief_warning: str | None = None
+                try:
+                    brief = load_brief(root)
+                except ProjectFileError:
+                    brief = None
+                    brief_warning = "plans/brief.json is not valid, so this cut records no brief"
+                if brief is not None:
+                    staged_brief = work / "brief.json"
+                    _write_json(staged_brief, brief.to_dict())
+                    run.replace_output(root / "cut/brief.json", staged_brief)
                 verified = str(report["status"]).lower() != "fail" and all(
                     assertion["pass"] for assertion in assertions
                 )
@@ -1498,6 +1509,8 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                     for item in report.get("findings", [])
                     if item.get("severity") == "warn"
                 )
+                if brief_warning is not None:
+                    warnings.append(brief_warning)
                 return {
                     **plan.to_dict(),
                     "status": outcome,

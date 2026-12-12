@@ -179,10 +179,11 @@ def verify_cut(project_dir: Path, receipt: dict | None) -> dict[str, str]:
     )
     if (root / "cut" / "voice.wav").exists() or recorded_voice:
         filenames.append("cut/voice.wav")
-    if isinstance(outputs, list) and any(
-        isinstance(item, dict) and item.get("path") == "cut/verify.json" for item in outputs
-    ):
-        filenames.append("cut/verify.json")
+    for optional in ("cut/verify.json", "cut/brief.json"):
+        if isinstance(outputs, list) and any(
+            isinstance(item, dict) and item.get("path") == optional for item in outputs
+        ):
+            filenames.append(optional)
     for filename in filenames:
         hashes = [item.get("sha256") for item in outputs
                   if isinstance(item, dict) and item.get("path") == filename
@@ -657,24 +658,23 @@ def save_version(
             }
             if (root / "cut" / "verify.json").is_file():
                 snapshots["verify"] = snapshot(root / "cut" / "verify.json", "verify.json")
-            brief_path = root / "plans" / "brief.json"
-            if brief_path.is_file():
-                snapshots["brief"] = snapshot(brief_path, "brief.json")
+            if "cut/brief.json" in verified:
+                snapshots["brief"] = snapshot(root / "cut" / "brief.json", "brief.json")
                 try:
                     parse_document(
                         "brief",
                         cast(dict, _read_json(temporary / "brief.json")),
-                        filename="plans/brief.json",
+                        filename="cut/brief.json",
                     )
                 except YapError as exc:
                     detail = (
-                        f"plans/brief.json: {exc.reason}"
+                        f"cut/brief.json: {exc.reason}"
                         if isinstance(exc, InputError)
                         else str(exc)
                     )
                     raise VersionError(
                         f"Cannot save brief snapshot: {detail}.",
-                        suggested_action="Fix plans/brief.json, then save the version.",
+                        suggested_action="Run yap-studio cut again, then save the version.",
                     ) from exc
             layout_path = source.with_suffix(".layout.json")
             if not is_cut and layout_path.is_file():

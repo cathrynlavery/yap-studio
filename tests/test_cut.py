@@ -2360,3 +2360,45 @@ def test_edit_check_unpunctuated_repeats_use_word_ends_and_segment_edges(
     assert sum(warning.startswith("Repeated:") for warning in checked["warnings"]) == expected
     if expected:
         assert checked["repeats"][0]["shared"] == "amber lanterns glow brightly tonight"
+
+
+def test_cut_records_brief_output_when_present_and_warns_when_invalid(
+    tmp_path: Path, calibration: Path,
+) -> None:
+    from yap_studio.brief import approve_brief, update_brief
+
+    root = make_project(tmp_path / "project", [calibration])
+    write_edit(root, [time_segment("s1", "t1", 0.3, 2.7)])
+
+    first = cut(root)
+    assert first["status"] == "verified", first
+    first_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    assert not any(item["path"] == "cut/brief.json" for item in first_receipt["outputs"])
+    assert not (root / "cut/brief.json").exists()
+
+    update_brief(root, {
+        "point": "One clear point",
+        "audience": "Solo creators",
+        "hook": "Start strong",
+        "ask": "Try it today",
+        "platforms": ["youtube"],
+        "length_s": 30,
+    })
+    approve_brief(root)
+    assert cut(root)["noop"] is True
+
+    second = cut(root, force=True)
+    assert second["status"] == "verified", second
+    second_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    recorded = [item for item in second_receipt["outputs"] if item["path"] == "cut/brief.json"]
+    assert len(recorded) == 1
+    brief_copy = root / "cut/brief.json"
+    assert recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes())["revision"] == 1
+
+    (root / "plans/brief.json").write_text("{not valid json", encoding="utf-8")
+    third = cut(root, force=True)
+    assert third["status"] == "verified", third
+    assert "plans/brief.json is not valid, so this cut records no brief" in third["warnings"]
+    third_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    assert not any(item["path"] == "cut/brief.json" for item in third_receipt["outputs"])
