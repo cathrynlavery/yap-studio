@@ -839,7 +839,7 @@ class ReviewServer:
                     return ()
                 if parts is not None and parts.feed:
                     return parts.feed
-                if parts is None and cover_mockups(cover):
+                if cover_mockups(cover):
                     return ()
                 return tuple(feed_library.pick(self._selected.sha256))
 

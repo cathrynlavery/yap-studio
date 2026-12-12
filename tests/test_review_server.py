@@ -3904,6 +3904,23 @@ def test_discover_library_for_parts_without_feed_and_own_feed_wins(
     _assert_no_library_leaks(server)
 
 
+def test_discover_library_yields_to_own_mockups_for_parts_without_feed(
+    parts_cover_server: ReviewServer, tmp_path: Path,
+) -> None:
+    server = parts_cover_server
+    _populate_discover_library(tmp_path, count=5)
+    parts_file = server.media.path.with_suffix(".parts.json")
+    data = json.loads(parts_file.read_text(encoding="utf-8"))
+    data["feed"] = []
+    parts_file.write_text(json.dumps(data), encoding="utf-8")
+    (server.media.path.parent / "option-feed-1.png").write_bytes(server.media.path.read_bytes())
+
+    status, _, payload = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    assert json.loads(payload)["cover"]["parts"]["feed"] == []
+    assert _in_process_request(server, "GET", "/api/cover-feed?i=0")[0] == 404
+
+
 def test_discover_library_for_flat_cover_and_own_mockups_win(
     cover_server: ReviewServer, tmp_path: Path,
 ) -> None:
