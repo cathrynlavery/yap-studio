@@ -282,12 +282,20 @@ def _record_version(project_dir: Path, manifest: VersionManifest) -> dict:
 def record_version_usage(project_dir: Path, manifest: VersionManifest) -> dict | None:
     """Record a saved version's sources in the media catalog; never raises."""
     try:
-        return _record_version(project_dir, manifest)
+        result = _record_version(project_dir, manifest)
     except Exception as exc:
         logging.getLogger("yap_studio").warning(
             "footage library not updated for %s %s: %s", manifest.project, manifest.id, exc,
         )
         return None
+    missing = result["missing"]
+    if missing:
+        logging.getLogger("yap_studio").warning(
+            "footage library: %d source(s) for %s %s could not be recorded "
+            "(file not found or not readable as media)",
+            len(missing), manifest.project, manifest.id,
+        )
+    return result
 
 
 def _parse_date(value: str | None, param: str) -> str | None:

@@ -391,6 +391,52 @@ def test_save_succeeds_and_logs_one_warning_when_catalog_is_unreadable(
     assert "footage library not updated for sample-video v1:" in warnings[0].getMessage()
 
 
+def test_save_succeeds_and_warns_when_source_is_missing(
+    tmp_path: Path, sample_take: Path, sample_broll: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    root, _, take_sha = _make_project(tmp_path, sample_take)
+    layers_path = _write_broll(
+        root,
+        [{
+            "id": "insert-missing",
+            "kind": "insert",
+            "media": {"path": str(tmp_path / "nope.mp4"), "sha256": "c" * 64},
+        }],
+        [{"id": "insert-missing", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
+    )
+
+    with caplog.at_level(logging.WARNING, logger="yap_studio"):
+        manifest = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
+
+    assert load_versions(root) == (manifest,)
+    items = {item["sha256"]: item for item in list_items()}
+    assert set(items) == {take_sha}
+    assert items[take_sha]["used"][0]["version"] == "v1"
+    warnings = [record for record in caplog.records if record.name == "yap_studio"]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert (
+        "footage library: 1 source(s) for sample-video v1 could not be recorded"
+        in warnings[0].getMessage()
+    )
+
+    caplog.clear()
+    broll_path = Path(shutil.copyfile(sample_broll, tmp_path / "present.mp4"))
+    layers_v2 = _write_broll(
+        root,
+        [{
+            "id": "insert-present",
+            "kind": "insert",
+            "media": {"path": str(broll_path), "sha256": sha256_file(broll_path)},
+        }],
+        [{"id": "insert-present", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
+    )
+    with caplog.at_level(logging.WARNING, logger="yap_studio"):
+        _save_render(root, label="v2", layers=layers_v2, now=lambda: NOW)
+
+    assert [record for record in caplog.records if record.name == "yap_studio"] == []
+
+
 def test_no_sources_does_not_create_catalog_file(
     tmp_path: Path, sample_take: Path,
 ) -> None:
