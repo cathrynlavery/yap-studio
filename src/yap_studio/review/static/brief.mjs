@@ -42,6 +42,17 @@ export function briefVersionLine(brief) {
   return null;
 }
 
+export function briefChecksLine(checks) {
+  if (!checks || typeof checks !== 'object' || Array.isArray(checks)) return null;
+  if (typeof checks.total !== 'number' || !Number.isFinite(checks.total) || checks.total <= 0) {
+    return null;
+  }
+  const missing = Array.isArray(checks.missing) ? checks.missing : [];
+  if (!missing.length) return `Brief: all ${checks.total} met.`;
+  const met = typeof checks.met === 'number' && Number.isFinite(checks.met) ? checks.met : 0;
+  return `Brief: ${met} of ${checks.total} met. Missing: ${missing.join(', ')}.`;
+}
+
 export function renderBrief(panel, brief, seriesId, storage = defaultStorage()) {
   if (!brief) {
     panel.hidden = true;
@@ -61,6 +72,13 @@ export function renderBrief(panel, brief, seriesId, storage = defaultStorage()) 
     node('span', brief.point || 'No point yet', 'brief-point'),
   );
   if (!brief.approved) summary.append(node('span', 'Not approved', 'brief-tag'));
+  const checksLine = briefChecksLine(brief.checks);
+  if (checksLine) {
+    const hasMissing = Array.isArray(brief.checks?.missing) && brief.checks.missing.length > 0;
+    summary.append(
+      node('span', checksLine, hasMissing ? 'brief-checks brief-checks-missed' : 'brief-checks'),
+    );
+  }
 
   const children = [summary];
   const rows = briefRows(brief);

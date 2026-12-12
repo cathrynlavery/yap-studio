@@ -44,19 +44,22 @@
   padding: 10px; border: 1px solid var(--line-2); border-radius: 9px; font-size: 16px; resize: vertical; }
 .brief-panel { margin-bottom: 18px; border: 1px solid var(--line); border-radius: 12px;
   background: var(--surface); min-width: 0; }
-.brief-panel > summary { display: flex; align-items: center; gap: 8px; min-width: 0;
-  min-height: 44px; padding: 10px 14px; cursor: pointer; list-style: none; }
+.brief-panel > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  min-width: 0; min-height: 44px; padding: 10px 14px; cursor: pointer; list-style: none; }
 .brief-panel > summary::-webkit-details-marker { display: none; }
 .brief-panel > summary::before { content: ""; flex: none; width: 7px; height: 7px;
   border: solid var(--ink-2); border-width: 0 1.5px 1.5px 0;
   transform: rotate(-45deg); transition: transform .15s; }
 .brief-panel[open] > summary::before { transform: rotate(45deg); }
 .brief-label { flex: none; font-weight: 600; color: var(--ink-2); font-size: 0.9rem; }
-.brief-point { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+.brief-point { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   white-space: nowrap; color: var(--ink); }
 .brief-tag { flex: none; padding: 2px 8px; border: 1px solid var(--turn-line); border-radius: 999px;
   background: var(--turn-bg); color: var(--turn-ink); font-size: 0.78rem; font-weight: 600;
   white-space: nowrap; }
+.brief-checks { flex: 1 1 100%; min-width: 0; padding-left: 15px; color: var(--muted);
+  font-size: 0.84rem; overflow-wrap: anywhere; }
+.brief-checks-missed { color: var(--turn-ink); }
 .brief-rows { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px;
   margin: 0; padding: 10px 14px 12px; border-top: 1px solid var(--line); }
 .brief-rows dt { color: var(--muted); font-size: 0.86rem; font-weight: 600; }
