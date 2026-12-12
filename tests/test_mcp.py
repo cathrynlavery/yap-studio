@@ -24,6 +24,7 @@ from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
 from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
+from yap_studio.feedback.release import version_mix, version_rollback
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
 from yap_studio.verify import verify
@@ -103,6 +104,8 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
         "restore",
         "version_changes",
         "discover",
+        "version_rollback",
+        "version_mix",
         "media_used",
         "media_unused",
         "media_where",
@@ -128,6 +131,8 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
         (tools["disk"], "disk", disk),
         (tools["archive"], "archive", archive),
         (tools["restore"], "restore", restore),
+        (tools["version_rollback"], "version_rollback", version_rollback),
+        (tools["version_mix"], "version_mix", version_mix),
     ):
         tool_mcp_names = set(tool.inputSchema["properties"])
         tool_registry_names = {param.name for param in REGISTRY[name].params()}

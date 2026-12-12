@@ -13,6 +13,7 @@ from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
+from yap_studio.feedback.release import version_mix, version_rollback
 from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 from yap_studio.verify import verify
 
@@ -197,6 +198,8 @@ _ARCHIVE_DOC = inspect.getdoc(archive) or ""
 _RESTORE_DOC = inspect.getdoc(restore) or ""
 _CHANGES_DOC = inspect.getdoc(changes_report) or ""
 _DISCOVER_DOC = inspect.getdoc(discover) or ""
+_VERSION_ROLLBACK_DOC = inspect.getdoc(version_rollback) or ""
+_VERSION_MIX_DOC = inspect.getdoc(version_mix) or ""
 _MEDIA_USED_DOC = inspect.getdoc(media_used) or ""
 _MEDIA_UNUSED_DOC = inspect.getdoc(media_unused) or ""
 _MEDIA_WHERE_DOC = inspect.getdoc(media_where) or ""
@@ -276,6 +279,26 @@ REGISTRY: dict[str, Op] = {
         side_effects=(
             "Reads the Discover library and writes tile sidecars for new images. "
             "Copies or deletes library files for add and remove."
+        ),
+    ),
+    "version_rollback": Op(
+        "version_rollback",
+        version_rollback,
+        summary=_VERSION_ROLLBACK_DOC.splitlines()[0],
+        side_effects=(
+            "Writes edit.json, removals.json, timeline lanes, project.json, the style file and "
+            "plans/text-hook.json from the version's snapshots, and the current-version pointer. "
+            "Renders nothing."
+        ),
+    ),
+    "version_mix": Op(
+        "version_mix",
+        version_mix,
+        summary=_VERSION_MIX_DOC.splitlines()[0],
+        side_effects=(
+            "Writes edit.json, removals.json, timeline lanes, project.json, the style file, "
+            "plans/text-hook.json and versions/mix.json from the chosen versions' snapshots; "
+            "never writes the current-version pointer. Renders nothing; run yap-studio run next."
         ),
     ),
     "media_used": Op(

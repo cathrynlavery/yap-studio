@@ -357,6 +357,16 @@ After a video is finished and approved (horizontal or a long vertical one), offe
 vertical shorts and follow "Shorts from a finished video" in
 `.claude/skills/edit-video/SKILL.md`.
 
+## Going back or mixing versions
+
+When the creator says "go back to v2", run `yap-studio versions rollback DIR v2`, then
+`yap-studio run DIR`. When they say "use v2's cut with v4's captions", run
+`yap-studio versions mix DIR --cut v2 --captions v4`, then `yap-studio run DIR`. The parts are
+`--cut`, `--captions`, `--graphics`, `--style`, `--text-hook`, `--music` and `--grade`; any part
+left out stays as it is now. If mix refuses because graphics sit on words the chosen cut
+removed, tell the creator which ones and ask before passing `--allow-dropped`. Tell them about
+any "Not restored" line it prints.
+
 ## Caption gaps
 
 After the cut, save a timeline fragment with one `caption_gap` on the `agent` lane, starting

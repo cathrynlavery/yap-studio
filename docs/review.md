@@ -216,6 +216,28 @@ building a chain from version 1 onward. Each change links to the note that asked
 (tapping a note opens it beside the current version) or says "no note". Run
 `yap-studio versions changes DIR` to print the same list in the terminal.
 
+To go back to an earlier version, press Roll back under the version picker or run
+`yap-studio versions rollback DIR vK`. It restores that version's cut, graphics, style,
+captions, text hook, music and grade. The brief stays as it is now. A version saved before
+a setting was recorded leaves that setting as it is and says so. Run `yap-studio run DIR`
+to render it again.
+
+To mix parts of two versions, name the version for each part you want from it, for example
+version 2's cut with version 4's captions:
+
+```console
+yap-studio versions mix my-video --cut v2 --captions v4
+yap-studio run my-video
+```
+
+The parts are `--cut` (the words and cuts), `--captions` (the caption look from the style),
+`--graphics` (cards, B-roll, zooms and sounds), `--style`, `--text-hook`, `--music` and
+`--grade`. A part you leave out stays as the project has it now. Mix renders nothing; `run`
+renders the new version, and its What changed list starts with a line such as
+"Mixed: cut from v2, captions from v4". When graphics are anchored to words the chosen cut
+removed, mix refuses and names them; `--allow-dropped` leaves those graphics out. Captions
+mix only between versions that saved a style file.
+
 ```console
 yap-studio review --versions first.mp4 second.mp4
 yap-studio versions save my-video --note "Ready for review"

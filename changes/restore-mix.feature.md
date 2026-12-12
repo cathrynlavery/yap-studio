@@ -1,0 +1,2 @@
+- Roll back now restores a version's graphics, style, captions, text hook, music and grade as well as its cut.
+- Mix parts of saved versions with `yap-studio versions mix`, for example one version's cut with another's captions; the next saved version says what it mixed.

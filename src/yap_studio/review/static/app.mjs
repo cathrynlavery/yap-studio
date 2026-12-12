@@ -23,7 +23,7 @@ import {
   versionBadges, reportStatusLabel, offlineState, approvalConfirmation,
   findingKindLabel, findingSourceLabel, findingEvidenceText, findingNoteBody, findingAdded,
   pictureRect, pinAt, pinPoint, pinText, pinBody, pinInSpan, pinShown, captionAt,
-  coverPinNumbers, fileDecisionText, allDecidedText, listTokenFrom, nextUndecided,
+  coverPinNumbers, fileDecisionText, allDecidedText, listTokenFrom, nextUndecided, showsNoNote,
 } from './timeline.mjs';
 
 const agentName = () => ({codex: 'Codex', cursor: 'Cursor'}[review?.agent] ?? 'Claude Code');
@@ -1298,7 +1298,7 @@ function renderVersionChain() {
             button.disabled = !thread;
             line.append(button);
           }
-        } else if (change.kind !== 'length') {
+        } else if (showsNoNote(change.kind)) {
           const tag = document.createElement('span');
           tag.className = 'no-note';
           tag.textContent = 'no note';

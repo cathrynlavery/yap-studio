@@ -43,7 +43,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `home [--workspace DIR] [--phone] [--detach] [--stop] [--json]` | Open Yap Studio home, the guided page for a workspace. See [home.md](home.md). |
 | `home wait [--workspace DIR] [--timeout SECONDS] [--json]` | Wait for the next button press, sent notes or approval on Yap Studio home. |
 | `home ack ID --state claimed\|done\|failed [--project DIR] [--message TEXT] [--json]` | Tell Yap Studio home what happened to a request. |
-| `versions save`, `list`, `changes`, `rollback`, `approve`, `current` | Save, list and compare immutable project versions. |
+| `versions save`, `list`, `changes`, `rollback`, `mix`, `approve`, `current` | Save, list and compare immutable project versions, go back to one, or mix parts of two. See [review.md](review.md#versions). |
 | `feedback build`, `apply`, `check`, `reply`, `replies`, `ask`, `answer` | Build feedback batches and check keeps. |
 | `outline build`, `status`, `send`, `review` | Review the story before rendering. |
 | `style` | Validate and manage video styles. See [styles.md](styles.md). |

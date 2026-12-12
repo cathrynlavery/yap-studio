@@ -40,12 +40,14 @@ from yap_studio.review.media import probe_media
 VERSION_SCHEMA = "yap-studio/version@1"
 LAYERS_SCHEMA = "yap-studio/layer-windows@1"
 _PIECES_SCHEMA = "yap-studio/version-pieces@1"
+_MIX_SCHEMA = "yap-studio/mix@1"
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _RULE_ID = re.compile(r"r-[0-9a-f]{12}\Z")
 _LAYER_KINDS = ("caption", "title", "chapter", "graphic", "insert", "overlay", "background",
                 "zoom", "caption_gap", "music_level")
 _TEXT_HOOK_KINDS = ("text_hook", "opening")
+_MIX_PARTS = ("cut", "captions", "graphics", "style", "text_hook", "music", "grade")
 
 
 class VersionError(YapError):
@@ -85,6 +87,7 @@ class VersionManifest:
     qa: dict | None
     snapshots: dict
     changes: list | None = None
+    mixed: dict | None = None
 
     @property
     def number(self) -> int:
@@ -111,6 +114,8 @@ class VersionManifest:
         }
         if self.changes is not None:
             data["changes"] = self.changes
+        if self.mixed is not None:
+            data["mixed"] = self.mixed
         return copy.deepcopy(data)
 
 
@@ -367,6 +372,35 @@ def _parse_changes(data: object) -> list:
     return copy.deepcopy(data)
 
 
+def _parse_mixed(data: object) -> dict[str, str]:
+    if not isinstance(data, dict) or not data:
+        raise ValueError("mixed must be a non-empty object")
+    for key, value in data.items():
+        if not isinstance(key, str) or key not in _MIX_PARTS:
+            raise ValueError(f"mixed contains unknown part: {key!r}")
+        if not isinstance(value, str) or _VERSION_ID.fullmatch(value) is None:
+            raise ValueError(f"mixed[{key!r}] must be a version id")
+    return {part: data[part] for part in _MIX_PARTS if part in data}
+
+
+def _read_mix(root: Path) -> dict[str, str] | None:
+    path = root / "versions" / "mix.json"
+    if not path.exists():
+        return None
+    try:
+        data = _fields(_read_json(path), {"schema", "parts"})
+        if data["schema"] != _MIX_SCHEMA:
+            raise ValueError(f"schema must be {_MIX_SCHEMA}")
+        return _parse_mixed(data["parts"])
+    except (InputError, TypeError, ValueError) as exc:
+        detail = exc.reason if isinstance(exc, InputError) else str(exc)
+        raise VersionError(
+            f"Cannot save mix record: versions/mix.json: {detail}.",
+            suggested_action="Run the mix again or delete versions/mix.json, "
+                             "then save the version.",
+        ) from exc
+
+
 def _manifest(path: Path) -> VersionManifest:
     filename = path / "manifest.json"
     data = _read_json(filename)
@@ -374,8 +408,9 @@ def _manifest(path: Path) -> VersionManifest:
         keys = {
             "schema", "project", "id", "parent", "created_at", "note", "media", "qa", "snapshots"
         }
-        if isinstance(data, dict) and "changes" in data:
-            keys.add("changes")
+        for optional in ("changes", "mixed"):
+            if isinstance(data, dict) and optional in data:
+                keys.add(optional)
         data = _fields(data, keys)
         if data["schema"] != VERSION_SCHEMA or not _string(data["project"]):
             raise ValueError("invalid schema or project name")
@@ -467,8 +502,9 @@ def _manifest(path: Path) -> VersionManifest:
             qa = _fields(data["qa"], {"file", "sha256", "status"})
             _snapshot({key: qa[key] for key in ("file", "sha256")}, "qa-report.json")
         changes = _parse_changes(data["changes"]) if "changes" in data else None
+        mixed = _parse_mixed(data["mixed"]) if "mixed" in data else None
         return VersionManifest(path.resolve(), data["project"], data["id"], data["parent"],
-                               stamp, data["note"], media, data["qa"], snapshots, changes)
+                               stamp, data["note"], media, data["qa"], snapshots, changes, mixed)
     except (TypeError, ValueError, ZeroDivisionError, OverflowError) as exc:
         raise InputError(str(filename), str(exc)) from exc
 
@@ -672,6 +708,7 @@ def save_version(
         if previous and previous[-1].media["sha256"] == source_hash:
             raise VersionError(f"Render unchanged since {previous[-1].id}.",
                                suggested_action="Make and render changes before saving a version.")
+        mixed = _read_mix(root)
         version_id = f"v{previous[-1].number + 1}" if previous else "v1"
         versions_dir = root / "versions"
         versions_dir.mkdir(exist_ok=True)
@@ -897,7 +934,7 @@ def save_version(
 
                 staged = VersionManifest(
                     temporary, project.name, version_id, parent_id,
-                    stamp, note, media_meta, qa, snapshots,
+                    stamp, note, media_meta, qa, snapshots, mixed=mixed,
                 )
                 try:
                     changes = diff_versions(previous[-1], staged)
@@ -905,7 +942,7 @@ def save_version(
                     changes = None
             manifest = VersionManifest(
                 destination, project.name, version_id, parent_id,
-                stamp, note, media_meta, qa, snapshots, changes,
+                stamp, note, media_meta, qa, snapshots, changes, mixed,
             )
             (temporary / "manifest.json").write_text(
                 json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
@@ -925,6 +962,7 @@ def save_version(
                     ) from exc
                 raise
             (versions_dir / "current.json").unlink(missing_ok=True)
+            (versions_dir / "mix.json").unlink(missing_ok=True)
             from yap_studio.media.usage import record_version_usage
 
             record_version_usage(root, manifest)

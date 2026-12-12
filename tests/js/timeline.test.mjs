@@ -16,6 +16,7 @@ import {
   spellingAvailable, spellingRequest, spellingText,
   requestText, editedRequest, removedKindName, visibleRemovedRanges, rangeRequested,
   findingKindLabel, findingSourceLabel, findingEvidenceText, findingNoteBody, findingAdded,
+  showsNoNote,
 } from '../../src/yap_studio/review/static/timeline.mjs';
 
 const fps = {num: 30000, den: 1001};
@@ -2211,4 +2212,11 @@ test('page lists open notes, hides done ones behind a toggle, and keeps them off
     'Done by editor: fixed in v12');
   assert.deepEqual(buttons(done[1]), ['Reopen']);
   assert.equal(element('markers').children.length, 2);
+});
+
+test('showsNoNote hides the no-note tag for length and mixed changes only', () => {
+  assert.equal(showsNoNote('mixed'), false);
+  assert.equal(showsNoNote('length'), false);
+  assert.equal(showsNoNote('pauses'), true);
+  assert.equal(showsNoNote('cut'), true);
 });
