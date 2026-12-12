@@ -51,6 +51,7 @@ its existing behaviour.
 - black or frozen picture
 - the shape, length, resolution and frame rate rules published by YouTube, Shorts, TikTok
   and Reels
+- the video's brief, when the project has one: length, platform, must-say lines, the ask and the hook
 
 ## Check a video
 
@@ -138,6 +139,27 @@ Each finding gives the time on the output, the problem and a fix.
 | `layers.hyperframes` | `hyperframes check` on a caption or graphics layer found text over a face, text outside the 9:16 safe areas, or audio the render would lose or play as silence. Yap Studio layers have no video or audio of their own, so this rarely fires today. | Fix the layer HyperFrames names, render it again, and assemble. |
 | `platform.chapters` | The edit has chapters, but the YouTube chapter list breaks a YouTube rule: the first chapter must start at 0:00, there must be at least three, and each must last at least 10 seconds. No list is offered. | Move, merge or add chapters until the list meets those rules, then render again. |
 | `taste.rules` | The finished picture breaks an approved taste rule applied to this render, or its receipt names a different style. Rules that could not be measured have a reason. | Render again with the approved style, or revoke the rule if it no longer holds. |
+
+## Brief checks
+
+When a render sits inside a project (`cut/`, `final/`, or `versions/vN/`) with `plans/brief.json`, `verify` checks it against the brief, approved or not. Saved versions use their own brief snapshot and kept words, and save the result as `brief-checks.json` for the review page. The checks are deterministic: they read `cut/cut-words.json` with no network and no speech engine.
+
+- `brief.length`: met within 10% of the target or 5 s, whichever is larger (warning when missed).
+- `brief.platform`: with no `--platform`, runs the presets for each known platform in the brief (YouTube, Shorts, TikTok, Reels) and lists unknown names; a `--platform` not in the brief adds a note.
+- `brief.must_say`: each line must appear in the kept words, ignoring case, punctuation and small speech-to-text slips (warning per missing line).
+- `brief.ask`: at least half of the ask's key words in the last 25% of the video or the last 15 s, whichever is longer (warning when missed).
+- `brief.hook`: at least half of the hook's key words in the first 5 s of kept words or in `plans/text-hook.json` (note when missed, since a hook can be visual).
+
+Brief findings are warnings or notes, never failures, so `cut` and `assemble` do not stop on them; `--strict` treats the warnings as failing. The text output adds a summary line such as `Brief (revision 2, approved): 4 of 5 met. Missing: must-say 'Review on your phone'`, and the JSON report includes a top-level `brief` section:
+
+```json
+"brief": {
+  "ran": true, "reason": null, "source": "plans/brief.json",
+  "revision": 2, "approved": true, "met": 4, "total": 5,
+  "missing": ["must-say 'Review on your phone'"],
+  "checks": {"brief.length": {"ran": true, "met": true, "reason": null, "duration_s": 44.0, "target_s": 45, "tolerance_s": 5.0}}
+}
+```
 
 ## Speech engines and first-run downloads
 

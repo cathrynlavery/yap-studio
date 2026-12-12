@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {briefRows, briefVersionLine, renderBrief} from '../../src/yap_studio/review/static/brief.mjs';
+import {
+  briefChecksLine,
+  briefRows,
+  briefVersionLine,
+  renderBrief,
+} from '../../src/yap_studio/review/static/brief.mjs';
 
 class Node {
   constructor(tag) {
@@ -137,4 +142,88 @@ test('renderBrief renders must-say list, approval tag, fold behavior, and null h
   renderBrief(panel, null, 'series-1', storage);
   assert.equal(panel.hidden, true);
   assert.equal(panel.children.length, 0);
+});
+
+test('briefChecksLine handles null, non-positive total, all met, and missed checks', () => {
+  assert.equal(briefChecksLine(null), null);
+  assert.equal(briefChecksLine(undefined), null);
+  assert.equal(briefChecksLine('invalid'), null);
+  assert.equal(briefChecksLine([]), null);
+  assert.equal(briefChecksLine({}), null);
+  assert.equal(briefChecksLine({revision: 1, met: 0, total: 0, missing: []}), null);
+  assert.equal(briefChecksLine({revision: 1, met: 0, total: -2, missing: []}), null);
+  assert.equal(briefChecksLine({revision: 1, met: 1, total: Number.NaN, missing: []}), null);
+  assert.equal(briefChecksLine({revision: 1, met: 1, total: '5', missing: []}), null);
+
+  assert.equal(
+    briefChecksLine({revision: 2, met: 5, total: 5, missing: []}),
+    'Brief: all 5 met.',
+  );
+  assert.equal(
+    briefChecksLine({
+      revision: 2,
+      met: 4,
+      total: 5,
+      missing: ["must-say 'Review on your phone'"],
+    }),
+    "Brief: 4 of 5 met. Missing: must-say 'Review on your phone'.",
+  );
+  assert.equal(
+    briefChecksLine({revision: 2, met: 3, total: 5, missing: ['length', 'ask']}),
+    'Brief: 3 of 5 met. Missing: length, ask.',
+  );
+});
+
+test('renderBrief puts the checks line in the summary so it stays visible when folded', () => {
+  globalThis.document = {createElement: (tag) => new Node(tag)};
+  const panel = new Node('details');
+  const storage = makeStorage({'yap-brief-seen:series-checks:2': '1'});
+
+  // Missed checks get the missed class and remain in summary while folded.
+  renderBrief(
+    panel,
+    {
+      ...sampleBrief,
+      checks: {revision: 2, met: 4, total: 5, missing: ["must-say 'X'"]},
+    },
+    'series-checks',
+    storage,
+  );
+  assert.equal(panel.open, false);
+  const missedSpans = find('span', find('summary', panel)[0]);
+  assert.deepEqual(
+    missedSpans.map((node) => node.textContent),
+    ['Brief', sampleBrief.point, 'Not approved', "Brief: 4 of 5 met. Missing: must-say 'X'."],
+  );
+  assert.equal(missedSpans[3].className, 'brief-checks brief-checks-missed');
+
+  // All met uses only brief-checks (no missed class).
+  renderBrief(
+    panel,
+    {
+      ...sampleBrief,
+      approved: true,
+      checks: {revision: 2, met: 5, total: 5, missing: []},
+    },
+    'series-checks',
+    storage,
+  );
+  const metSpans = find('span', find('summary', panel)[0]);
+  assert.deepEqual(
+    metSpans.map((node) => node.textContent),
+    ['Brief', sampleBrief.point, 'Brief: all 5 met.'],
+  );
+  assert.equal(metSpans[2].className, 'brief-checks');
+
+  // Null or zero-total checks omit the summary checks span.
+  renderBrief(
+    panel,
+    {...sampleBrief, approved: true, checks: null},
+    'series-checks',
+    storage,
+  );
+  assert.deepEqual(
+    find('span', find('summary', panel)[0]).map((node) => node.textContent),
+    ['Brief', sampleBrief.point],
+  );
 });

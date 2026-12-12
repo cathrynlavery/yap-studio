@@ -53,6 +53,7 @@ from yap_studio.feedback.versions import (
     find_version_by_media,
     load_version,
     version_brief,
+    version_brief_checks,
     version_layers,
     version_report,
 )
@@ -995,19 +996,40 @@ class ReviewServer:
                 if brief is None:
                     return None
                 made_under = None
+                checks = None
                 if self._selected.version_id is not None:
                     try:
-                        saved = version_brief(
-                            load_version(series.project_dir, self._selected.version_id),
-                        )
+                        manifest = load_version(series.project_dir, self._selected.version_id)
                     except YapError:
-                        saved = None
-                    if saved is not None:
-                        made_under = saved.revision
+                        manifest = None
+                    if manifest is not None:
+                        try:
+                            saved = version_brief(manifest)
+                        except YapError:
+                            saved = None
+                        if saved is not None:
+                            made_under = saved.revision
+                        try:
+                            raw_checks = version_brief_checks(manifest)
+                        except YapError:
+                            raw_checks = None
+                        if raw_checks is not None and raw_checks.get("ran") is True:
+                            missing = raw_checks.get("missing")
+                            checks = {
+                                "revision": raw_checks.get("revision"),
+                                "met": raw_checks.get("met"),
+                                "total": raw_checks.get("total"),
+                                "missing": list(missing) if isinstance(missing, list) else [],
+                            }
                 data = brief.to_dict()
                 data.pop("transcript", None)
                 data.pop("schema", None)
-                return {**data, "approved": brief.approved, "made_under": made_under}
+                return {
+                    **data,
+                    "approved": brief.approved,
+                    "made_under": made_under,
+                    "checks": checks,
+                }
 
             def _choose_text_hook(self, body: dict):
                 series = self._video.series

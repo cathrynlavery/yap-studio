@@ -26,6 +26,7 @@ from yap_studio import elevenlabs, ffmpeg, letters, paths, receipt
 from yap_studio import sfx as sound_effects
 from yap_studio.canvas import canvas, require_supported
 from yap_studio.captions import phrase_keys
+from yap_studio.checks.brief_checks import brief_report
 from yap_studio.checks.caption_contrast import (
     CONTRAST_SCHEMA,
     CONTRAST_SUFFIX,
@@ -60,6 +61,7 @@ from yap_studio.project.model import CutWord, CutWords, parse_document
 from yap_studio.project.receipts import (
     StageRun,
     _read_json,
+    _write_json,
     failed_assert_lines,
     projection_sha256,
     read_pending,
@@ -70,6 +72,7 @@ from yap_studio.project.status import STAGES, ProjectContext
 from yap_studio.render import layer_checks
 from yap_studio.render.moment_clones import CLONE_RENDER_VERSION
 from yap_studio.render.moments import MOMENT_RENDER_VERSION
+from yap_studio.report import refresh_brief
 from yap_studio.sfx import bleep
 from yap_studio.stages import stills as stills_stage
 from yap_studio.stages import tall_box
@@ -104,6 +107,131 @@ from yap_studio.verify import _verify as verify
 _COMMANDS: ContextVar[list[list[str]] | None] = ContextVar("assembly_commands", default=None)
 FACES_CLEARANCE_CHECK = "faces.clearance"
 CAPTIONS_CARDS_CHECK = "captions.cards"
+_BRIEF_FILE_PATHS = ("plans/brief.json", "cut/cut-words.json", "plans/text-hook.json")
+_UNPINNED_BRIEF_NOTE = (
+    "Brief checks not refreshed: this final predates brief tracking and its words "
+    "can't be confirmed; the next rebuild records them."
+)
+
+
+def _brief_hashes(source: Any) -> dict[str, str | None]:
+    """Return sha256 hex digests for brief files, or None when absent."""
+    brief_files = (
+        source if isinstance(source, dict) else (getattr(source, "brief_files", {}) or {})
+    )
+    return {
+        relative: (
+            hashlib.sha256(brief_files[relative]).hexdigest()
+            if brief_files.get(relative) is not None
+            else None
+        )
+        for relative in _BRIEF_FILE_PATHS
+    }
+
+
+def _read_live_brief_files(root: Path) -> dict[str, bytes]:
+    """Read the current live brief input files from disk, omitting missing paths."""
+    files: dict[str, bytes] = {}
+    for relative in _BRIEF_FILE_PATHS:
+        try:
+            files[relative] = (root / relative).read_bytes()
+        except FileNotFoundError:
+            pass
+    return files
+
+
+def _write_brief_root(
+    folder: Path,
+    snapshot: Any,
+    brief_files: dict[str, bytes] | None = None,
+) -> Path:
+    """Populate a temporary project root containing retained project and brief files."""
+    folder.mkdir(parents=True, exist_ok=True)
+    small_files = getattr(snapshot, "small_files", {}) or {}
+    if "project.json" in small_files:
+        (folder / "project.json").write_bytes(small_files["project.json"])
+    files = (getattr(snapshot, "brief_files", {}) or {}) if brief_files is None else brief_files
+    for relative, data in files.items():
+        target = folder / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return folder
+
+
+def _same_verified_receipt(
+    data: dict[str, Any] | None, previous: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return data['verify'] when data is still the same verified receipt as previous."""
+    if (
+        data is None
+        or data.get("finished") != previous.get("finished")
+        or data.get("status") != "verified"
+    ):
+        return None
+    verify_data = data.get("verify")
+    if isinstance(verify_data, dict) and "media" in verify_data and "summary" in verify_data:
+        return verify_data
+    return None
+
+
+def _refresh_final_brief(
+    root: Path,
+    run: StageRun,
+    final: Path,
+    previous: dict[str, Any],
+    snapshot: Any,
+    platform: str,
+) -> str | None:
+    """Refresh the saved brief report on noop without overwriting a newer refresh."""
+    expected = previous.get("brief_inputs")
+    files: dict[str, bytes] = getattr(snapshot, "brief_files", {}) or {}
+    checked = _brief_hashes(files)
+    # Only refresh against the words the final was rendered from; newer words mean a stale final.
+    if isinstance(expected, dict):
+        expected_words: Any = expected.get("cut/cut-words.json", object())
+    elif expected is None:
+        if checked["plans/brief.json"] is None:
+            return None
+        expected_words = getattr(snapshot, "words_input", None)
+        if expected_words is None:
+            return _UNPINNED_BRIEF_NOTE
+    else:
+        return None
+    if checked["cut/cut-words.json"] != expected_words or expected == checked:
+        return None
+    try:
+        info = ffmpeg.probe(final)
+        with tempfile.TemporaryDirectory(
+            prefix="brief-",
+            dir=paths.validate_output_dir(root / ".yap/work"),
+        ) as folder:
+            _write_brief_root(Path(folder), snapshot, files)
+            refreshed_brief = brief_report(
+                final,
+                info,
+                platform=platform,
+                project_dir=folder,
+            )
+    except (OSError, YapError):
+        return None
+    with project_lock(root):
+        data = read_receipt(run.stage_dir)
+        verify_data = _same_verified_receipt(data, previous)
+        if data is None or verify_data is None:
+            return None
+        if (
+            data.get("brief_inputs") == expected
+            and _brief_hashes(_read_live_brief_files(root)) == checked
+        ):
+            findings, section = refreshed_brief
+            updated = refresh_brief(verify_data, findings, section)
+            data["verify"] = updated
+            for item in data.get("asserts", []):
+                if item.get("id") == "verify.status":
+                    item["actual"] = updated["status"]
+            data["brief_inputs"] = checked
+            _write_json(run.receipt_path, data)
+    return None
 
 
 def require_voiceover_picture(total_frames: int, elements: list[dict[str, Any]],
@@ -363,6 +491,10 @@ class AssemblySnapshot:
     picture: str | None = None
     layer_findings: tuple[dict[str, Any], ...] = ()
     layer_check_status: dict[str, str] = field(default_factory=dict)
+    # Brief inputs the final brief checks read, retained with the render.
+    brief_files: dict[str, bytes] = field(default_factory=dict)
+    # Sha256 of the kept cut words when a render input pins them, else None.
+    words_input: str | None = None
 
 
 def _visual_media_key(item: ResolvedElement) -> str:
@@ -576,6 +708,12 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
              "cut/spans.json": context.read("cut/spans.json")}
     if style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
+    brief_files: dict[str, bytes] = {}
+    for relative in _BRIEF_FILE_PATHS:
+        try:
+            brief_files[relative] = context.read(relative)
+        except FileNotFoundError:
+            pass
     media: dict[str, Path] = {}
 
     def retain(key: str, source: Path) -> str:
@@ -587,6 +725,7 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
         return key
 
     stage_receipts = {}
+    captions_current: dict[str, Any] = {}
     for name, folder in (("captions", "captions"), ("graphics", "graphics"), ("music", "music")):
         try:
             record = context.json(f"{folder}/receipt.json")
@@ -601,6 +740,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                 (context.project_dir / folder / "receipt.pending.json").exists()):
             raise StaleStageError(name)
         inputs[f"stage:{name}"] = projection_sha256(current)
+        if name == "captions":
+            captions_current = current
         stage_receipts[name] = record
         for output in record.get("outputs", []):
             target = (context.project_dir / output["path"]).resolve()
@@ -756,6 +897,12 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
         **{layer["id"]: layer_checks.check_status(graphics_checks.get(layer["id"]))
            for layer in titles},
     }
+    words_input = (
+        hashlib.sha256(brief_files["cut/cut-words.json"]).hexdigest()
+        if "cut/cut-words.json" in brief_files
+        and ("cut/cut-words.json" in small or "cut/cut-words.json" in captions_current)
+        else None
+    )
     return AssemblySnapshot(timeline, caption, titles, spans, bed, small, media,
                             sources, audio_streams, inputs, sfx_info, grade=grade,
                             layer_findings=tuple(layer_findings),
@@ -767,7 +914,9 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                                 key: captions.plan.variables[key] for key in (
                                 "text_color", "highlight_color", "highlight_text_color",
                                 "highlight_style",
-                            )})
+                            )},
+                            brief_files=brief_files,
+                            words_input=words_input)
 
 
 def _audio_clips(snapshot: AssemblySnapshot) -> list[dict[str, Any]]:
@@ -1599,8 +1748,13 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                         and not previous.get("stills", {}).get("failed")
                     )
                 ):
+                    note = _refresh_final_brief(
+                        root, run, root / out, previous, snapshot, context.project.platform,
+                    )
                     with project_lock(root):
                         _clear_stale(root)
+                    if note:  # notices are what assemble and run both print
+                        result["notices"] = [*result["notices"], note]
                     return {**result, "noop": True}
             targets = [out, str(Path(out).with_suffix(LAYOUT_SUFFIX)),
                        str(Path(out).with_suffix(CONTRAST_SUFFIX)),
@@ -1779,12 +1933,15 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 windows.extend(jump_cuts.verification_windows(smooth))
                 words_stem = getattr(sound, "words_stem", None)
                 click_stem = sound.click_stem or words_stem
+                # Brief checks read the retained brief and words, not the live project.
+                brief_root = _write_brief_root(work / "brief-inputs", snapshot)
                 report = verify(str(final), edl=str(verify_path),
                                 platform=context.project.platform,
                                 asr=context.project.asr["engine"],
                                 asr_model=context.project.asr.get("model"),
                                 loudness="check" if policy["mode"] == "loudnorm" else "note",
                                 loudness_target=policy.get("integrated_lufs", -14), detail="full",
+                                project_dir=brief_root,
                                 **({"click_audio": str(click_stem)}
                                    if click_stem is not None else {}),
                                 **({"words_audio": str(words_stem)}
@@ -1811,6 +1968,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                          "allow_violations": allow_violations,
                          "tools": ffmpeg.tool_versions(),
                          "commands": commands, "verify": report,
+                         "brief_inputs": _brief_hashes(snapshot),
                          "caption_contrast": contrast_summary,
                          "taste": context.taste_application().pin(),
                          "style": {"name": context.render_style().name,

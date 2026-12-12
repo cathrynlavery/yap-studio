@@ -268,7 +268,9 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    Run `yap-studio edit check DIR`. Settle every `Repeated` and `Same point twice` warning:
    leave one telling out, or keep both on purpose and say why in the version note. Check again
    after any change, then run `yap-studio cut DIR`.
-4. Review the cut. Run `yap-studio versions save DIR --note "Story cut. ..."`; when you left
+4. Review the cut. Read the `brief` section of `DIR/cut/verify.json` and fix a missed must-say
+   line or ask first (then cut again), or name it and why in the version note. Run
+   `yap-studio versions save DIR --note "Story cut. ..."`; when you left
    repeats out, name those lines in the note so they can ask for any back. Then run
    `yap-studio review --versions DIR --phone --json --detach`. Stop for the creator's review.
    Their notes arrive as `DIR/feedback/bN.json`. Write the edits as

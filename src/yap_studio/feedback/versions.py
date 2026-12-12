@@ -17,12 +17,21 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, cast
 
+from yap_studio import ffmpeg
+from yap_studio.checks.brief_checks import check_brief, load_hook_text
 from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.feedback.audio import media_envelope, parse_envelope
 from yap_studio.plan import snap_frame
 from yap_studio.project import load_project
 from yap_studio.project.lock import project_lock
-from yap_studio.project.model import Brief, CutWords, Edit, TextHook, parse_document
+from yap_studio.project.model import (
+    Brief,
+    CutWords,
+    Edit,
+    TextHook,
+    load_cut_words,
+    parse_document,
+)
 from yap_studio.project.receipts import projection_sha256, read_receipt
 from yap_studio.project.status import ProjectContext
 from yap_studio.receipt import sha256_file
@@ -405,7 +414,8 @@ def _manifest(path: Path) -> VersionManifest:
         }
         # Earlier versions have no delivery evidence or saved check report.
         for optional in (
-            "voice_envelope", "verify", "caption_layout", "brief", "text_hook", "music", "grade",
+            "voice_envelope", "verify", "caption_layout", "brief", "brief_checks", "text_hook",
+            "music", "grade",
         ):
             if isinstance(data["snapshots"], dict) and optional in data["snapshots"]:
                 snapshot_keys.add(optional)
@@ -418,6 +428,8 @@ def _manifest(path: Path) -> VersionManifest:
             _snapshot(snapshots["caption_layout"], "caption_layout.json")
         if snapshots.get("brief") is not None:
             _snapshot(snapshots["brief"], "brief.json")
+        if snapshots.get("brief_checks") is not None:
+            _snapshot(snapshots["brief_checks"], "brief-checks.json")
         if snapshots.get("text_hook") is not None:
             _text_hook_snapshot(snapshots["text_hook"])
         if "music" in snapshots:
@@ -718,13 +730,17 @@ def save_version(
             if (root / "cut" / "verify.json").is_file():
                 snapshots["verify"] = snapshot(root / "cut" / "verify.json", "verify.json")
             if "cut/brief.json" in verified:
+                brief: Brief | None = None
                 try:
                     brief_data = _read_json(root / "cut" / "brief.json")
                     if brief_data is not None:
-                        parse_document(
-                            "brief",
-                            cast(dict, brief_data),
-                            filename="cut/brief.json",
+                        brief = cast(
+                            Brief,
+                            parse_document(
+                                "brief",
+                                cast(dict, brief_data),
+                                filename="cut/brief.json",
+                            ),
                         )
                 except YapError as exc:
                     detail = (
@@ -736,8 +752,31 @@ def save_version(
                         f"Cannot save brief snapshot: {detail}.",
                         suggested_action="Run yap-studio cut again, then save the version.",
                     ) from exc
-                if brief_data is not None:
+                if brief is not None:
                     snapshots["brief"] = snapshot(root / "cut" / "brief.json", "brief.json")
+                    try:
+                        info = ffmpeg.probe(source)
+                    except (OSError, YapError):
+                        info = None
+                    _, brief_section = check_brief(
+                        brief,
+                        load_cut_words(root / "cut" / "cut-words.json").words,
+                        duration_s=round(float(expected_frames / fps), 4),
+                        info=info,
+                        platform=project.platform,
+                        hook_text=load_hook_text(root),
+                        source=f"versions/{version_id}/brief.json",
+                    )
+                    brief_checks_path = temporary / "brief-checks.json"
+                    brief_checks_path.write_text(
+                        json.dumps(brief_section, indent=2, ensure_ascii=False, allow_nan=False)
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    snapshots["brief_checks"] = {
+                        "file": brief_checks_path.name,
+                        "sha256": sha256_file(brief_checks_path),
+                    }
             layout_path = source.with_suffix(".layout.json")
             if not is_cut and layout_path.is_file():
                 layout = _read_json(layout_path)
@@ -975,6 +1014,19 @@ def version_brief(manifest: VersionManifest) -> Brief | None:
     return cast(Brief, parse_document(
         "brief", cast(dict, _snapshot_json(manifest, "brief")), filename=str(path)
     ))
+
+
+def version_brief_checks(manifest: VersionManifest) -> dict | None:
+    """Read the preserved brief check result for a saved version, or None when absent."""
+    entry = manifest.snapshots.get("brief_checks")
+    if entry is None:
+        return None
+    data = _snapshot_json(manifest, "brief_checks")
+    if not isinstance(data, dict):
+        raise InputError(
+            str(manifest.path / entry["file"]), "brief checks must be a JSON object"
+        )
+    return data
 
 
 def find_version_by_media(project_dir: Path, sha256: str) -> VersionManifest | None:

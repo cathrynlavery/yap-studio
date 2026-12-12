@@ -562,7 +562,7 @@ def test_project_assembly_verifies_approved_taste_before_publication(
         samples=None, sample_rate=None, video_duration_s=4.5, audio_duration_s=None,
         parts_lufs=[], findings=[],
     ))
-    monkeypatch.setattr(assemble, "verify", verifier.verify)
+    monkeypatch.setattr(assemble, "verify", verifier._verify)
 
     # The existing no-taste report stays unchanged and performs no taste measurement.
     assemble.assemble(root)
