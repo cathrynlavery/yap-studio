@@ -297,6 +297,16 @@ def _classify_project(
                 by_kind["decisions"] += size
                 decision_paths.append(rel)
 
+    for take_path in take_paths:
+        if take_path.is_relative_to(root):
+            continue
+        try:
+            st = os.lstat(take_path)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            by_kind["takes"] += st.st_size
+
     direct_reasons: dict[str, str] = {}
     stage_reasons: dict[str, str] = {}
     if protected_digests and candidates:

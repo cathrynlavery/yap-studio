@@ -649,3 +649,31 @@ def test_cli_archive_and_restore_json(
     restore_text = capsys.readouterr().out
     assert "restored " in restore_text
     assert "next: yap-studio run " in restore_text
+
+
+def test_disk_counts_external_takes_once_plus_in_project_takes(
+    reel: Path, tmp_path: Path,
+) -> None:
+    project_path = reel / "project.json"
+    project_data = json.loads(project_path.read_bytes())
+    in_project_take = (reel / project_data["takes"][0]["path"]).resolve()
+    assert in_project_take.is_relative_to(reel.resolve())
+    in_project_size = in_project_take.stat().st_size
+
+    external_take = tmp_path / "external-take.mp4"
+    external_take.write_bytes(b"external-take" * 128)
+    external_size = external_take.stat().st_size
+
+    project_data["takes"].extend([
+        {"id": "t2", "path": str(external_take)},
+        {"id": "t3", "path": str(external_take)},
+    ])
+    write_json(project_path, project_data)
+
+    report = disk([str(reel)])
+    sizes = report["projects"][0]["bytes"]
+    assert sizes["takes"] == in_project_size + external_size
+    assert (
+        sizes["decisions"] + sizes["rebuildable"] + sizes["versions"] + sizes["takes"]
+        == sizes["total"]
+    )
