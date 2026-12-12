@@ -597,6 +597,23 @@ dialog p { color: var(--ink-2); }
 body:not(.show-flags) .finding-markers { display: none; }
 body:not(.show-flags) #scrubber { --finding-height: 0px !important; --finding-point-height: 0px !important; }
 .version-note { margin: 10px 0 0; max-width: 70ch; color: var(--ink-2); font-size: 15px; line-height: 1.5; white-space: pre-wrap; }
+.version-changes { margin: 0 0 18px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); min-width: 0; }
+.version-chain { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; min-width: 0; }
+.version-link { min-width: 0; }
+.version-link + .version-link { border-top: 1px solid var(--line); padding-top: 2px; }
+.version-link > details { min-width: 0; }
+.version-link > details > summary, .version-summary { margin: 0; min-height: 44px; display: flex; align-items: center; gap: 4px; font-size: 0.9rem; font-weight: 600; color: var(--ink); line-height: 1.4; overflow-wrap: anywhere; }
+.version-link > details > summary { list-style: none; cursor: pointer; }
+.version-link > details > summary::-webkit-details-marker { display: none; }
+.version-link > details > summary::before { content: ""; flex: none; width: 7px; height: 7px; margin-right: 6px; border: solid var(--ink-2); border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg); transition: transform .15s; }
+.version-link > details[open] > summary::before { transform: rotate(45deg); }
+.change-list { list-style: none; margin: 2px 0 8px 3px; padding: 0 0 0 14px; border-left: 2px solid var(--line); display: grid; gap: 8px; min-width: 0; }
+.change-line { min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; font-size: 0.88rem; line-height: 1.45; overflow-wrap: anywhere; }
+.change-text { color: var(--ink); max-width: 100%; overflow-wrap: anywhere; }
+.change-note { display: inline-flex; justify-content: flex-start; align-items: center; max-width: 100%; min-height: 44px; padding: 4px 0; text-align: left; white-space: normal; overflow-wrap: anywhere; font-size: 0.86rem; line-height: 1.4; }
+.change-note:disabled { background: none; border: 0; color: var(--muted); text-decoration: none; }
+.no-note { font-size: 0.8rem; color: var(--muted); line-height: 1.3; }
+.change-unavailable { margin: 2px 0 8px 17px; font-size: 0.86rem; line-height: 1.45; overflow-wrap: anywhere; }
 #youtube-chapters pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
 
 /* Offline review: download controls and notes waiting on this device. */

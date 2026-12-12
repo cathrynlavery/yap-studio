@@ -14,6 +14,7 @@ from yap_studio.cli import _parser
 from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
+from yap_studio.feedback.changes import changes_report
 from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
@@ -269,6 +270,31 @@ def test_brief_operations_schema_call_and_cli_drift(tmp_path: Path) -> None:
             continue
         assert param.name in actions
         assert actions[param.name].option_strings
+
+
+def test_version_changes_registry_schema_and_signature() -> None:
+    op = REGISTRY["version_changes"]
+    assert op.fn is changes_report
+    assert op.side_effects == (
+        "Reads the project's saved versions, feedback batches and review replies. Writes nothing."
+    )
+    expected_params = list(inspect.signature(changes_report).parameters)
+    assert expected_params == ["project", "from_version", "to_version"]
+    assert [param.name for param in op.params()] == expected_params
+    assert all(param.description for param in op.params())
+
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["project"]
+    assert schema["additionalProperties"] is False
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in schema["properties"].items()
+    } == {
+        "project": {"type": "string"},
+        "from_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "to_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+    }
 
 
 def test_discover_registry_schema_and_cli_subcommands() -> None:

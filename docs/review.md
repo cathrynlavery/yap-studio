@@ -211,6 +211,11 @@ A Fix note about Whole video can be replied `changed` in a later saved version,
 even if its pinned frame did not change. The note's own version is refused.
 Notes about a moment still need a measured change or recorded edit at that moment.
 
+Under the version picker, each saved version shows a What changed list in plain words,
+building a chain from version 1 onward. Each change links to the note that asked for it
+(tapping a note opens it beside the current version) or says "no note". Run
+`yap-studio versions changes DIR` to print the same list in the terminal.
+
 ```console
 yap-studio review --versions first.mp4 second.mp4
 yap-studio versions save my-video --note "Ready for review"

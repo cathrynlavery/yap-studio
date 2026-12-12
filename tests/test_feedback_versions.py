@@ -1167,3 +1167,173 @@ def test_save_refuses_broken_brief_before_publication(project: Path, content: st
     with pytest.raises(VersionError, match="Cannot save brief snapshot"):
         save_version(project, now=lambda: NOW)
     assert list((project / "versions").iterdir()) == []
+
+
+def test_save_final_text_hook_snapshot_and_legacy_manifest(project: Path) -> None:
+    hook_path = project / "plans" / "text-hook.json"
+    _json(hook_path, {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": ["First idea", "Second idea", "Third idea"],
+        "chosen": "Stop guessing",
+        "source": "typed",
+        "kind": "text_hook",
+        "whole_video": True,
+    })
+
+    cut_manifest = save_version(project, now=lambda: NOW)
+    assert "text_hook" not in cut_manifest.snapshots
+
+    final = project / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 60, label="final with hook")
+    final_manifest = save_version(project, media=final, now=lambda: NOW + timedelta(minutes=1))
+    expected = {"chosen": "Stop guessing", "kind": "text_hook", "whole_video": True}
+    assert final_manifest.snapshots["text_hook"] == expected
+    assert not (final_manifest.path / "text-hook.json").exists()
+    assert load_version(project, "v2").snapshots["text_hook"] == expected
+
+    hook_path.unlink()
+    _render_media(final, 60, label="final without hook")
+    no_hook_manifest = save_version(project, media=final, now=lambda: NOW + timedelta(minutes=2))
+    assert "text_hook" in no_hook_manifest.snapshots
+    assert no_hook_manifest.snapshots["text_hook"] is None
+    assert load_version(project, "v3").snapshots["text_hook"] is None
+
+    document = final_manifest.to_dict()
+    del document["snapshots"]["text_hook"]
+    _json(final_manifest.path / "manifest.json", document)
+    legacy = load_version(project, "v2")
+    assert "text_hook" not in legacy.snapshots
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    json.dumps({
+        "schema": "yap-studio/text-hook@1", "ideas": [], "chosen": None, "source": "typed",
+    }),
+])
+def test_save_refuses_broken_text_hook_before_publication(project: Path, content: str) -> None:
+    final = project / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 60, label="final broken hook")
+    hook_path = project / "plans" / "text-hook.json"
+    hook_path.parent.mkdir(parents=True, exist_ok=True)
+    hook_path.write_text(content, encoding="utf-8")
+    with pytest.raises(VersionError, match="Cannot save text hook snapshot"):
+        save_version(project, media=final, now=lambda: NOW)
+    assert list((project / "versions").iterdir()) == []
+
+
+@pytest.mark.parametrize("bad", [
+    [],
+    {},
+    {"chosen": "Ok", "kind": "text_hook", "whole_video": False, "extra": True},
+    {"chosen": "", "kind": "text_hook", "whole_video": False},
+    {"chosen": "   ", "kind": "text_hook", "whole_video": False},
+    {"chosen": 123, "kind": "text_hook", "whole_video": False},
+    {"chosen": "Ok", "kind": "banner", "whole_video": False},
+    {"chosen": "Ok", "kind": None, "whole_video": False},
+    {"chosen": "Ok", "kind": "text_hook", "whole_video": 1},
+    {"chosen": "Ok", "kind": "text_hook", "whole_video": "false"},
+])
+def test_load_refuses_malformed_text_hook_snapshot(project: Path, bad: object) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    data = manifest.to_dict()
+    data["snapshots"]["text_hook"] = bad
+    _json(manifest.path / "manifest.json", data)
+    with pytest.raises(InputError):
+        load_versions(project)
+
+
+def test_save_final_music_and_grade_snapshots_and_legacy_manifest(project: Path) -> None:
+    track = project / "music" / "warm-bed.wav"
+    track.parent.mkdir(parents=True, exist_ok=True)
+    track.write_bytes(b"synthetic audio bytes v1")
+    project_data = json.loads((project / "project.json").read_text(encoding="utf-8"))
+    project_data["music"] = {
+        "mode": "file",
+        "file": "music/warm-bed.wav",
+        "description": "Warm ambient bed",
+    }
+    project_data["grade"] = {"look": "film", "strength": 0.6}
+    _json(project / "project.json", project_data)
+
+    cut_manifest = save_version(project, now=lambda: NOW)
+    assert "music" not in cut_manifest.snapshots
+    assert "grade" not in cut_manifest.snapshots
+
+    final = project / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 60, label="final with music and grade")
+    final_manifest = save_version(project, media=final, now=lambda: NOW + timedelta(minutes=1))
+    expected_music = {
+        "mode": "file",
+        "file": "music/warm-bed.wav",
+        "description": "Warm ambient bed",
+        "sha256": sha256_file(track),
+    }
+    expected_grade = {"look": "film", "strength": 0.6}
+    assert final_manifest.snapshots["music"] == expected_music
+    assert final_manifest.snapshots["grade"] == expected_grade
+    assert not (final_manifest.path / "music").exists()
+    assert not list(final_manifest.path.rglob("*.wav"))
+    reloaded = load_version(project, "v2")
+    assert reloaded.snapshots["music"] == expected_music
+    assert reloaded.snapshots["grade"] == expected_grade
+
+    track.unlink()
+    del project_data["grade"]
+    _json(project / "project.json", project_data)
+    _render_media(final, 60, label="final missing track and no grade")
+    missing_manifest = save_version(project, media=final, now=lambda: NOW + timedelta(minutes=2))
+    assert missing_manifest.snapshots["music"] == {
+        "mode": "file",
+        "file": "music/warm-bed.wav",
+        "description": "Warm ambient bed",
+        "sha256": None,
+    }
+    assert "grade" in missing_manifest.snapshots
+    assert missing_manifest.snapshots["grade"] is None
+    assert load_version(project, "v3").snapshots["grade"] is None
+
+    document = final_manifest.to_dict()
+    del document["snapshots"]["music"]
+    del document["snapshots"]["grade"]
+    _json(final_manifest.path / "manifest.json", document)
+    legacy = load_version(project, "v2")
+    assert "music" not in legacy.snapshots
+    assert "grade" not in legacy.snapshots
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    [],
+    {},
+    {"mode": "file", "file": None, "description": None, "sha256": None, "extra": True},
+    {"mode": "file", "file": None, "description": None},
+    {"mode": "", "file": None, "description": None, "sha256": None},
+    {"mode": None, "file": None, "description": None, "sha256": None},
+    {"mode": 123, "file": None, "description": None, "sha256": None},
+    {"mode": "file", "file": 123, "description": None, "sha256": None},
+    {"mode": "file", "file": None, "description": 123, "sha256": None},
+    {"mode": "file", "file": "music/a.wav", "description": None, "sha256": "not-a-digest"},
+    {"mode": "file", "file": "music/a.wav", "description": None, "sha256": "z" * 64},
+    {"mode": "file", "file": "music/a.wav", "description": None, "sha256": 123},
+])
+def test_load_refuses_malformed_music_snapshot(project: Path, bad: object) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    data = manifest.to_dict()
+    data["snapshots"]["music"] = bad
+    _json(manifest.path / "manifest.json", data)
+    with pytest.raises(InputError):
+        load_versions(project)
+
+
+@pytest.mark.parametrize("bad", [[], "film", 123, True])
+def test_load_refuses_malformed_grade_snapshot(project: Path, bad: object) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    data = manifest.to_dict()
+    data["snapshots"]["grade"] = bad
+    _json(manifest.path / "manifest.json", data)
+    with pytest.raises(InputError):
+        load_versions(project)

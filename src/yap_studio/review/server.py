@@ -36,6 +36,7 @@ from yap_studio.covers.parts import (
     save_choice,
 )
 from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.feedback.changes import series_changes
 from yap_studio.feedback.clarify import (
     CarriedQuestionError,
     UnknownQuestionError,
@@ -603,6 +604,14 @@ class ReviewServer:
                     series.project_dir
                 ) else None
                 numbers = {item.version_id: item.number for item in series.versions}
+                changes_by_version: dict[str, list | None] | None = None
+                if series.project_dir is not None:
+                    try:
+                        changes_by_version = series_changes(
+                            series.project_dir, store=review.store,
+                        )
+                    except YapError:
+                        changes_by_version = None
                 for item in series.versions:
                     manifest = load_version(series.project_dir, item.version_id) if (
                         series.project_dir is not None) else None
@@ -615,6 +624,27 @@ class ReviewServer:
                              "report_status": report["status"] if report else None}
                     value["youtube_chapters"] = (((report or {}).get("qa") or {}).get(
                         "youtube_chapters") if value["final"] else None)
+                    raw_changes = (
+                        changes_by_version.get(item.version_id)
+                        if changes_by_version is not None and item.version_id is not None
+                        else None
+                    )
+                    if raw_changes is None:
+                        value["changes"] = None
+                    else:
+                        value["changes"] = [
+                            {
+                                **change,
+                                "notes": [
+                                    {**note, "version": numbers[note["version"]], "id": note["id"]}
+                                    for note in change.get("notes") or ()
+                                    if isinstance(note.get("version"), str)
+                                    and note["version"] in numbers
+                                    and isinstance(note.get("id"), str)
+                                ],
+                            }
+                            for change in raw_changes
+                        ]
                     value.update(duration_s=item.media.duration_s, fps=None,
                                  cfr=item.media.cfr, word_map=item.words is not None,
                                  comment_count=len(review.store.comments(item.sha256)))
