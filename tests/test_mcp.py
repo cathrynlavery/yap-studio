@@ -92,20 +92,33 @@ async def _call_tool(arguments: dict):
 
 def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     listed = asyncio.run(_list_tools())
-    assert [tool.name for tool in listed.tools] == ["verify", "disk", "archive", "restore"]
-    mcp_names = set(listed.tools[0].inputSchema["properties"])
-    registry_names = {param.name for param in REGISTRY["verify"].params()}
-    signature_names = set(inspect.signature(verify).parameters) - REGISTRY["verify"].excluded_params
-    assert mcp_names == registry_names == signature_names
-    loudness = listed.tools[0].inputSchema["properties"]["loudness"]
+    expected_tools = [
+        "verify",
+        "brief_show",
+        "brief_set",
+        "brief_approve",
+        "disk",
+        "archive",
+        "restore",
+    ]
+    assert [tool.name for tool in listed.tools] == expected_tools
+    assert REGISTRY["verify"].fn is verify
+    tools = {tool.name: tool for tool in listed.tools}
+    for name in expected_tools:
+        op = REGISTRY[name]
+        mcp_names = set(tools[name].inputSchema["properties"])
+        registry_names = {param.name for param in op.params()}
+        signature_names = set(inspect.signature(op.fn).parameters) - op.excluded_params
+        assert mcp_names == registry_names == signature_names
+    loudness = tools["verify"].inputSchema["properties"]["loudness"]
     assert loudness["type"] == "string"
     assert loudness["enum"] == ["check", "note"]
     assert loudness["default"] == "check"
     assert "intermediate render" in loudness["description"]
     for tool, name, fn in (
-        (listed.tools[1], "disk", disk),
-        (listed.tools[2], "archive", archive),
-        (listed.tools[3], "restore", restore),
+        (tools["disk"], "disk", disk),
+        (tools["archive"], "archive", archive),
+        (tools["restore"], "restore", restore),
     ):
         tool_mcp_names = set(tool.inputSchema["properties"])
         tool_registry_names = {param.name for param in REGISTRY[name].params()}
@@ -291,6 +304,9 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
         tools_reply = read_until_reply(2)
         assert [tool["name"] for tool in tools_reply["result"]["tools"]] == [
             "verify",
+            "brief_show",
+            "brief_set",
+            "brief_approve",
             "disk",
             "archive",
             "restore",

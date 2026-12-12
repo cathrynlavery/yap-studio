@@ -1,0 +1,95 @@
+{
+  "$id": "urn:yap-studio:brief:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "approved_at": {
+      "anyOf": [
+        {
+          "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ask": {
+      "maxLength": 500,
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "audience": {
+      "maxLength": 500,
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "hook": {
+      "maxLength": 500,
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "length_s": {
+      "exclusiveMinimum": 0,
+      "maximum": 7200,
+      "type": "number"
+    },
+    "must_say": {
+      "items": {
+        "maxLength": 500,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "maxItems": 20,
+      "minItems": 1,
+      "type": "array"
+    },
+    "notes": {
+      "maxLength": 4000,
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "platforms": {
+      "items": {
+        "maxLength": 40,
+        "minLength": 1,
+        "pattern": "\\S",
+        "type": "string"
+      },
+      "maxItems": 8,
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+    },
+    "point": {
+      "maxLength": 500,
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    },
+    "revision": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "schema": {
+      "const": "yap-studio/brief@1"
+    },
+    "transcript": {
+      "maxLength": 100000,
+      "minLength": 1,
+      "pattern": "\\S",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "revision",
+    "approved_at"
+  ],
+  "type": "object"
+}

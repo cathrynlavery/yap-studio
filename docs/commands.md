@@ -28,6 +28,9 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `grade show`, `grade set`, `grade sample` | Inspect, sample or override the picture grade. |
 | `video-type show [DIR] [--json]` | Show the saved default, this video's choices and the questions. |
 | `video-type set [DIR] [--type TYPE] [--broll SOURCE ...] [--default] [--json]` | Record a video's type and B-roll sources, or save the default without DIR. |
+| `brief show [DIR] [--json]` | Show the video's brief, what it still needs and the next step. |
+| `brief set [DIR] [--point TEXT] [--audience TEXT] [--hook TEXT] [--ask TEXT] [--platform NAME ...] [--length SECONDS] [--must-say LINE ...] [--notes TEXT] [--from-file FILE] [--from-audio MEMO] [--json]` | Write or change the brief in `plans/brief.json`. Any change makes a new revision that needs approval. |
+| `brief approve [DIR] [--json]` | Approve the brief once the creator agrees. |
 | `shorts DIR [--count N] [--force] [--json]`, `shorts DIR --make [--json]` | Write sentence-aligned 30 to 60 s short windows to `shorts/proposals.json`; `--make` builds one 9:16 project in `shorts/ID/` per accepted moment. |
 | `run` | Run every stage, stop at the first failed check, resume on rerun. |
 | `status` | Show stage states and the next action. |
@@ -82,6 +85,16 @@ the first complete answer as the default. Add `--default` to change the default 
 `--broll` for folder, album or stock; `--broll none` chooses none. A voiceover needs at least
 one source. A screen recording saves no sources unless you give them. `init --video-type TYPE --broll SOURCE` overrides
 the default for a new project without changing it. `status` shows both choices.
+
+`yap-studio brief set DIR` writes the video's brief to `plans/brief.json`: the point, who it is
+for, the hook, the ask, platforms, target length, must-say lines and notes. `--from-file FILE`
+reads the same text `brief show` prints. `--from-audio MEMO` transcribes a voice memo once with
+the local speech engine and saves the transcript for the agent to fill the fields from. Any
+change bumps the revision and clears approval; `yap-studio brief approve DIR` approves it.
+`status` asks for the brief after ingest and before the first cut. `cut` and `run` stop while a
+brief exists that is not approved, unless you pass `--allow-unapproved-brief`; projects
+without a brief are not stopped. Each saved version keeps the brief it was made under, and
+the review page shows the brief at the top.
 
 `yap-studio grade show DIR [--json]` prints the effective look, strength and source.
 `yap-studio grade set DIR --look film [--strength 0.7] [--json]` writes a project override.

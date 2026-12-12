@@ -1,0 +1,1 @@
+- Each video gets a short brief before the cut (point, who it is for, hook, ask, platform, length, must-say lines) with `yap-studio brief show|set|approve`, made from a quick Q&A or a voice memo; the review page shows it at the top and says when a version was made under an older brief.

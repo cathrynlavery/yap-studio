@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
+from yap_studio.brief import brief_approve, brief_set, brief_show
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.verify import verify
@@ -200,6 +201,29 @@ REGISTRY: dict[str, Op] = {
             "Reads the video, edit list and sources. Writes only the report and artifacts paths "
             "when given."
         ),
+    ),
+    "brief_show": Op(
+        "brief_show",
+        brief_show,
+        summary="Show a video's brief and what it still needs.",
+        side_effects="Reads plans/brief.json only.",
+    ),
+    "brief_set": Op(
+        "brief_set",
+        brief_set,
+        summary=(
+            "Create or update a video's brief; any change bumps its revision and clears approval."
+        ),
+        side_effects=(
+            "Writes plans/brief.json. With from_audio, transcribes the memo once with the local "
+            "speech engine (cached)."
+        ),
+    ),
+    "brief_approve": Op(
+        "brief_approve",
+        brief_approve,
+        summary="Approve a video's brief after the creator agrees.",
+        side_effects="Writes approved_at to plans/brief.json.",
     ),
     "disk": Op(
         "disk",
