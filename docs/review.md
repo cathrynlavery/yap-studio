@@ -130,6 +130,30 @@ Choice approvals queue separate visual-style and wording taste proposals,
 with `cover_part: "look"` and `look_id`, or `cover_part: "words"` and `lines`
 on their decision sources.
 
+### Discover library
+
+Keep a few Discover screenshots on this computer so cover previews show more than one
+person's feed. Add them once:
+
+```console
+yap-studio discover add IMG_1.png IMG_2.png --person sam
+yap-studio discover list
+yap-studio discover remove sam/IMG_1.png
+```
+
+The library lives in the config folder under `discover/` (`YAP_STUDIO_CONFIG` overrides
+the folder), with an optional sub-folder per person. Use PNG or JPG screenshots of the
+3-column Discover grid. `add` finds one cover-sized tile in each screenshot and saves the
+box in a small `.tile.json` file beside the copy. If it cannot find the grid, it skips that
+screenshot and says why. Pass `--tile X0,Y0,X1,Y1` to set the box yourself; adding the
+same file again replaces its copy and box.
+
+A cover with no feed of its own shows up to three library screenshots with the cover in
+the tile: the Discover tiles in mix and match, and the **In your feed** strip for a
+single image. Each cover gets its own pick, and the same pick after a reload. A cover's own
+`feed` entries or feed mockups always win. Library screenshots stay on this computer: they
+are not copied into projects, offline downloads, workspace zips or feedback exports.
+
 ## Several videos
 
 Pass several files or a directory to review them on one server:

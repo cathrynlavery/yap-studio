@@ -1,0 +1,2 @@
+- Keep a local library of Discover screenshots with `yap-studio discover add`, `list` and `remove`; each screenshot's cover tile is found automatically.
+- Covers without a feed of their own preview up to three library screenshots, a different pick for each cover.
