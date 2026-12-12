@@ -13,7 +13,7 @@ from yap_studio.brief import approve_brief, update_brief
 from yap_studio.checks.brief_checks import SCHEMA as BRIEF_SCHEMA
 from yap_studio.checks.model import CHECK_IDS
 from yap_studio.report import TOP_LEVEL_KEYS, summarize
-from yap_studio.verify import verify
+from yap_studio.verify import _verify, verify
 
 
 def _write_json(path: Path, data: object) -> Path:
@@ -286,3 +286,42 @@ def test_verify_corrupt_brief_is_reported_under_not_checked(
     assert report["brief"]["reason"].startswith("cannot read the brief:")
     assert "Not checked:" in report["summary"]["text"]
     assert f"  Brief: {report['brief']['reason']}" in report["summary"]["text"]
+
+
+def test_verify_with_explicit_project_dir_runs_brief_for_assemble_work_render(
+    short_vertical_render: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "project"
+    words = [
+        ("Stop", 0.1, 0.5),
+        ("wasting", 0.5, 1.0),
+        ("hours", 1.0, 1.5),
+        ("try", 2.8, 3.2),
+        ("today", 3.2, 3.8),
+    ]
+    _make_project(root, short_vertical_render, words=words)
+    update_brief(
+        root,
+        {
+            "hook": "Stop wasting hours",
+            "ask": "Try it today",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 5,
+        },
+    )
+    update_brief(root, {"notes": "Second revision"})
+
+    temp_render = root / ".yap" / "work" / "assemble-test" / "sample-video.mp4"
+    temp_render.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(short_vertical_render, temp_render)
+
+    report = _verify(str(temp_render), asr="none", loudness="note", project_dir=root)
+    assert report["brief"]["ran"] is True
+    assert report["brief"]["revision"] == 2
+    assert report["brief"]["source"] == "plans/brief.json"
+    assert report["brief"]["met"] == 4
+    assert report["brief"]["total"] == 4
+
+    standalone = verify(str(temp_render), asr="none", loudness="note")
+    assert standalone["brief"]["ran"] is False
+    assert standalone["brief"]["reason"] == "no project next to this render"

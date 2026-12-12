@@ -1441,6 +1441,7 @@ def test_assembly_renders_transition_from_retained_cut_and_records_window(
 
     def verify_final(*args: Any, **kwargs: Any) -> dict:
         assert kwargs["transitions"] == [TransitionWindow(60, 54, 66, item.id)]
+        assert Path(kwargs["project_dir"]).resolve() == project.resolve()
         verified.append(args[0])
         return {"status": "pass"}
 
@@ -1483,6 +1484,7 @@ def test_final_verify_receives_click_stem_when_present(
     monkeypatch.setattr(stage, "verify", verify_final)
     stage.assemble(project)
     assert len(seen) == 1
+    assert Path(seen[0]["project_dir"]).resolve() == project.resolve()
     assert ("click_audio" in seen[0]) is (bed or effects)
     assert ("words_audio" in seen[0]) is effects
     if effects:

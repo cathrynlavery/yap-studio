@@ -801,3 +801,77 @@ def test_brief_inputs_discovery_live_version_and_errors(tmp_path: Path) -> None:
     assert brief is None and words is None and hook_text is None
     assert source == "plans/brief.json"
     assert skip_reason is not None and skip_reason.startswith("cannot read the brief: ")
+
+
+def test_brief_inputs_explicit_project_dir(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    _write_json(
+        root / "project.json",
+        {
+            "schema": "yap-studio/project@1",
+            "name": "sample-video",
+            "takes": [{"id": "t1", "path": "takes/t1.mp4"}],
+        },
+    )
+    update_brief(
+        root,
+        {
+            "hook": "Explicit project hook",
+            "ask": "Try it today",
+            "length_s": 45,
+        },
+    )
+    _write_json(
+        root / "cut" / "cut-words.json",
+        {
+            "schema": "yap-studio/cut-words@1",
+            "time_base": "output",
+            "words_sha256": {"t1": "a" * 64},
+            "words": [
+                {
+                    "id": "t1:0", "segment": "s1", "text": "Explicit",
+                    "start": 0.1, "end": 0.5, "conf": 0.9,
+                }
+            ],
+        },
+    )
+    temp_media = root / ".yap" / "work" / "assemble-test" / "sample-video.mp4"
+    temp_media.parent.mkdir(parents=True)
+    temp_media.write_bytes(b"mp4")
+
+    # Without project_dir, four levels below root does not reach project.json.
+    assert brief_inputs(temp_media) == (
+        None,
+        None,
+        None,
+        None,
+        "no project next to this render",
+    )
+
+    brief, words, hook_text, source, skip_reason = brief_inputs(temp_media, project_dir=root)
+    assert skip_reason is None
+    assert source == "plans/brief.json"
+    assert brief is not None and brief.hook == "Explicit project hook"
+    assert words is not None and [w.text for w in words] == ["Explicit"]
+    assert hook_text is None
+
+    # Media outside root also resolves live brief when project_dir is provided.
+    outside = tmp_path / "elsewhere" / "clip.mp4"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(b"mp4")
+    brief, words, hook_text, source, skip_reason = brief_inputs(outside, project_dir=root)
+    assert skip_reason is None
+    assert source == "plans/brief.json"
+    assert brief is not None and brief.hook == "Explicit project hook"
+    assert words is not None and [w.text for w in words] == ["Explicit"]
+
+    # Folder without project.json returns the standard skip reason.
+    not_a_project = tmp_path / "empty"
+    not_a_project.mkdir()
+    assert brief_inputs(temp_media, project_dir=not_a_project) == (
+        None,
+        None,
+        None,
+        None,
+        "no project next to this render",
+    )

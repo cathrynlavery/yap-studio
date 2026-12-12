@@ -505,16 +505,22 @@ def load_hook_text(root: Path) -> str | None:
 
 def brief_inputs(
     media: Path,
+    project_dir: str | Path | None = None,
 ) -> tuple[Brief | None, tuple[CutWord, ...] | None, str | None, str | None, str | None]:
     """Locate the brief, kept words, and chosen text hook for a render path."""
     resolved = Path(media).resolve()
-    root = _project_root_for(resolved)
+    if project_dir is not None:
+        candidate = Path(project_dir).resolve()
+        root = candidate if (candidate / "project.json").is_file() else None
+    else:
+        root = _project_root_for(resolved)
     if root is None:
         return None, None, None, None, "no project next to this render"
 
-    rel = resolved.relative_to(root)
+    rel = resolved.relative_to(root) if resolved.is_relative_to(root) else None
     if (
-        len(rel.parts) == 3
+        rel is not None
+        and len(rel.parts) == 3
         and rel.parts[0] == "versions"
         and _VERSION_ID_RE.fullmatch(rel.parts[1]) is not None
     ):

@@ -616,6 +616,7 @@ def _verify(
     transitions: Sequence[TransitionWindow | Mapping[str, Any]] | None = None,
     click_audio: str | Path | None = None,
     words_audio: str | Path | None = None,
+    project_dir: str | Path | None = None,
 ) -> dict:
     """Verify internal transition windows while retaining every audio join check."""
     del strict  # Exit policy belongs to report.exit_code; keep this public parameter.
@@ -866,7 +867,9 @@ def _verify(
                     if check.startswith("platform."):
                         coverage[check] = {"ran": True, "reason": None}
 
-            brief, brief_words, hook_text, brief_source, brief_skip = brief_inputs(media_path)
+            brief, brief_words, hook_text, brief_source, brief_skip = brief_inputs(
+                media_path, project_dir=project_dir
+            )
             if brief is not None:
                 brief_findings, brief_section = check_brief(
                     brief,

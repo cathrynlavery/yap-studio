@@ -1785,6 +1785,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                                 asr_model=context.project.asr.get("model"),
                                 loudness="check" if policy["mode"] == "loudnorm" else "note",
                                 loudness_target=policy.get("integrated_lufs", -14), detail="full",
+                                project_dir=root,
                                 **({"click_audio": str(click_stem)}
                                    if click_stem is not None else {}),
                                 **({"words_audio": str(words_stem)}
