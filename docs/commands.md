@@ -50,6 +50,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `brand fonts` | Manage creator font files. |
 | `taste check`, `learn`, `show`, `approve`, `reject`, `revoke`, `add-proposal`, `propose` | Inspect and decide creator taste preferences. |
 | `media add`, `list`, `show`, `sheet`, `sound`, `describe`, `pick`, `inventory` | Catalog your own clips and images. |
+| `media used`, `unused`, `where`, `backfill` | See which takes and B-roll went into which saved versions. |
 | `broll suggest`, `plan` | Suggest and plan supporting catalog media. |
 | `stock search REQUESTS.json --cut-words FILE [--style SPEC] [--project DIR] [--per-phrase N] [--json]` | Show stock choices for gaps in your footage on a pick sheet. |
 | `stock get DIR --pick CODE [--pick CODE ...] [--sheet sN] --yes [--json]` | Download the stock clips the creator approved. |
@@ -135,6 +136,10 @@ without copying media and leaving existing short folders alone.
 | `timeline show [DIR] [--json]` | Shows merged elements with their output frames, seconds and payloads. |
 | `timeline check [DIR] [--json]` | Checks anchors, media hashes, lengths and overlaps against the current cut and style. |
 | `media sound ID [--json] [--top N]` | Finds loud moments and saved speech phrases in a cataloged clip. |
+| `media used [--since DATE] [--json]` | Lists cataloged media that saved versions used, with the project, version and source seconds. |
+| `media unused [--folder FOLDER] [--since DATE] [--until DATE] [--type TYPE] [--json]` | Lists cataloged media no saved version has used. See [editing.md](editing.md#footage-library). |
+| `media where FILE [--json]` | Shows which saved versions used one file, even after it was moved or renamed. |
+| `media backfill [DIR ...] [--json]` | Records the sources of versions saved before the footage library existed. |
 
 ## Voice fixes
 

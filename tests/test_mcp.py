@@ -106,8 +106,14 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
         "discover",
         "version_rollback",
         "version_mix",
+        "media_used",
+        "media_unused",
+        "media_where",
+        "media_backfill",
     ]
-    assert [tool.name for tool in listed.tools] == expected_tools
+    listed_names = [tool.name for tool in listed.tools]
+    assert listed_names == list(REGISTRY)
+    assert set(expected_tools) <= set(listed_names)
     assert REGISTRY["verify"].fn is verify
     tools = {tool.name: tool for tool in listed.tools}
     for name in expected_tools:
@@ -392,19 +398,7 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
         send(initialized_notification)
         send(tools_request)
         tools_reply = read_until_reply(2)
-        assert [tool["name"] for tool in tools_reply["result"]["tools"]] == [
-            "verify",
-            "brief_show",
-            "brief_set",
-            "brief_approve",
-            "disk",
-            "archive",
-            "restore",
-            "version_changes",
-            "discover",
-            "version_rollback",
-            "version_mix",
-        ]
+        assert [tool["name"] for tool in tools_reply["result"]["tools"]] == list(REGISTRY)
 
         process.stdin.close()
         remaining = deadline - time.monotonic()

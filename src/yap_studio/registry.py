@@ -14,6 +14,7 @@ from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
 from yap_studio.feedback.release import version_mix, version_rollback
+from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 from yap_studio.verify import verify
 
 _EMPTY = inspect.Parameter.empty
@@ -199,6 +200,10 @@ _CHANGES_DOC = inspect.getdoc(changes_report) or ""
 _DISCOVER_DOC = inspect.getdoc(discover) or ""
 _VERSION_ROLLBACK_DOC = inspect.getdoc(version_rollback) or ""
 _VERSION_MIX_DOC = inspect.getdoc(version_mix) or ""
+_MEDIA_USED_DOC = inspect.getdoc(media_used) or ""
+_MEDIA_UNUSED_DOC = inspect.getdoc(media_unused) or ""
+_MEDIA_WHERE_DOC = inspect.getdoc(media_where) or ""
+_MEDIA_BACKFILL_DOC = inspect.getdoc(media_backfill) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -294,6 +299,36 @@ REGISTRY: dict[str, Op] = {
             "Writes edit.json, removals.json, timeline lanes, project.json, the style file, "
             "plans/text-hook.json and versions/mix.json from the chosen versions' snapshots; "
             "never writes the current-version pointer. Renders nothing; run yap-studio run next."
+        ),
+    ),
+    "media_used": Op(
+        "media_used",
+        media_used,
+        summary=_MEDIA_USED_DOC.splitlines()[0],
+        side_effects="Reads the local media catalog only.",
+    ),
+    "media_unused": Op(
+        "media_unused",
+        media_unused,
+        summary=_MEDIA_UNUSED_DOC.splitlines()[0],
+        side_effects="Reads the local media catalog only.",
+    ),
+    "media_where": Op(
+        "media_where",
+        media_where,
+        summary=_MEDIA_WHERE_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the file and the local media catalog; hashes the file when the catalog "
+            "does not know it."
+        ),
+    ),
+    "media_backfill": Op(
+        "media_backfill",
+        media_backfill,
+        summary=_MEDIA_BACKFILL_DOC.splitlines()[0],
+        side_effects=(
+            "Reads saved project versions. Writes usage to the local media catalog and adds "
+            "source files not catalogued yet."
         ),
     ),
 }

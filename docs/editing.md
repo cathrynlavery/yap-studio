@@ -204,6 +204,27 @@ version is approved. `yap-studio restore ARCHIVE DIR` unpacks into a new or empt
 checking that every take still matches its saved size and SHA-256 hash. If a take is missing or
 changed, restore refuses before writing anything; otherwise run `yap-studio run DIR` to rebuild.
 
+## Footage library
+
+Each time a version is saved, the media catalog records which raw takes and which B-roll it
+used: the project, the version and the source seconds. Files are matched by their content, so a
+clip you moved or renamed is still the same clip. A take or B-roll file that is not in the
+catalog yet is added the way `yap-studio media add` would. If the catalog cannot be read, the
+version still saves and one warning says the library was not updated.
+
+- `yap-studio media used` lists every cataloged item a saved version used, newest first.
+  `--since 2026-12-01` keeps only versions saved on or after that date.
+- `yap-studio media unused` lists cataloged items no saved version has used. Filter with
+  `--folder FOLDER` (an exported Photos album is a folder), `--since` and `--until` on the date
+  the media was shot (or added, when the file has no date), and `--type clip|photo|screenshot|
+  screen_recording`.
+- `yap-studio media where FILE` says whether a file is cataloged and which versions used it.
+- `yap-studio media backfill [DIR ...]` records versions saved before this existed. With no
+  folders it scans every project the review page knows. Running it again changes nothing.
+
+The record lives only in the catalog in your own settings folder. Nothing about it goes into
+projects, exports, workspace zips or feedback reports.
+
 ## Timeline elements
 
 Timeline element kinds include `title`, `chapter`, `graphic`, `insert`, `overlay`,

@@ -16,6 +16,7 @@ from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
 from yap_studio.feedback.release import version_mix, version_rollback
+from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
@@ -394,3 +395,43 @@ def test_version_rollback_and_mix_registry_schemas_and_cli_drift() -> None:
             assert mix_actions[param.name].option_strings == []
         else:
             assert f"--{param.name.replace('_', '-')}" in mix_actions[param.name].option_strings
+
+
+def test_media_usage_operations_schema_and_cli_drift() -> None:
+    specs = (
+        ("media_used", media_used, "used", []),
+        ("media_unused", media_unused, "unused", []),
+        ("media_where", media_where, "where", ["file"]),
+        ("media_backfill", media_backfill, "backfill", []),
+    )
+    parser = _parser()
+    subparsers = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    media_parser = subparsers.choices["media"]
+    media_subparsers = next(
+        action for action in media_parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+
+    for op_name, fn, subcommand, required in specs:
+        op = REGISTRY[op_name]
+        assert op.fn is fn
+        schema = op.input_schema()
+        assert schema["type"] == "object"
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == required
+        assert list(schema["properties"]) == list(inspect.signature(fn).parameters)
+        assert all(prop.get("description") for prop in schema["properties"].values())
+
+        subparser = media_subparsers.choices[subcommand]
+        actions = {action.dest: action for action in subparser._actions}
+        for param in op.params():
+            assert param.name in actions
+            action = actions[param.name]
+            if param.name in {"file", "projects"}:
+                assert action.option_strings == []
+            elif param.name == "media_type":
+                assert "--type" in action.option_strings
+                assert action.choices == param.enum
+            else:
+                assert f"--{param.name.replace('_', '-')}" in action.option_strings
