@@ -235,7 +235,7 @@ def _record_version(project_dir: Path, manifest: VersionManifest) -> dict:
             if "used" in item:
                 item["used"] = [
                     entry for entry in item["used"]
-                    if (entry["project"], entry["version"]) != (manifest.project, manifest.id)
+                    if (entry["project_dir"], entry["version"]) != (project_dir_str, manifest.id)
                 ]
         by_hash = {item["sha256"]: item for item in doc["items"]}
         recorded: list[dict[str, str]] = []

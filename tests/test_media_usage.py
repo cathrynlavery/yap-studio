@@ -235,7 +235,7 @@ def test_record_on_save_adds_take_and_broll_with_ranges(
     }]
 
 
-def test_record_version_usage_is_idempotent_and_updates_moved_project_dir(
+def test_record_version_usage_is_idempotent_and_moved_project_dir_adds_a_record(
     tmp_path: Path, sample_take: Path, sample_broll: Path,
 ) -> None:
     root, _, take_sha = _make_project(tmp_path, sample_take)
@@ -266,10 +266,11 @@ def test_record_version_usage_is_idempotent_and_updates_moved_project_dir(
     moved_project.mkdir()
     record_version_usage(moved_project, manifest)
     items = {item["sha256"]: item for item in list_items()}
-    assert len(items[take_sha]["used"]) == 1
-    assert items[take_sha]["used"][0]["project_dir"] == str(moved_project.resolve())
-    assert len(items[broll_sha]["used"]) == 1
-    assert items[broll_sha]["used"][0]["project_dir"] == str(moved_project.resolve())
+    expected_dirs = {str(root.resolve()), str(moved_project.resolve())}
+    assert len(items[take_sha]["used"]) == 2
+    assert {entry["project_dir"] for entry in items[take_sha]["used"]} == expected_dirs
+    assert len(items[broll_sha]["used"]) == 2
+    assert {entry["project_dir"] for entry in items[broll_sha]["used"]} == expected_dirs
 
 
 def test_identical_render_bytes_across_versions_and_projects_preserve_usage(
@@ -304,6 +305,32 @@ def test_identical_render_bytes_across_versions_and_projects_preserve_usage(
         ("project-b", "v1"),
     }
     assert len(items[take_sha]["used"]) == 4
+
+
+def test_same_project_name_in_different_folders_preserves_both_v1_uses(
+    tmp_path: Path, sample_take: Path,
+) -> None:
+    root_one, take_one, take_sha_one = _make_project(tmp_path / "one", sample_take, name="demo")
+    root_two, _, take_sha_two = _make_project(tmp_path / "two", sample_take, name="demo")
+    assert take_sha_one == take_sha_two
+
+    save_version(root_one, now=lambda: NOW)
+    save_version(root_two, now=lambda: datetime(2026, 10, 6, 22, 0, tzinfo=UTC))
+
+    items = {item["sha256"]: item for item in list_items()}
+    assert set(items) == {take_sha_one}
+    used = items[take_sha_one]["used"]
+    expected_dirs = {str(root_one.resolve()), str(root_two.resolve())}
+    assert len(used) == 2
+    assert {(entry["project_dir"], entry["version"]) for entry in used} == {
+        (str(root_one.resolve()), "v1"),
+        (str(root_two.resolve()), "v1"),
+    }
+
+    uses = media_where(str(take_one))["uses"]
+    assert len(uses) == 2
+    assert {entry["project_dir"] for entry in uses} == expected_dirs
+    assert media_unused()["items"] == []
 
 
 def test_moved_and_deleted_catalogued_files_match_by_identity(
