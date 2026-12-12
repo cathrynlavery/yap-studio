@@ -1,0 +1,1 @@
+- A footage library: each saved version records which takes and B-roll it used and which seconds, so `yap-studio media used`, `unused` and `where FILE` find a shot you already used or never used; `media backfill` records older versions. Also MCP tools.

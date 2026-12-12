@@ -325,7 +325,9 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
      item run `yap-studio media sheet ID`, look at the sheet, write
      `{"schema": "yap-studio/media-description@1", "description": "...", "tags": [...]}`,
      and run `yap-studio media describe --file FILE ID`.
-   - B-roll. `yap-studio broll suggest --cut-words DIR/cut/cut-words.json --style STYLE`
+   - B-roll. First run `yap-studio media unused --json` and prefer those items; avoid a shot
+     `yap-studio media used --since DATE --json` shows in a recent video unless the creator asks
+     for it. `yap-studio broll suggest --cut-words DIR/cut/cut-words.json --style STYLE`
      ranks catalog items against the words. Choose, then write `DIR/plans/broll.json`
      (`yap-studio/broll-requests@1`: `id` starting `broll-`, `item`, a word `start`, an
      `end` or `hold_s`, and `kind` `insert` or `overlay`). Run `yap-studio broll plan

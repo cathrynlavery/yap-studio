@@ -262,7 +262,10 @@ the creator can change it. If `yap-studio status DIR` says B-roll is not chosen 
 B-roll comes only from the video's `broll_sources`, which `yap-studio status DIR` shows: `folder`
 is the inbox or a folder the creator points to, `album` is a Photos album through
 `yap-studio media album`, and `stock` is stock clips the creator approves one by one (Stock in
-the edit skill). An empty list means none: add no B-roll unless a review comment asks for it. A
+the edit skill). An empty list means none: add no B-roll unless a review comment asks for it.
+Before searching for B-roll, run `yap-studio media unused` (add `--folder` for the video's
+source) and pick from it first. Skip a shot that `yap-studio media used --since DATE` shows in a
+recent video unless the creator asks for it. A
 screen recording that is the picture is not B-roll. Screenshots of sites the creator mentions
 are not in this version; if asked, say so and offer their own media. Generated pictures are
 not a B-roll source. When the style allows them, the agent first asks
