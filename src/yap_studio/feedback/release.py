@@ -932,3 +932,56 @@ def approved_version(project_dir: Path, *, verify_media: bool = True) -> Version
     """Return the approved version, optionally verifying its saved media file."""
     record = approval_record(project_dir, verify_media=verify_media)
     return load_version(project_dir, record["version"]) if record else None
+
+
+def version_rollback(project: str, version: str) -> dict:
+    """Go back to a saved version: restore its cut, graphics, style, captions, text hook, \
+music and grade.
+
+    Args:
+        project: Path to the Yap Studio project folder.
+        version: Saved version id to restore (for example "v1").
+    """
+    return rollback(Path(project), version)
+
+
+def version_mix(
+    project: str,
+    cut: str | None = None,
+    captions: str | None = None,
+    graphics: str | None = None,
+    style: str | None = None,
+    text_hook: str | None = None,
+    music: str | None = None,
+    grade: str | None = None,
+    allow_dropped: bool = False,
+) -> dict:
+    """Mix parts of saved versions into the project, for example one version's cut \
+with another's captions.
+
+    Args:
+        project: Path to the Yap Studio project folder.
+        cut: Saved version id for the words and cuts (for example "v1"). Defaults to the
+            project's current one.
+        captions: Saved version id for the caption look from the style (for example "v2").
+            Defaults to the project's current one.
+        graphics: Saved version id for the timeline layers such as cards, B-roll, zooms and
+            sounds. Defaults to the project's current one.
+        style: Saved version id for the style. Defaults to the project's current one.
+        text_hook: Saved version id for the text hook. Defaults to the project's current one.
+        music: Saved version id for the music. Defaults to the project's current one.
+        grade: Saved version id for the colour grade. Defaults to the project's current one.
+        allow_dropped: Leave out graphics anchored to words removed by the chosen cut instead of
+            failing.
+    """
+    candidates = {
+        "cut": cut,
+        "captions": captions,
+        "graphics": graphics,
+        "style": style,
+        "text_hook": text_hook,
+        "music": music,
+        "grade": grade,
+    }
+    parts = {name: version for name, version in candidates.items() if version is not None}
+    return mix(Path(project), parts, allow_dropped=allow_dropped)

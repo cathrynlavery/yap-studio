@@ -61,11 +61,41 @@ def _versions(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(result, ensure_ascii=False))
             elif args.version_command == "rollback":
-                print(f"Current version: {result['version']}. Run cut again before saving.")
+                print(
+                    f"Current version: {result['version']}. Restored its cut, graphics, style "
+                    "and settings. Run cut again before saving."
+                )
                 if result["not_restored"]:
                     print(f"Not restored: {', '.join(result['not_restored'])}")
             else:
                 print(f"Approved {result['version']} ({result['report_status'] or 'no status'})")
+        elif args.version_command == "mix":
+            from yap_studio.feedback.release import version_mix
+
+            result = version_mix(
+                args.project,
+                cut=args.cut,
+                captions=args.captions,
+                graphics=args.graphics,
+                style=args.style,
+                text_hook=args.text_hook,
+                music=args.music,
+                grade=args.grade,
+                allow_dropped=args.allow_dropped,
+            )
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False))
+            else:
+                mixed = ", ".join(
+                    f"{part.replace('_', ' ')} from {version}"
+                    for part, version in result["parts"].items()
+                )
+                print(f"Mixed: {mixed}.")
+                if result["dropped"]:
+                    print(f"Left out: {', '.join(result['dropped'])}")
+                if result["not_restored"]:
+                    print(f"Not restored: {', '.join(result['not_restored'])}")
+                print(f"Next: yap-studio run {shlex.quote(args.project)}")
         elif args.version_command == "current":
             from yap_studio.feedback.release import approved_version
             from yap_studio.feedback.versions import current_version
@@ -359,6 +389,18 @@ def register(subparsers: argparse._SubParsersAction) -> None:
             command.add_argument("version", metavar="vK")
         command.add_argument("--json", action="store_true")
         command.set_defaults(func=_versions)
+    mix_cmd = commands.add_parser("mix", help="mix parts of saved versions, then run to render")
+    mix_cmd.add_argument("project", metavar="PROJECT")
+    mix_cmd.add_argument("--cut", metavar="vK")
+    mix_cmd.add_argument("--captions", metavar="vK")
+    mix_cmd.add_argument("--graphics", metavar="vK")
+    mix_cmd.add_argument("--style", metavar="vK")
+    mix_cmd.add_argument("--text-hook", metavar="vK")
+    mix_cmd.add_argument("--music", metavar="vK")
+    mix_cmd.add_argument("--grade", metavar="vK")
+    mix_cmd.add_argument("--allow-dropped", action="store_true")
+    mix_cmd.add_argument("--json", action="store_true")
+    mix_cmd.set_defaults(func=_versions)
     feedback = subparsers.add_parser(
         "feedback", help="record product feedback or handle video review notes",
         description='Record product feedback: yap-studio feedback "TEXT" [--step STEP] '

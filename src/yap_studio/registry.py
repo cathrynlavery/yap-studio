@@ -12,6 +12,7 @@ from yap_studio.brief import brief_approve, brief_set, brief_show
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
+from yap_studio.feedback.release import version_mix, version_rollback
 from yap_studio.verify import verify
 
 _EMPTY = inspect.Parameter.empty
@@ -194,6 +195,8 @@ _DISK_DOC = inspect.getdoc(disk) or ""
 _ARCHIVE_DOC = inspect.getdoc(archive) or ""
 _RESTORE_DOC = inspect.getdoc(restore) or ""
 _CHANGES_DOC = inspect.getdoc(changes_report) or ""
+_VERSION_ROLLBACK_DOC = inspect.getdoc(version_rollback) or ""
+_VERSION_MIX_DOC = inspect.getdoc(version_mix) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -260,6 +263,26 @@ REGISTRY: dict[str, Op] = {
         side_effects=(
             "Reads the project's saved versions, feedback batches and review replies. "
             "Writes nothing."
+        ),
+    ),
+    "version_rollback": Op(
+        "version_rollback",
+        version_rollback,
+        summary=_VERSION_ROLLBACK_DOC.splitlines()[0],
+        side_effects=(
+            "Writes edit.json, removals.json, timeline lanes, project.json, the style file and "
+            "plans/text-hook.json from the version's snapshots, and the current-version pointer. "
+            "Renders nothing."
+        ),
+    ),
+    "version_mix": Op(
+        "version_mix",
+        version_mix,
+        summary=_VERSION_MIX_DOC.splitlines()[0],
+        side_effects=(
+            "Writes edit.json, removals.json, timeline lanes, project.json, the style file, "
+            "plans/text-hook.json and versions/mix.json from the chosen versions' snapshots; "
+            "never writes the current-version pointer. Renders nothing; run yap-studio run next."
         ),
     ),
 }
