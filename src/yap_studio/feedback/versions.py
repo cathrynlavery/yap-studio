@@ -24,7 +24,14 @@ from yap_studio.feedback.audio import media_envelope, parse_envelope
 from yap_studio.plan import snap_frame
 from yap_studio.project import load_project
 from yap_studio.project.lock import project_lock
-from yap_studio.project.model import Brief, CutWords, Edit, load_cut_words, parse_document
+from yap_studio.project.model import (
+    Brief,
+    CutWords,
+    Edit,
+    TextHook,
+    load_cut_words,
+    parse_document,
+)
 from yap_studio.project.receipts import projection_sha256, read_receipt
 from yap_studio.project.status import ProjectContext
 from yap_studio.receipt import sha256_file
@@ -38,6 +45,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _RULE_ID = re.compile(r"r-[0-9a-f]{12}\Z")
 _LAYER_KINDS = ("caption", "title", "chapter", "graphic", "insert", "overlay", "background",
                 "zoom", "caption_gap", "music_level")
+_TEXT_HOOK_KINDS = ("text_hook", "opening")
 
 
 class VersionError(YapError):
@@ -76,6 +84,7 @@ class VersionManifest:
     media: dict
     qa: dict | None
     snapshots: dict
+    changes: list | None = None
 
     @property
     def number(self) -> int:
@@ -89,7 +98,7 @@ class VersionManifest:
 
     def to_dict(self) -> dict:
         """Return the manifest JSON without the runtime folder path."""
-        return copy.deepcopy({
+        data = {
             "schema": VERSION_SCHEMA,
             "project": self.project,
             "id": self.id,
@@ -99,7 +108,10 @@ class VersionManifest:
             "media": self.media,
             "qa": self.qa,
             "snapshots": self.snapshots,
-        })
+        }
+        if self.changes is not None:
+            data["changes"] = self.changes
+        return copy.deepcopy(data)
 
 
 def _read_json(path: Path) -> object:
@@ -286,6 +298,37 @@ def _taste_snapshot(data: object) -> dict:
     return copy.deepcopy(data)
 
 
+def _text_hook_snapshot(data: object) -> dict:
+    data = _fields(data, {"chosen", "kind", "whole_video"})
+    chosen = data["chosen"]
+    if chosen is not None and not _string(chosen):
+        raise ValueError("text_hook chosen must be a nonempty string or null")
+    if not isinstance(data["kind"], str) or data["kind"] not in _TEXT_HOOK_KINDS:
+        raise ValueError("text_hook kind must be text_hook or opening")
+    if type(data["whole_video"]) is not bool:
+        raise ValueError("text_hook whole_video must be a boolean")
+    return copy.deepcopy(data)
+
+
+def _music_snapshot(data: object) -> dict:
+    data = _fields(data, {"mode", "file", "description", "sha256"})
+    if not _string(data["mode"]):
+        raise ValueError("music mode must be a nonempty string")
+    if data["file"] is not None and not isinstance(data["file"], str):
+        raise ValueError("music file must be a string or null")
+    if data["description"] is not None and not isinstance(data["description"], str):
+        raise ValueError("music description must be a string or null")
+    if data["sha256"] is not None and not _digest(data["sha256"]):
+        raise ValueError("music sha256 must be a SHA256 digest or null")
+    return copy.deepcopy(data)
+
+
+def _grade_snapshot(data: object) -> dict | None:
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("grade snapshot must be an object or null")
+    return copy.deepcopy(data)
+
+
 def _render_taste_pin(taste: Mapping[str, Any], source_hash: str) -> dict:
     try:
         if not isinstance(taste, Mapping):
@@ -313,13 +356,27 @@ def _render_taste_pin(taste: Mapping[str, Any], source_hash: str) -> dict:
         ) from exc
 
 
+def _parse_changes(data: object) -> list:
+    if not isinstance(data, list):
+        raise ValueError("changes must be an array")
+    for item in data:
+        if (not isinstance(item, dict)
+                or not _string(item.get("kind"))
+                or not _string(item.get("text"))):
+            raise ValueError("each change must be an object with string kind and text")
+    return copy.deepcopy(data)
+
+
 def _manifest(path: Path) -> VersionManifest:
     filename = path / "manifest.json"
     data = _read_json(filename)
     try:
-        data = _fields(data, {
+        keys = {
             "schema", "project", "id", "parent", "created_at", "note", "media", "qa", "snapshots"
-        })
+        }
+        if isinstance(data, dict) and "changes" in data:
+            keys.add("changes")
+        data = _fields(data, keys)
         if data["schema"] != VERSION_SCHEMA or not _string(data["project"]):
             raise ValueError("invalid schema or project name")
         if data["id"] != path.name or _VERSION_ID.fullmatch(path.name) is None:
@@ -356,7 +413,10 @@ def _manifest(path: Path) -> VersionManifest:
             "style", "taste"
         }
         # Earlier versions have no delivery evidence or saved check report.
-        for optional in ("voice_envelope", "verify", "caption_layout", "brief", "brief_checks"):
+        for optional in (
+            "voice_envelope", "verify", "caption_layout", "brief", "brief_checks", "text_hook",
+            "music", "grade",
+        ):
             if isinstance(data["snapshots"], dict) and optional in data["snapshots"]:
                 snapshot_keys.add(optional)
         snapshots = _fields(data["snapshots"], snapshot_keys)
@@ -370,6 +430,12 @@ def _manifest(path: Path) -> VersionManifest:
             _snapshot(snapshots["brief"], "brief.json")
         if snapshots.get("brief_checks") is not None:
             _snapshot(snapshots["brief_checks"], "brief-checks.json")
+        if snapshots.get("text_hook") is not None:
+            _text_hook_snapshot(snapshots["text_hook"])
+        if "music" in snapshots:
+            _music_snapshot(snapshots["music"])
+        if "grade" in snapshots:
+            _grade_snapshot(snapshots["grade"])
         for key, name in (("edit", "edit.json"), ("spans", "spans.json"),
                           ("cut_words", "cut-words.json"), ("cut_pieces", "cut-pieces.json")):
             _snapshot(snapshots[key], name)
@@ -400,8 +466,9 @@ def _manifest(path: Path) -> VersionManifest:
         if data["qa"] is not None:
             qa = _fields(data["qa"], {"file", "sha256", "status"})
             _snapshot({key: qa[key] for key in ("file", "sha256")}, "qa-report.json")
+        changes = _parse_changes(data["changes"]) if "changes" in data else None
         return VersionManifest(path.resolve(), data["project"], data["id"], data["parent"],
-                               stamp, data["note"], media, data["qa"], snapshots)
+                               stamp, data["note"], media, data["qa"], snapshots, changes)
     except (TypeError, ValueError, ZeroDivisionError, OverflowError) as exc:
         raise InputError(str(filename), str(exc)) from exc
 
@@ -716,6 +783,48 @@ def save_version(
                 if (isinstance(layout, dict) and layout.get("media_sha256") == source_hash
                         and isinstance(layout.get("caption_phrases"), dict)):
                     snapshots["caption_layout"] = snapshot(layout_path, "caption_layout.json")
+            if not is_cut:
+                text_hook_path = root / "plans" / "text-hook.json"
+                if text_hook_path.exists():
+                    try:
+                        hook = cast(
+                            TextHook,
+                            parse_document(
+                                "text-hook",
+                                cast(dict, _read_json(text_hook_path)),
+                                filename="plans/text-hook.json",
+                            ),
+                        )
+                    except YapError as exc:
+                        detail = (
+                            f"plans/text-hook.json: {exc.reason}"
+                            if isinstance(exc, InputError)
+                            else str(exc)
+                        )
+                        raise VersionError(
+                            f"Cannot save text hook snapshot: {detail}.",
+                            suggested_action="Fix plans/text-hook.json, then save the version.",
+                        ) from exc
+                    snapshots["text_hook"] = {
+                        "chosen": hook.chosen,
+                        "kind": hook.kind,
+                        "whole_video": hook.whole_video,
+                    }
+                else:
+                    snapshots["text_hook"] = None
+                music_file = project.music.get("file")
+                music_path = root / music_file if music_file else None
+                snapshots["music"] = {
+                    "mode": project.music["mode"],
+                    "file": music_file,
+                    "description": project.music.get("description"),
+                    "sha256": (
+                        sha256_file(music_path)
+                        if music_path is not None and music_path.is_file()
+                        else None
+                    ),
+                }
+                snapshots["grade"] = copy.deepcopy(project.grade)
             if envelope is not None:
                 envelope_path = temporary / "voice-envelope.json"
                 envelope_path.write_text(json.dumps(envelope) + "\n", encoding="utf-8")
@@ -775,13 +884,28 @@ def save_version(
             value = now() if now is not None else datetime.now(UTC)
             if value.tzinfo is None:
                 value = value.replace(tzinfo=UTC)
+            stamp = value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            media_meta = {
+                **media_copy, "source": source_ref, "fps": pieces["fps"],
+                "frame_count": expected_frames,
+                "duration_s": round(float(expected_frames / fps), 4),
+            }
+            parent_id = previous[-1].id if previous else None
+            changes = None
+            if previous:
+                from yap_studio.feedback.changes import diff_versions
+
+                staged = VersionManifest(
+                    temporary, project.name, version_id, parent_id,
+                    stamp, note, media_meta, qa, snapshots,
+                )
+                try:
+                    changes = diff_versions(previous[-1], staged)
+                except YapError:
+                    changes = None
             manifest = VersionManifest(
-                destination, project.name, version_id, previous[-1].id if previous else None,
-                value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), note,
-                {**media_copy, "source": source_ref, "fps": pieces["fps"],
-                 "frame_count": expected_frames,
-                 "duration_s": round(float(expected_frames / fps), 4)},
-                qa, snapshots,
+                destination, project.name, version_id, parent_id,
+                stamp, note, media_meta, qa, snapshots, changes,
             )
             (temporary / "manifest.json").write_text(
                 json.dumps(manifest.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)

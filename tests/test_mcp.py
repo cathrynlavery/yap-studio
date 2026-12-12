@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
+from yap_studio.disk import archive, disk, restore
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
 from yap_studio.verify import verify
@@ -84,14 +85,23 @@ async def _list_tools():
         return await client.list_tools()
 
 
-async def _call_tool(arguments: dict):
+async def _call_tool(arguments: dict, name: str = "verify"):
     async with create_connected_server_and_client_session(build_server()) as client:
-        return await client.call_tool("verify", arguments)
+        return await client.call_tool(name, arguments)
 
 
 def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     listed = asyncio.run(_list_tools())
-    expected_tools = ["verify", "brief_show", "brief_set", "brief_approve"]
+    expected_tools = [
+        "verify",
+        "brief_show",
+        "brief_set",
+        "brief_approve",
+        "disk",
+        "archive",
+        "restore",
+        "version_changes",
+    ]
     assert [tool.name for tool in listed.tools] == expected_tools
     assert REGISTRY["verify"].fn is verify
     tools = {tool.name: tool for tool in listed.tools}
@@ -106,6 +116,68 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     assert loudness["enum"] == ["check", "note"]
     assert loudness["default"] == "check"
     assert "intermediate render" in loudness["description"]
+    for tool, name, fn in (
+        (tools["disk"], "disk", disk),
+        (tools["archive"], "archive", archive),
+        (tools["restore"], "restore", restore),
+    ):
+        tool_mcp_names = set(tool.inputSchema["properties"])
+        tool_registry_names = {param.name for param in REGISTRY[name].params()}
+        tool_signature_names = (
+            set(inspect.signature(fn).parameters) - REGISTRY[name].excluded_params
+        )
+        assert tool_mcp_names == tool_registry_names == tool_signature_names
+    changes_schema = tools["version_changes"].inputSchema
+    assert changes_schema["required"] == ["project"]
+    assert changes_schema["properties"]["from_version"]["anyOf"] == [
+        {"type": "string"}, {"type": "null"},
+    ]
+    assert changes_schema["properties"]["to_version"]["anyOf"] == [
+        {"type": "string"}, {"type": "null"},
+    ]
+
+
+def test_mcp_version_changes_returns_structured_report_and_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_feedback_batch import _cut, _json
+    from test_feedback_locate import WORDS
+
+    from yap_studio.feedback.versions import save_version
+    from yap_studio.project.model import CutWords
+
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "data"))
+    root = tmp_path / "proj"
+    _json(root / "project.json", {
+        "schema": "yap-studio/project@1",
+        "name": "sample-video",
+        "takes": [{"id": "t1", "path": "takes/t1.mp4"}],
+    })
+    _json(root / "edit.json", {
+        "schema": "yap-studio/edit@1",
+        "words_sha256": {},
+        "segments": [],
+        "end_hold_s": 0,
+    })
+    _cut(root)
+    save_version(root)
+    _cut(root, words=CutWords("output", {}, WORDS.words[2:]), label="second")
+    save_version(root)
+
+    result = asyncio.run(_call_tool({"project": str(root)}, name="version_changes"))
+    content = result.structuredContent
+    assert content["success"] is True
+    assert content["project"] == "sample-video"
+    assert content["from"] == "v1"
+    assert content["to"] == "v2"
+    assert content["changes"][0]["kind"] == "cut"
+    assert content["changes"][0]["notes"] == []
+
+    missing = asyncio.run(
+        _call_tool({"project": str(tmp_path / "empty")}, name="version_changes")
+    )
+    assert missing.structuredContent["success"] is False
+    assert missing.structuredContent["error"]["code"] == "invalid_input"
 
 
 @pytest.mark.parametrize("loudness", ["check", "note"])
@@ -287,6 +359,10 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
             "brief_show",
             "brief_set",
             "brief_approve",
+            "disk",
+            "archive",
+            "restore",
+            "version_changes",
         ]
 
         process.stdin.close()

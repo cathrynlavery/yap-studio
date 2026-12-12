@@ -9,7 +9,9 @@ from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from yap_studio.brief import brief_approve, brief_set, brief_show
+from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
+from yap_studio.feedback.changes import changes_report
 from yap_studio.verify import verify
 
 _EMPTY = inspect.Parameter.empty
@@ -188,6 +190,10 @@ def parse_args_block(docstring: str | None) -> dict[str, str]:
 
 
 _VERIFY_DOC = inspect.getdoc(verify) or ""
+_DISK_DOC = inspect.getdoc(disk) or ""
+_ARCHIVE_DOC = inspect.getdoc(archive) or ""
+_RESTORE_DOC = inspect.getdoc(restore) or ""
+_CHANGES_DOC = inspect.getdoc(changes_report) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -220,6 +226,41 @@ REGISTRY: dict[str, Op] = {
         brief_approve,
         summary="Approve a video's brief after the creator agrees.",
         side_effects="Writes approved_at to plans/brief.json.",
+    ),
+    "disk": Op(
+        "disk",
+        disk,
+        summary=_DISK_DOC.splitlines()[0],
+        side_effects=(
+            "Reads project folders and the shared cache. Removes rebuildable outputs only "
+            "with clean and yes."
+        ),
+    ),
+    "archive": Op(
+        "archive",
+        archive,
+        summary=_ARCHIVE_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the project folder and hashes takes. Writes a new archive zip file."
+        ),
+    ),
+    "restore": Op(
+        "restore",
+        restore,
+        summary=_RESTORE_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the archive and hashes referenced takes. Extracts into a new or empty "
+            "directory and updates project.json take paths when needed."
+        ),
+    ),
+    "version_changes": Op(
+        "version_changes",
+        changes_report,
+        summary=_CHANGES_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the project's saved versions, feedback batches and review replies. "
+            "Writes nothing."
+        ),
     ),
 }
 
