@@ -1,4 +1,5 @@
 import {renderTextHook} from './text-hook.mjs';
+import {mountCoverParts} from './cover-parts.mjs';
 import {
   decisionBody, metaText, pendingCount, sentenceText, sourceRows, splitProposals,
   stateText, tasteActions,
@@ -185,6 +186,7 @@ let refreshStatusError = false;
 let loadVersion = 0;
 let selectedVersion = new URLSearchParams(location.search).get('version');
 let switchingVersion = false;
+let coverMixer = null;
 let compareVersion = null;
 let compareOpen = false;
 let matchTimer = null;
@@ -293,6 +295,11 @@ function setOffline(value) {
   el.newComment.disabled = notesLocked() || !review || Boolean(review.media_changed);
   updateComposeSubmit();
   if (review) {
+    // Keep a mounted mixer (and any typed headline) across a disconnect; just freeze it.
+    if (review.cover?.parts) {
+      if (coverMixer) coverMixer.freeze(offline || decisionBusy);
+      else if (!offline) renderCover();
+    }
     renderVersions();
     renderThreads();
     renderSendBar();
@@ -2157,6 +2164,7 @@ function renderDecision() {
     || draftOpen();
   el.fileApprove.hidden = approved || scrapped;
   el.fileApprove.disabled = blocked;
+  if (coverMixer && !coverMixer.ready()) el.fileApprove.disabled = true;
   el.fileApprove.textContent = cover ? 'Approve this cover' : 'Approve this video';
   el.fileScrap.hidden = scrapped;
   el.fileScrap.disabled = blocked;
@@ -2169,6 +2177,10 @@ function renderDecision() {
   el.fileUnscrap.textContent = cover ? 'Undo cover scrap' : 'Undo scrap';
   el.fileSend.disabled = blocked || unsentFixCount() === 0;
   if (nextVideoTimer === null) el.fileDecisionStatus.textContent = fileDecisionText(decision, cover);
+  const choice = decision.approved?.cover_choice;
+  if (choice) {
+    el.fileDecisionStatus.textContent = `Approved: ${choice.look_label} with “${choice.lines.join(' / ')}”`;
+  }
 }
 
 function readListToken() {
@@ -2373,25 +2385,33 @@ async function openNextVideo() {
 
 async function decideFile(action) {
   if (!review?.decision || decisionBusy || offline || review.media_changed || draftOpen()) return;
+  if (action === 'approve' && coverMixer && !coverMixer.ready()) return;
   cancelNextVideo();
   decisionBusy = true;
+  coverMixer?.freeze(true);
   renderDecision();
   let decided = false;
   try {
     const path = action === 'send' ? 'api/rounds'
       : action === 'scrap' || action === 'unscrap' ? 'api/scrap' : 'api/approve';
     const undo = action === 'undo' || action === 'unscrap';
-    const result = await api(path, undo ? {method: 'DELETE'} : {method: 'POST', body: {}});
+    const body = action === 'approve' && coverMixer ? {cover_choice: coverMixer.choice()} : {};
+    const result = await api(path, undo ? {method: 'DELETE'} : {method: 'POST', body});
     review.decision = result.decision;
+    if (review.cover?.parts) review.cover.parts.chosen = result.decision.approved?.cover_choice ?? null;
+    if (result.decision.approved?.cover_choice) {
+      await coverMixer?.show(result.decision.approved.cover_choice);
+    }
     decided = !undo;
     showStatus('');
   } catch (error) {
     showStatus(errorMessage(error));
   } finally {
     decisionBusy = false;
+    coverMixer?.freeze(offline);
     renderDecision();
   }
-  if (decided) await openNextVideo();
+  if (decided && !review.decision.approved?.cover_choice) await openNextVideo();
 }
 
 function renderSendBar() {
@@ -3259,9 +3279,20 @@ function renderCover() {
   el.coverImage.hidden = false;
   el.coverImage.src = versionUrl('media', selectedVersion, token);
   el.coverImage.alt = `Cover: ${review.media.name}`;
-  el.coverFeed.hidden = review.cover.mockups.length === 0;
+  coverMixer?.dispose();
+  coverMixer = null;
+  const partsRoot = $('cover-parts');
+  if (partsRoot) partsRoot.hidden = true;
+  if (review.cover.parts && !offline) {
+    coverMixer = mountCoverParts({parts: review.cover.parts, root: partsRoot,
+      image: el.coverImage, token, isBlocked: draftOpen,
+      onChange: () => { renderDecision(); renderPin(); }});
+    coverMixer.freeze(decisionBusy);
+  }
+  const mockups = coverMixer ? [] : review.cover.mockups;
+  el.coverFeed.hidden = mockups.length === 0;
   el.coverMockups.replaceChildren();
-  for (const mockup of review.cover.mockups) {
+  for (const mockup of mockups) {
     const link = document.createElement('a');
     link.href = versionUrl(mockup.url, selectedVersion, token);
     link.target = '_blank';
@@ -3279,6 +3310,9 @@ function renderCover() {
 }
 
 function leaveCover() {
+  coverMixer?.dispose();
+  coverMixer = null;
+  if ($('cover-parts')) $('cover-parts').hidden = true;
   document.body?.classList?.remove?.('cover-review');
   for (const control of videoOnlyControls) if (control) control.hidden = false;
   if (el.playerPanel) el.playerPanel.setAttribute('aria-label', 'Video player');
@@ -3693,7 +3727,8 @@ async function setupOffline() {
 
 async function submitCompose() {
   if (notesLocked() || composeBusy || !el.composeText.value.trim() || !review) return;
-  const fields = {kind: composeKind, target: composeTarget, text: el.composeText.value};
+  const fields = {kind: composeKind, target: composeTarget,
+    text: (coverMixer?.prefix() ?? '') + el.composeText.value};
   try {
     const request = spellingRequest(composeKind, composeTarget,
       el.spellingFrom.value, el.spellingTo.value);

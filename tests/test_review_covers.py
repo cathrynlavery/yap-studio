@@ -210,3 +210,31 @@ assert.equal(context.sent.start_s, undefined);
 assert.equal(context.sent.end_frame, undefined);
 """)
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("change", [
+    {"look": "../a"}, {"look_label": ""}, {"look_label": "x" * 81},
+    {"words": False}, {"lines": []}, {"lines": ["has\ncontrol"]},
+    {"png": "relative.png"}, {"square": None}, {"extra": True},
+])
+def test_saved_cover_choice_validation(tmp_path, change):
+    import json
+
+    from yap_studio.errors import ValidationError
+    from yap_studio.review.store import ReviewStore
+
+    store = ReviewStore(tmp_path / "data")
+    sha = "a" * 64
+    choice = {"look": "a", "look_label": "Plain", "words": None, "lines": ["Headline"],
+              "png": str(tmp_path / "pick.png"), "square": str(tmp_path / "pick-square.png")}
+    with pytest.raises(ValidationError):
+        store.approve_media(sha, cover_choice={**choice, **change})
+    assert store.decision(sha)["approved"] is None
+    store.approve_media(sha, cover_choice=choice)
+    assert ReviewStore(store.root).decision(sha)["approved"]["cover_choice"] == choice
+    target = store.root / "decisions" / f"{sha}.json"
+    data = json.loads(target.read_text())
+    data["approved"]["cover_choice"].update(change)
+    target.write_text(json.dumps(data))
+    with pytest.raises(InputError):
+        ReviewStore(store.root).decision(sha)

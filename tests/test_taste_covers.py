@@ -442,3 +442,60 @@ def test_bad_decision_source_video_fields(bad: dict) -> None:
     }
     with pytest.raises(TasteError):
         validate_body({**cover_body(), "sources": [source]})
+
+
+def test_choice_proposals_learn_look_and_words_separately():
+    choice = {"look": "a", "look_label": "Bold boxes", "words": "w1",
+              "lines": ["First", "headline"]}
+    proposals = decision_proposals(media_path="option.png", media_sha256="a" * 64,
+                                   decision="approved", comments=(), cover_choice=choice)
+    assert [p["sentence"] for p in proposals] == [
+        "Approved cover look: Bold boxes (a) on option.png. Use this visual style as a reference.",
+        'Approved cover words: "First / headline" on option.png. Use this wording as a reference.',
+    ]
+    look, words = [p["sources"][0] for p in proposals]
+    assert look["cover_part"] == "look" and look["look_id"] == "a"
+    assert words["cover_part"] == "words" and words["lines"] == ["First", "headline"]
+    assert all(p["scope"] == "covers" for p in proposals)
+    choice["lines"] = ["x" * 80] * 4
+    long = decision_proposals(media_path="x" * 240 + ".png", media_sha256="a" * 64,
+                             decision="approved", comments=(), cover_choice=choice)
+    assert all(len(p["sentence"]) <= 280 and len(p["context"]) <= 500 for p in long)
+
+
+def test_choice_proposals_can_be_saved():
+    proposals = record_cover_decision(media_path="option.png", media_sha256="a" * 64,
+                                     decision="approved", cover_choice={
+                                         "look": "a", "look_label": "Plain", "words": None,
+                                         "lines": ["Headline"],
+                                     })
+    assert len(proposals) == 2
+    queued = store.load_proposals().pending
+    assert len(queued) == 2
+    assert {p["id"] for p in queued} == {p["id"] for p in proposals}
+    assert {p["sources"][0]["cover_part"] for p in queued} == {"look", "words"}
+
+
+@pytest.mark.parametrize("metadata", [
+    {"cover_part": "look"}, {"cover_part": "words"}, {"look_id": "look._-1"},
+    {"look_id": "a" * 64}, {"lines": ["x" * 80] * 4},
+    {"cover_part": "look", "look_id": "a"},
+    {"cover_part": "words", "lines": ["First", "headline"]},
+])
+def test_decision_source_cover_metadata(metadata):
+    source = {"type": "decision", "media_sha256": "a" * 64, "media_name": "option.png",
+              "decision": "approved", **metadata}
+    assert validate_body({**cover_body(), "sources": [source]})["sources"] == [source]
+
+
+@pytest.mark.parametrize("metadata", [
+    {"cover_part": "both"}, {"cover_part": None}, {"cover_part": True},
+    {"look_id": ""}, {"look_id": "a" * 65}, {"look_id": "a/b"}, {"look_id": None},
+    {"lines": None}, {"lines": "Headline"}, {"lines": []}, {"lines": ["x"] * 5},
+    {"lines": [""]}, {"lines": ["x" * 81]}, {"lines": [None]}, {"lines": [1]},
+])
+def test_bad_decision_source_cover_metadata(metadata):
+    source = {"type": "decision", "media_sha256": "a" * 64, "media_name": "option.png",
+              "decision": "approved", **metadata}
+    with pytest.raises(TasteError):
+        validate_body({**cover_body(), "sources": [source]})

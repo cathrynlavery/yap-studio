@@ -200,11 +200,22 @@ def _sources(value: Any, location: str) -> None:
             required = ("type", "media_sha256", "media_name", "decision")
             video_keys = ("video_name", "video_sha256", "video_version")
             present = tuple(key for key in video_keys if key in source)
-            data = _object(source, (*required, *present), item)
+            cover_keys = tuple(key for key in ("cover_part", "look_id", "lines") if key in source)
+            data = _object(source, (*required, *present, *cover_keys), item)
             _string(data["media_name"], f"{item}.media_name", minimum=1, maximum=255)
             if any(char in data["media_name"] for char in "/\\\x00"):
                 raise TasteError(f"{item}.media_name", "expected a file name without separators")
             _choice(data["decision"], ("approved", "scrapped"), f"{item}.decision")
+            if "cover_part" in data:
+                _choice(data["cover_part"], ("look", "words"), f"{item}.cover_part")
+            if "look_id" in data:
+                _pattern(data["look_id"], re.compile(r"[A-Za-z0-9._-]{1,64}"), f"{item}.look_id")
+            if "lines" in data:
+                lines = data["lines"]
+                if not isinstance(lines, list) or not 1 <= len(lines) <= 4:
+                    raise TasteError(f"{item}.lines", "expected 1 to 4 lines")
+                for offset, line in enumerate(lines):
+                    _string(line, f"{item}.lines[{offset}]", minimum=1, maximum=80)
             if present:
                 if set(present) != set(video_keys):
                     missing = next(key for key in video_keys if key not in source)
