@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import textwrap
 from pathlib import Path
@@ -9,7 +10,7 @@ from typing import Any, Literal
 
 from yap_studio import __version__
 from yap_studio.checks.brief_checks import brief_line
-from yap_studio.checks.model import CHECK_IDS, Finding, format_time
+from yap_studio.checks.model import BRIEF_CHECK_IDS, CHECK_IDS, Finding, format_time
 
 REPORT_SCHEMA = "yap-studio/verify-report@1"
 TOP_LEVEL_KEYS = [
@@ -34,6 +35,12 @@ _SILENT_BRIEF_SKIP_REASONS = frozenset({
     "no project next to this render",
     "no brief",
 })
+_BRIEF_PLATFORM_CHECKS = (
+    "platform.shape",
+    "platform.duration",
+    "platform.resolution",
+    "platform.fps",
+)
 
 _SEVERITY_ORDER = {"fail": 0, "warn": 1, "info": 2}
 _WHOLE_FILE_CHECKS = {
@@ -111,6 +118,24 @@ _CHECK_LABELS = {
 
 def _finding_dict(finding: Finding | dict[str, Any]) -> dict[str, Any]:
     return finding.to_dict() if isinstance(finding, Finding) else dict(finding)
+
+
+def _finding_sort_key(row: dict[str, Any]) -> tuple[int, float, int]:
+    return (
+        _SEVERITY_ORDER[row["severity"]],
+        float("inf") if row.get("time_s") is None else row["time_s"],
+        row.get("cut") or 0,
+    )
+
+
+def _status_and_counts(finding_rows: list[dict[str, Any]]) -> tuple[str, dict[str, int]]:
+    severities = {row["severity"] for row in finding_rows}
+    status = "fail" if "fail" in severities else "warn" if "warn" in severities else "pass"
+    counts = {
+        severity: sum(row["severity"] == severity for row in finding_rows)
+        for severity in ("fail", "warn", "info")
+    }
+    return status, counts
 
 
 def _check_status(
@@ -219,13 +244,7 @@ def build_report(
         if row["severity"] != "info"
         or coverage.get(row["check"], {"ran": True}).get("ran", True)
     ]
-    finding_rows.sort(
-        key=lambda row: (
-            _SEVERITY_ORDER[row["severity"]],
-            float("inf") if row.get("time_s") is None else row["time_s"],
-            row.get("cut") or 0,
-        )
-    )
+    finding_rows.sort(key=_finding_sort_key)
     check_rows = {
         check: _check_status(check, finding_rows, coverage)
         for check in CHECK_IDS
@@ -282,12 +301,7 @@ def build_report(
         "black": len(structure.black),
         "freeze": len(structure.freeze),
     }
-    severities = {row["severity"] for row in finding_rows}
-    status = "fail" if "fail" in severities else "warn" if "warn" in severities else "pass"
-    counts = {
-        severity: sum(row["severity"] == severity for row in finding_rows)
-        for severity in ("fail", "warn", "info")
-    }
+    status, counts = _status_and_counts(finding_rows)
     result = {
         "schema": REPORT_SCHEMA,
         "tool": {"name": "yap-studio", "version": __version__},
@@ -315,6 +329,59 @@ def build_report(
         "checks": check_rows,
         "receipt": receipt,
     }
+    result["summary"]["text"] = summarize(result)
+    return result
+
+
+def refresh_brief(
+    report: dict[str, Any],
+    findings: list[Finding],
+    section: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of a saved report with only the brief section and findings replaced."""
+    result = copy.deepcopy(report)
+    result["brief"] = copy.deepcopy(section)
+    explicit_platform = result.get("platform") is not None
+    drop_checks = set(BRIEF_CHECK_IDS)
+    if not explicit_platform:
+        drop_checks.update(_BRIEF_PLATFORM_CHECKS)
+    kept_rows = [
+        row for row in result.get("findings", []) if row["check"] not in drop_checks
+    ]
+    new_rows = [
+        row
+        for row in (_finding_dict(finding) for finding in findings)
+        if not (explicit_platform and row["check"].startswith("platform."))
+    ]
+    finding_rows = [*kept_rows, *new_rows]
+    finding_rows.sort(key=_finding_sort_key)
+    if not explicit_platform:
+        platform_row = (
+            section.get("checks", {}).get("brief.platform", {})
+            if isinstance(section, dict)
+            else {}
+        )
+        ran_presets = bool(
+            isinstance(platform_row, dict)
+            and platform_row.get("ran")
+            and platform_row.get("platforms")
+        )
+        preset_coverage = {
+            check: (
+                {"ran": True, "reason": None}
+                if ran_presets
+                else {"ran": False, "reason": "no platform chosen"}
+            )
+            for check in _BRIEF_PLATFORM_CHECKS
+        }
+        checks = result.setdefault("checks", {})
+        for check in _BRIEF_PLATFORM_CHECKS:
+            checks[check] = _check_status(check, finding_rows, preset_coverage)
+    status, counts = _status_and_counts(finding_rows)
+    result["status"] = status
+    result["findings"] = finding_rows
+    result["summary"]["status"] = status
+    result["summary"].update(counts)
     result["summary"]["text"] = summarize(result)
     return result
 

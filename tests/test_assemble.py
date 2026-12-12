@@ -1594,6 +1594,93 @@ def test_final_brief_checks_skip_cleanly_without_brief(
     assert reason == "no brief"
 
 
+def test_changed_brief_refreshes_report_without_render(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Editing the brief refreshes the saved verify report on noop without re-rendering."""
+    update_brief(
+        project,
+        {
+            "point": "Show brief refresh on noop",
+            "audience": "Solo creators",
+            "hook": "First words",
+            "ask": "First words",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 4,
+            "must_say": ["First words"],
+        },
+    )
+    approve_brief(project)
+
+    first = stage.assemble(project)
+    assert first["noop"] is False
+    initial = read_receipt(project / "final")
+    assert initial is not None
+    assert initial["verify"]["brief"]["revision"] == 1
+    assert initial["verify"]["brief"]["checks"]["brief.must_say"]["met"] is True
+
+    update_brief(project, {"must_say": ["First words", "Tickets are on sale"]})
+    approve_brief(project)
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Brief edits must refresh the report without re-rendering or full verify")
+
+    monkeypatch.setattr(stage, "render_audio", unexpected)
+    monkeypatch.setattr(stage, "verify", unexpected)
+
+    second = stage.assemble(project)
+    assert second["noop"] is True
+    refreshed = read_receipt(project / "final")
+    assert refreshed is not None
+    assert refreshed["verify"]["brief"]["revision"] == 2
+    must_say = refreshed["verify"]["brief"]["checks"]["brief.must_say"]
+    assert must_say["met"] is False
+    assert "Tickets are on sale" in must_say["missing"]
+    assert any(
+        row["check"] == "brief.must_say"
+        for row in refreshed["verify"]["findings"]
+    )
+    assert "Tickets are on sale" in refreshed["verify"]["summary"]["text"]
+    assert refreshed["brief_inputs"]["plans/brief.json"] == receipt.sha256_file(
+        project / "plans/brief.json"
+    )
+    verify_assert = next(
+        item for item in refreshed["asserts"] if item["id"] == "verify.status"
+    )
+    assert verify_assert["actual"] == refreshed["verify"]["status"]
+
+    receipt_path = project / "final/receipt.json"
+    before = receipt_path.read_bytes()
+    third = stage.assemble(project)
+    assert third["noop"] is True
+    assert receipt_path.read_bytes() == before
+
+
+def test_no_brief_records_none_and_second_assemble_is_byte_identical(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Projects without a brief record None for plans/brief.json and skip receipt rewrites."""
+    assert not (project / "plans/brief.json").exists()
+    first = stage.assemble(project)
+    assert first["noop"] is False
+    record = read_receipt(project / "final")
+    assert record is not None
+    assert record["brief_inputs"]["plans/brief.json"] is None
+
+    receipt_path = project / "final/receipt.json"
+    before = receipt_path.read_bytes()
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Unchanged noop assemble must not re-render or re-verify")
+
+    monkeypatch.setattr(stage, "render_audio", unexpected)
+    monkeypatch.setattr(stage, "verify", unexpected)
+
+    second = stage.assemble(project)
+    assert second["noop"] is True
+    assert receipt_path.read_bytes() == before
+
+
 def test_no_transition_assembly_does_not_render_shaders(
     project: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

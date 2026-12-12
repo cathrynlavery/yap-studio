@@ -8,7 +8,13 @@ from types import SimpleNamespace
 import pytest
 
 from yap_studio.checks.model import CHECK_IDS, Finding
-from yap_studio.report import TOP_LEVEL_KEYS, build_report, exit_code, summarize
+from yap_studio.report import (
+    TOP_LEVEL_KEYS,
+    build_report,
+    exit_code,
+    refresh_brief,
+    summarize,
+)
 
 
 def _report(*, mode: str = "edit_list", status: str = "fail") -> dict:
@@ -524,3 +530,189 @@ def test_summarize_prints_brief_findings_like_other_findings() -> None:
         "Missing: must-say 'Review on your phone', ask"
         in text
     )
+
+
+def test_refresh_brief_updates_unpinned_and_explicit_platform_reports() -> None:
+    media_info = SimpleNamespace(
+        path="/tmp/final.mp4",
+        width=1080,
+        height=1920,
+        orientation="vertical",
+        fps=Fraction(30),
+        duration_s=75.0,
+        video_frames=2250,
+        sample_rate=48000,
+        has_audio=True,
+    )
+    structure = SimpleNamespace(
+        integrated_lufs=-14.0,
+        lra_lu=1.0,
+        true_peak_dbtp=-2.0,
+        black=[],
+        freeze=[],
+    )
+    old_brief = {
+        "schema": "yap-studio/brief-checks@1",
+        "ran": True,
+        "reason": None,
+        "source": "plans/brief.json",
+        "revision": 1,
+        "approved": True,
+        "met": 1,
+        "total": 3,
+        "missing": ["platform", "must-say 'Old line'"],
+        "checks": {
+            "brief.platform": {
+                "ran": True,
+                "met": False,
+                "reason": None,
+                "given": "none",
+                "platforms": ["shorts"],
+                "unknown": [],
+            },
+        },
+    }
+    checks = {check: {"ran": True, "reason": None} for check in CHECK_IDS}
+    checks["platform.chapters"] = {"ran": False, "reason": "no platform chosen"}
+    unpinned = build_report(
+        media_info=media_info,
+        edit_list=None,
+        sources=[],
+        findings=[
+            Finding(
+                "brief.must_say",
+                "warn",
+                "Must-say line from the brief is missing: 'Old line'.",
+            ),
+            Finding(
+                "platform.duration",
+                "warn",
+                "At 0:00.0, render is too long for YouTube Shorts.",
+            ),
+            Finding(
+                "platform.safe_area",
+                "warn",
+                "At 0:02.0, card enters the 9:16 safe area.",
+                time_s=2.0,
+            ),
+        ],
+        structure=structure,
+        checks=checks,
+        receipt={},
+        target_lufs=-14.0,
+        platform=None,
+        brief=old_brief,
+        detected=SimpleNamespace(results=[]),
+    )
+
+    new_brief = {
+        "schema": "yap-studio/brief-checks@1",
+        "ran": True,
+        "reason": None,
+        "source": "plans/brief.json",
+        "revision": 2,
+        "approved": True,
+        "met": 1,
+        "total": 2,
+        "missing": ["must-say 'Tickets are on sale'"],
+        "checks": {
+            "brief.platform": {
+                "ran": False,
+                "met": None,
+                "reason": "no platform in the brief",
+            },
+        },
+    }
+    new_finding = Finding(
+        "brief.must_say",
+        "warn",
+        "Must-say line from the brief is missing: 'Tickets are on sale'.",
+    )
+    refreshed = refresh_brief(unpinned, [new_finding], new_brief)
+
+    # Original report is not mutated.
+    assert unpinned["brief"] == old_brief
+    assert any(row["check"] == "platform.duration" for row in unpinned["findings"])
+
+    assert refreshed["brief"] == new_brief
+    assert [row["check"] for row in refreshed["findings"]] == [
+        "platform.safe_area",
+        "brief.must_say",
+    ]
+    assert "Tickets are on sale" in refreshed["findings"][1]["message"]
+    for check in ("platform.shape", "platform.duration", "platform.resolution", "platform.fps"):
+        assert refreshed["checks"][check] == {
+            "ran": False,
+            "status": "skipped",
+            "reason": "no platform chosen",
+        }
+    assert refreshed["checks"]["platform.safe_area"] == {
+        "ran": True,
+        "status": "warn",
+        "reason": None,
+    }
+    assert refreshed["status"] == "warn"
+    assert refreshed["summary"]["status"] == "warn"
+    assert refreshed["summary"]["fail"] == 0
+    assert refreshed["summary"]["warn"] == 2
+    assert refreshed["summary"]["info"] == 0
+    assert refreshed["summary"]["text"] == summarize(refreshed)
+    assert "Tickets are on sale" in refreshed["summary"]["text"]
+    assert "Old line" not in refreshed["summary"]["text"]
+    assert "Platform fit: no platform chosen" in refreshed["summary"]["text"]
+
+    # Explicit platform report keeps all platform.* rows and ignores new platform.* findings.
+    explicit = build_report(
+        media_info=media_info,
+        edit_list=None,
+        sources=[],
+        findings=[
+            Finding(
+                "brief.must_say",
+                "warn",
+                "Must-say line from the brief is missing: 'Old line'.",
+            ),
+            Finding(
+                "platform.duration",
+                "fail",
+                "At 0:00.0, render is too long for YouTube Shorts.",
+            ),
+            Finding(
+                "platform.safe_area",
+                "warn",
+                "At 0:02.0, card enters the 9:16 safe area.",
+                time_s=2.0,
+            ),
+        ],
+        structure=structure,
+        checks=checks,
+        receipt={},
+        target_lufs=-14.0,
+        platform={"id": "shorts", "label": "YouTube Shorts"},
+        brief=old_brief,
+        detected=SimpleNamespace(results=[]),
+    )
+    explicit_refreshed = refresh_brief(
+        explicit,
+        [
+            Finding("platform.shape", "warn", "Duplicate platform finding from brief."),
+            new_finding,
+        ],
+        new_brief,
+    )
+    assert [row["check"] for row in explicit_refreshed["findings"]] == [
+        "platform.duration",
+        "platform.safe_area",
+        "brief.must_say",
+    ]
+    assert explicit_refreshed["checks"]["platform.duration"] == {
+        "ran": True,
+        "status": "fail",
+        "reason": None,
+    }
+    assert explicit_refreshed["status"] == "fail"
+    assert explicit_refreshed["summary"]["status"] == "fail"
+    assert explicit_refreshed["summary"]["fail"] == 1
+    assert explicit_refreshed["summary"]["warn"] == 2
+    assert explicit_refreshed["summary"]["info"] == 0
+    assert explicit_refreshed["summary"]["text"] == summarize(explicit_refreshed)

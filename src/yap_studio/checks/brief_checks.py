@@ -558,6 +558,28 @@ def brief_inputs(
     return brief, words, load_hook_text(root), source, None
 
 
+def brief_report(
+    media: Path,
+    info: MediaInfo | None,
+    *,
+    platform: str,
+    project_dir: str | Path | None = None,
+) -> tuple[list[Finding], dict[str, Any]]:
+    """Run deterministic brief checks for a render, or return a skipped section."""
+    brief, words, hook_text, source, reason = brief_inputs(media, project_dir=project_dir)
+    if brief is None:
+        return [], skipped_section(reason or "no brief", source=source)
+    return check_brief(
+        brief,
+        words,
+        duration_s=info.duration_s if info is not None else None,
+        info=info,
+        platform=platform,
+        hook_text=hook_text,
+        source=source,
+    )
+
+
 def brief_line(section: dict[str, Any]) -> str | None:
     """Summarize brief check outcomes for both reports and review pages."""
     if not section or not section.get("ran"):

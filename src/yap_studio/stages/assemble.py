@@ -26,6 +26,7 @@ from yap_studio import elevenlabs, ffmpeg, letters, paths, receipt
 from yap_studio import sfx as sound_effects
 from yap_studio.canvas import canvas, require_supported
 from yap_studio.captions import phrase_keys
+from yap_studio.checks.brief_checks import brief_report
 from yap_studio.checks.caption_contrast import (
     CONTRAST_SCHEMA,
     CONTRAST_SUFFIX,
@@ -60,6 +61,7 @@ from yap_studio.project.model import CutWord, CutWords, parse_document
 from yap_studio.project.receipts import (
     StageRun,
     _read_json,
+    _write_json,
     failed_assert_lines,
     projection_sha256,
     read_pending,
@@ -70,6 +72,7 @@ from yap_studio.project.status import STAGES, ProjectContext
 from yap_studio.render import layer_checks
 from yap_studio.render.moment_clones import CLONE_RENDER_VERSION
 from yap_studio.render.moments import MOMENT_RENDER_VERSION
+from yap_studio.report import refresh_brief
 from yap_studio.sfx import bleep
 from yap_studio.stages import stills as stills_stage
 from yap_studio.stages import tall_box
@@ -104,6 +107,33 @@ from yap_studio.verify import _verify as verify
 _COMMANDS: ContextVar[list[list[str]] | None] = ContextVar("assembly_commands", default=None)
 FACES_CLEARANCE_CHECK = "faces.clearance"
 CAPTIONS_CARDS_CHECK = "captions.cards"
+_BRIEF_FILE_PATHS = ("plans/brief.json", "cut/cut-words.json", "plans/text-hook.json")
+
+
+def _brief_hashes(snapshot: Any) -> dict[str, str | None]:
+    """Return sha256 hex digests for retained brief files, or None when absent."""
+    brief_files = getattr(snapshot, "brief_files", {}) or {}
+    return {
+        relative: (
+            hashlib.sha256(brief_files[relative]).hexdigest()
+            if brief_files.get(relative) is not None
+            else None
+        )
+        for relative in _BRIEF_FILE_PATHS
+    }
+
+
+def _write_brief_root(folder: Path, snapshot: Any) -> Path:
+    """Populate a temporary project root containing retained project and brief files."""
+    folder.mkdir(parents=True, exist_ok=True)
+    small_files = getattr(snapshot, "small_files", {}) or {}
+    if "project.json" in small_files:
+        (folder / "project.json").write_bytes(small_files["project.json"])
+    for relative, data in (getattr(snapshot, "brief_files", {}) or {}).items():
+        target = folder / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return folder
 
 
 def require_voiceover_picture(total_frames: int, elements: list[dict[str, Any]],
@@ -579,7 +609,7 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
     if style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
     brief_files: dict[str, bytes] = {}
-    for relative in ("plans/brief.json", "cut/cut-words.json", "plans/text-hook.json"):
+    for relative in _BRIEF_FILE_PATHS:
         try:
             brief_files[relative] = context.read(relative)
         except FileNotFoundError:
@@ -1608,7 +1638,46 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                         and not previous.get("stills", {}).get("failed")
                     )
                 ):
+                    brief_hashes = _brief_hashes(snapshot)
+                    refreshed_brief: tuple[list[Any], dict[str, Any]] | None = None
+                    if previous.get("brief_inputs") != brief_hashes:
+                        try:
+                            info = ffmpeg.probe(root / out)
+                            with tempfile.TemporaryDirectory(
+                                prefix="brief-",
+                                dir=paths.validate_output_dir(root / ".yap/work"),
+                            ) as folder:
+                                _write_brief_root(Path(folder), snapshot)
+                                refreshed_brief = brief_report(
+                                    root / out,
+                                    info,
+                                    platform=context.project.platform,
+                                    project_dir=folder,
+                                )
+                        except (OSError, YapError):
+                            refreshed_brief = None
                     with project_lock(root):
+                        if refreshed_brief is not None:
+                            data = read_receipt(run.stage_dir)
+                            if (
+                                data is not None
+                                and data.get("finished") == previous.get("finished")
+                                and data.get("status") == "verified"
+                            ):
+                                verify_data = data.get("verify")
+                                if (
+                                    isinstance(verify_data, dict)
+                                    and "media" in verify_data
+                                    and "summary" in verify_data
+                                ):
+                                    findings, section = refreshed_brief
+                                    updated = refresh_brief(verify_data, findings, section)
+                                    data["verify"] = updated
+                                    for item in data.get("asserts", []):
+                                        if item.get("id") == "verify.status":
+                                            item["actual"] = updated["status"]
+                                    data["brief_inputs"] = brief_hashes
+                                    _write_json(run.receipt_path, data)
                         _clear_stale(root)
                     return {**result, "noop": True}
             targets = [out, str(Path(out).with_suffix(LAYOUT_SUFFIX)),
@@ -1789,13 +1858,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 words_stem = getattr(sound, "words_stem", None)
                 click_stem = sound.click_stem or words_stem
                 # Brief checks read the retained brief and words, not the live project.
-                brief_root = work / "brief-inputs"
-                brief_root.mkdir(parents=True, exist_ok=True)
-                (brief_root / "project.json").write_bytes(snapshot.small_files["project.json"])
-                for relative, data in snapshot.brief_files.items():
-                    target = brief_root / relative
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(data)
+                brief_root = _write_brief_root(work / "brief-inputs", snapshot)
                 report = verify(str(final), edl=str(verify_path),
                                 platform=context.project.platform,
                                 asr=context.project.asr["engine"],
@@ -1829,6 +1892,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                          "allow_violations": allow_violations,
                          "tools": ffmpeg.tool_versions(),
                          "commands": commands, "verify": report,
+                         "brief_inputs": _brief_hashes(snapshot),
                          "caption_contrast": contrast_summary,
                          "taste": context.taste_application().pin(),
                          "style": {"name": context.render_style().name,

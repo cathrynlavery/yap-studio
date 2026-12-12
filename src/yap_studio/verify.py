@@ -16,7 +16,7 @@ from typing import Any, Literal
 import numpy as np
 
 from yap_studio import audio, ffmpeg, paths, receipt
-from yap_studio.checks.brief_checks import brief_inputs, check_brief, skipped_section
+from yap_studio.checks.brief_checks import brief_report
 from yap_studio.checks.caption_contrast import (
     CONTRAST_SUFFIX,
     check_caption_contrast,
@@ -867,34 +867,19 @@ def _verify(
                     if check.startswith("platform."):
                         coverage[check] = {"ran": True, "reason": None}
 
-            brief, brief_words, hook_text, brief_source, brief_skip = brief_inputs(
-                media_path, project_dir=project_dir
+            brief_findings, brief_section = brief_report(
+                media_path, info, platform=platform, project_dir=project_dir
             )
-            if brief is not None:
-                brief_findings, brief_section = check_brief(
-                    brief,
-                    brief_words,
-                    duration_s=info.duration_s,
-                    info=info,
-                    platform=platform,
-                    hook_text=hook_text,
-                    source=brief_source,
-                )
-                findings.extend(brief_findings)
-                platform_row = brief_section["checks"]["brief.platform"]
-                if platform == "none" and platform_row.get("ran") and platform_row.get("platforms"):
-                    for check in (
-                        "platform.shape",
-                        "platform.duration",
-                        "platform.resolution",
-                        "platform.fps",
-                    ):
-                        coverage[check] = {"ran": True, "reason": None}
-            else:
-                brief_section = skipped_section(
-                    brief_skip or "no brief",
-                    source=brief_source,
-                )
+            findings.extend(brief_findings)
+            platform_row = brief_section["checks"]["brief.platform"]
+            if platform == "none" and platform_row.get("ran") and platform_row.get("platforms"):
+                for check in (
+                    "platform.shape",
+                    "platform.duration",
+                    "platform.resolution",
+                    "platform.fps",
+                ):
+                    coverage[check] = {"ran": True, "reason": None}
 
             caption_checks = ("captions.timing", "captions.cards")
             placed_checks = ("platform.safe_area", "layers.hyperframes")

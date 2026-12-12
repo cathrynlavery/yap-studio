@@ -13,6 +13,7 @@ from yap_studio.checks.brief_checks import (
     SCHEMA,
     brief_inputs,
     brief_line,
+    brief_report,
     check_brief,
     skipped_section,
 )
@@ -875,3 +876,81 @@ def test_brief_inputs_explicit_project_dir(tmp_path: Path) -> None:
         None,
         "no project next to this render",
     )
+
+
+def test_brief_report_skips_without_brief_and_matches_check_brief(tmp_path: Path) -> None:
+    root = tmp_path / "proj"
+    _write_json(
+        root / "project.json",
+        {
+            "schema": "yap-studio/project@1",
+            "name": "sample-video",
+            "takes": [{"id": "t1", "path": "takes/t1.mp4"}],
+        },
+    )
+    _write_json(
+        root / "cut" / "cut-words.json",
+        {
+            "schema": "yap-studio/cut-words@1",
+            "time_base": "output",
+            "words_sha256": {"t1": "a" * 64},
+            "words": [
+                {
+                    "id": "t1:0", "segment": "s1", "text": "Stop",
+                    "start": 0.1, "end": 0.5, "conf": 0.9,
+                },
+                {
+                    "id": "t1:1", "segment": "s1", "text": "today",
+                    "start": 3.0, "end": 3.5, "conf": 0.9,
+                },
+            ],
+        },
+    )
+    media = root / "cut" / "cut.mp4"
+    media.parent.mkdir(parents=True, exist_ok=True)
+    media.write_bytes(b"mp4")
+    info = _info(duration_s=4.0)
+
+    # Project without a brief returns the skipped "no brief" section.
+    findings, section = brief_report(media, info, platform="none")
+    assert findings == []
+    assert section == skipped_section("no brief", source=None)
+
+    # Project with a brief matches check_brief exactly.
+    update_brief(
+        root,
+        {
+            "point": "Show brief_report matches check_brief",
+            "audience": "Solo creators",
+            "hook": "Stop scrolling",
+            "ask": "Try today",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 5,
+            "must_say": ["Stop today"],
+        },
+    )
+    approve_brief(root)
+    brief, words, hook_text, source, reason = brief_inputs(media)
+    assert brief is not None and reason is None
+    expected_findings, expected_section = check_brief(
+        brief,
+        words,
+        duration_s=info.duration_s,
+        info=info,
+        platform="none",
+        hook_text=hook_text,
+        source=source,
+    )
+    assert brief_report(media, info, platform="none") == (expected_findings, expected_section)
+
+    # None info passes duration_s=None cleanly.
+    expected_no_info = check_brief(
+        brief,
+        words,
+        duration_s=None,
+        info=None,
+        platform="none",
+        hook_text=hook_text,
+        source=source,
+    )
+    assert brief_report(media, None, platform="none") == expected_no_info
