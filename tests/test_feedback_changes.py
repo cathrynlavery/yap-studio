@@ -1643,7 +1643,7 @@ def test_text_hook_change_between_finals_and_note_linking(
         "text": 'Changed the text hook from "a" to "b"',
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "text",
     }
     assert v2.changes == [expected]
     assert diff_versions(v1, v2) == [expected]
@@ -1723,7 +1723,7 @@ def test_text_hook_whole_video_change_between_finals_and_note_linking(
         "text": "Text hook now stays on for the whole video",
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "timing",
     }
     assert v2.changes == [expected]
     assert diff_versions(v1, v2) == [expected]
@@ -1769,42 +1769,42 @@ def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
         "text": 'Added the text hook "a"',
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "text",
     }]
     assert diff_versions(no_hook, hook_a_whole) == [{
         "kind": "text_hook",
         "text": 'Added the text hook "a"',
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "text",
     }]
     assert diff_versions(hook_a, no_hook) == [{
         "kind": "text_hook",
         "text": 'Removed the text hook "a"',
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "text",
     }]
     assert diff_versions(hook_a_whole, no_hook) == [{
         "kind": "text_hook",
         "text": 'Removed the text hook "a"',
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "text",
     }]
     assert diff_versions(hook_a, hook_a_whole) == [{
         "kind": "text_hook",
         "text": "Text hook now stays on for the whole video",
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "timing",
     }]
     assert diff_versions(hook_a_whole, hook_a) == [{
         "kind": "text_hook",
         "text": "Text hook now shows only at the opening",
         "words": [],
         "element": "agent/agent-text-hook",
-        "section": None,
+        "section": "timing",
     }]
     assert diff_versions(hook_a, hook_b_whole) == [
         {
@@ -1812,14 +1812,14 @@ def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
             "text": 'Changed the text hook from "a" to "b"',
             "words": [],
             "element": "agent/agent-text-hook",
-            "section": None,
+            "section": "text",
         },
         {
             "kind": "text_hook",
             "text": "Text hook now stays on for the whole video",
             "words": [],
             "element": "agent/agent-text-hook",
-            "section": None,
+            "section": "timing",
         },
     ]
     assert diff_versions(opening_a, opening_b) == []
@@ -2050,3 +2050,121 @@ def test_music_diff_compares_effective_playback(tmp_path: Path) -> None:
         "element": None,
         "section": None,
     }]
+
+
+def _send_v2_whole_video_note(
+    root: Path, data: Path, v2: VersionManifest, text: str,
+) -> ReviewStore:
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    store = ReviewStore(data, now=lambda: NOW + timedelta(minutes=6))
+    video = version_video([str(root)], store, lambda _: [])
+    comment = store.add_comment(v2.media["sha256"], video.media.facts(v2.media["sha256"]), {
+        "kind": "fix",
+        "target": "video",
+        "text": text,
+        "start_frame": 3,
+    })
+    round_ = store.start_round(video.series.id, 2, [comment])
+    send_round(
+        store, video.series, video.series.versions[1], round_.id,
+        now=NOW + timedelta(minutes=6),
+    )
+    return store
+
+
+def test_range_does_not_link_v2_timing_note_to_earlier_text_hook_edit(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from test_feedback_versions import _render_media
+
+    root = feedback_project
+    final = root / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+
+    def write_hook(chosen: str, *, whole_video: bool) -> None:
+        _json(root / "plans" / "text-hook.json", {
+            "schema": "yap-studio/text-hook@1",
+            "ideas": [],
+            "chosen": chosen,
+            "source": "typed",
+            "kind": "text_hook",
+            "whole_video": whole_video,
+        })
+
+    write_hook("a", whole_video=False)
+    _render_media(final, 120, label="final v1")
+    save_version(root, media=final, now=lambda: NOW)
+
+    write_hook("b", whole_video=False)
+    _render_media(final, 120, label="final v2")
+    v2 = save_version(root, media=final, now=lambda: NOW + timedelta(minutes=5))
+
+    store = _send_v2_whole_video_note(
+        root, tmp_path / "data", v2, "Keep the hook on the whole time",
+    )
+
+    write_hook("b", whole_video=True)
+    _render_media(final, 120, label="final v3")
+    save_version(root, media=final, now=lambda: NOW + timedelta(minutes=10))
+
+    expected_note = [{"version": "v2", "id": "c1", "text": "Keep the hook on the whole time"}]
+
+    ranged = version_changes(root, from_version="v1", to_version="v3", store=store)
+    assert [(item["text"], item["notes"]) for item in ranged["changes"]] == [
+        ('Changed the text hook from "a" to "b"', []),
+        ("Text hook now stays on for the whole video", expected_note),
+    ]
+
+    adjacent = version_changes(root, to_version="v3", store=store)
+    assert adjacent["from"] == "v2" and adjacent["to"] == "v3"
+    assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
+        ("Text hook now stays on for the whole video", expected_note),
+    ]
+
+
+def test_range_does_not_link_v2_grade_note_to_earlier_music_change(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from test_feedback_versions import _render_media
+
+    root = feedback_project
+    music_dir = root / "music"
+    music_dir.mkdir(exist_ok=True)
+    (music_dir / "A.wav").write_bytes(b"track A")
+    (music_dir / "B.wav").write_bytes(b"track B")
+
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    project_data["music"] = {"mode": "file", "file": "music/A.wav"}
+    project_data.pop("grade", None)
+    _json(root / "project.json", project_data)
+
+    final = root / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 120, label="final v1")
+    save_version(root, media=final, now=lambda: NOW)
+
+    project_data["music"] = {"mode": "file", "file": "music/B.wav"}
+    _json(root / "project.json", project_data)
+    _render_media(final, 120, label="final v2")
+    v2 = save_version(root, media=final, now=lambda: NOW + timedelta(minutes=5))
+
+    store = _send_v2_whole_video_note(
+        root, tmp_path / "data", v2, "Give it a warmer grade",
+    )
+
+    project_data["grade"] = {"look": "film", "strength": 0.6}
+    _json(root / "project.json", project_data)
+    _render_media(final, 120, label="final v3")
+    save_version(root, media=final, now=lambda: NOW + timedelta(minutes=10))
+
+    expected_note = [{"version": "v2", "id": "c1", "text": "Give it a warmer grade"}]
+
+    ranged = version_changes(root, from_version="v1", to_version="v3", store=store)
+    assert [(item["text"], item["notes"]) for item in ranged["changes"]] == [
+        ('Changed the music to "B"', []),
+        ("Changed the colour grade", expected_note),
+    ]

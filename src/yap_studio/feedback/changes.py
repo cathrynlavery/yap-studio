@@ -510,7 +510,7 @@ def _text_hook_changes(old: VersionManifest, new: VersionManifest) -> list[dict]
         else:
             assert old_chosen is not None
             text = f'Removed the text hook "{_text_snippet(old_chosen)}"'
-        changes.append(_change("text_hook", text, element=element))
+        changes.append(_change("text_hook", text, element=element, section="text"))
     if old_chosen is not None and new_chosen is not None:
         old_whole = bool(old.snapshots["text_hook"].get("whole_video"))
         new_whole = bool(new.snapshots["text_hook"].get("whole_video"))
@@ -520,7 +520,7 @@ def _text_hook_changes(old: VersionManifest, new: VersionManifest) -> list[dict]
                 if new_whole
                 else "Text hook now shows only at the opening"
             )
-            changes.append(_change("text_hook", timing, element=element))
+            changes.append(_change("text_hook", timing, element=element, section="timing"))
     return changes
 
 
