@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -745,10 +746,12 @@ def _validate_zip_members(
     archive_path: Path,
     dest: Path,
     final_entry: dict[str, Any] | None,
-) -> list[zipfile.ZipInfo]:
-    """Refuse unsafe, symlink, or escaping archive entries before writing anything."""
-    extractable: list[zipfile.ZipInfo] = []
+) -> list[tuple[zipfile.ZipInfo, PurePosixPath]]:
+    """Refuse unsafe, symlink, colliding, or escaping archive entries before writing anything."""
+    extractable: list[tuple[zipfile.ZipInfo, PurePosixPath]] = []
     seen_files: set[str] = set()
+    seen_dirs: set[str] = set()
+    parent_dirs: set[str] = set()
     for info in zf.infolist():
         name = info.filename
         if "\x00" in name:
@@ -771,20 +774,37 @@ def _validate_zip_members(
             raise InputError(str(archive_path), f"archive entry has an absolute path: {name}")
         if ".." in PurePosixPath(name).parts:
             raise InputError(str(archive_path), f"archive entry uses '..': {name}")
-        if name == "archive.json":
-            continue
-        if info.is_dir():
-            continue
-        if not name or name in seen_files:
-            raise InputError(str(archive_path), f"invalid or duplicate archive entry: {name}")
-        target = (dest / PurePosixPath(name)).resolve()
+        norm = posixpath.normpath(name) if name else ""
+        norm_path = PurePosixPath(norm)
+        if not norm or norm == "." or norm_path.is_absolute() or ".." in norm_path.parts:
+            raise InputError(str(archive_path), f"invalid archive entry: {name}")
+        target = (dest / norm_path).resolve()
         if not target.is_relative_to(dest) or target == dest:
             raise InputError(str(archive_path), f"archive entry escapes target directory: {name}")
-        seen_files.add(name)
-        extractable.append(info)
+        if norm in seen_files or norm in seen_dirs:
+            raise InputError(str(archive_path), f"duplicate archive entry: {name}")
+        parents = [
+            parent.as_posix()
+            for parent in norm_path.parents
+            if parent != PurePosixPath(".")
+        ]
+        if any(parent in seen_files for parent in parents):
+            raise InputError(str(archive_path), f"conflicting archive entry: {name}")
+        if info.is_dir():
+            seen_dirs.add(norm)
+            parent_dirs.update(parents)
+            continue
+        if norm in parent_dirs:
+            raise InputError(str(archive_path), f"conflicting archive entry: {name}")
+        seen_files.add(norm)
+        parent_dirs.update(parents)
+        if norm == "archive.json":
+            continue
+        extractable.append((info, norm_path))
     if "project.json" not in seen_files:
         raise InputError(str(archive_path), "archive is missing project.json")
-    if final_entry is not None and final_entry["path"] not in seen_files:
+    extracted_files = seen_files - {"archive.json"}
+    if final_entry is not None and final_entry["path"] not in extracted_files:
         raise InputError(
             str(archive_path), f"archive is missing final media: {final_entry['path']}",
         )
@@ -864,8 +884,8 @@ def restore(archive: str, directory: str) -> dict:
             members = _validate_zip_members(zf, archive_path, dest, manifest["final"])
 
             dest.mkdir(parents=True, exist_ok=True)
-            for info in members:
-                target = dest / PurePosixPath(info.filename)
+            for info, rel_path in members:
+                target = dest / rel_path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(info, "r") as source_stream, target.open("wb") as target_stream:
                     shutil.copyfileobj(source_stream, target_stream)

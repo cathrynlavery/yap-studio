@@ -613,6 +613,38 @@ def test_restore_refuses_unsafe_zip_members(reel: Path, tmp_path: Path) -> None:
         assert not dest.exists()
 
 
+def test_restore_refuses_colliding_zip_members(reel: Path, tmp_path: Path) -> None:
+    archived = archive(str(reel), to=str(tmp_path / "base"))
+    with zipfile.ZipFile(archived["archive"], "r") as zf:
+        manifest_bytes = zf.read("archive.json")
+        project_bytes = zf.read("project.json")
+
+    for label, extra_entries in (
+        ("dot-duplicate", [("./project.json", project_bytes)]),
+        ("file-then-child", [("a", b"x"), ("a/b", b"y")]),
+        ("child-then-file", [("a/b", b"y"), ("a", b"x")]),
+        ("file-then-dir", [("a", b"x"), ("a/", b"")]),
+        ("dir-then-file", [("a/", b""), ("a", b"x")]),
+    ):
+        bad_zip = tmp_path / f"collide-{label}.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("archive.json", manifest_bytes)
+            zf.writestr("project.json", project_bytes)
+            for name, payload in extra_entries:
+                zf.writestr(name, payload)
+
+        dest = tmp_path / f"dest-{label}"
+        with pytest.raises(InputError):
+            restore(str(bad_zip), str(dest))
+        assert not dest.exists()
+
+        empty_dest = tmp_path / f"empty-{label}"
+        empty_dest.mkdir()
+        with pytest.raises(InputError):
+            restore(str(bad_zip), str(empty_dest))
+        assert list(empty_dest.iterdir()) == []
+
+
 def test_restore_refuses_manifest_take_mismatch(reel: Path, tmp_path: Path) -> None:
     archived = archive(str(reel), to=str(tmp_path / "base"))
     with zipfile.ZipFile(archived["archive"], "r") as zf:
