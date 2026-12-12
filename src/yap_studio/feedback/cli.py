@@ -144,7 +144,7 @@ def _versions(args: argparse.Namespace) -> int:
                                 else note["id"]
                             )
                             print(f'  answers {ref} "{note["text"]}"')
-                    elif item["kind"] != "length":
+                    elif item["kind"] not in {"length", "mixed"}:
                         print("  no note")
         else:
             versions = load_versions(Path(args.project))

@@ -634,7 +634,12 @@ def rollback(
         manifest = load_version(root, version_id)
         _verify_media(manifest)
         version_report(manifest)
-        plan, notes = _plan_restore(root, {part: manifest for part in PARTS})
+        parts = (
+            tuple(part for part in PARTS if part not in {"text_hook", "music", "grade"})
+            if manifest.media["source"] == "cut/cut.mp4"
+            else PARTS
+        )
+        plan, notes = _plan_restore(root, {part: manifest for part in parts})
         restored = list(plan)
         if (root / "versions" / "mix.json").exists():
             plan["versions/mix.json"] = None

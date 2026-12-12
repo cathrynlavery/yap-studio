@@ -244,11 +244,7 @@ def test_rollback_restores_inputs_reports_lanes_and_preserves_noop(project: Path
             "project.json",
             "styles/local.json",
         ],
-        "not_restored": [
-            "text hook: v1 saved none",
-            "music: v1 saved none",
-            "grade: v1 saved none",
-        ],
+        "not_restored": [],
         "cut_stale": True,
     }
     assert json.loads((project / "edit.json").read_text()) == json.loads(

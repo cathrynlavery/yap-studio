@@ -668,3 +668,8 @@ export function nextUndecided(videos, current) {
     && item.status?.state === 'open');
   return open.find((item) => item.number > current) ?? open[0] ?? null;
 }
+
+/** Show the no-note tag only for change kinds that can link to a review note. */
+export function showsNoNote(kind) {
+  return kind !== 'length' && kind !== 'mixed';
+}

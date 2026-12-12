@@ -2218,3 +2218,37 @@ def test_diff_versions_puts_mixed_line_first_and_never_links_notes(tmp_path: Pat
         [_CandidateNote(version="v1", id="c1", text="Whole video note", whole_video=True)],
     )
     assert linked[0]["kind"] == "mixed" and linked[0]["notes"] == []
+
+
+def test_cli_changes_omits_no_note_for_mixed(
+    feedback_project: Path, tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    root = feedback_project
+    _json(root / "styles" / "local.json", {
+        "schema": "yap-studio/style@1",
+        "captions": {"size_px": 64},
+    })
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    project_data["style"] = "styles/local.json"
+    _json(root / "project.json", project_data)
+    _cut(root, label="v1 cut")
+    save_version(root, now=lambda: NOW)
+
+    _json(root / "styles" / "local.json", {
+        "schema": "yap-studio/style@1",
+        "captions": {"size_px": 72},
+    })
+    _json(root / "versions" / "mix.json", {
+        "schema": "yap-studio/mix@1",
+        "parts": {"cut": "v1", "captions": "v2"},
+    })
+    _cut(root, label="v2 cut")
+    save_version(root, now=lambda: NOW + timedelta(minutes=5))
+
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "empty-store"))
+    assert main(["versions", "changes", str(root), "v1", "v2"]) == 0
+    cli_lines = capsys.readouterr().out.splitlines()
+    mixed_idx = cli_lines.index("- Mixed: cut from v1, captions from v2")
+    assert cli_lines[mixed_idx + 1] != "  no note"
+    style_idx = cli_lines.index("- Captions larger (64 → 72 px)")
+    assert cli_lines[style_idx + 1] == "  no note"
