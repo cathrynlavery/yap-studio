@@ -110,9 +110,11 @@ CAPTIONS_CARDS_CHECK = "captions.cards"
 _BRIEF_FILE_PATHS = ("plans/brief.json", "cut/cut-words.json", "plans/text-hook.json")
 
 
-def _brief_hashes(snapshot: Any) -> dict[str, str | None]:
-    """Return sha256 hex digests for retained brief files, or None when absent."""
-    brief_files = getattr(snapshot, "brief_files", {}) or {}
+def _brief_hashes(source: Any) -> dict[str, str | None]:
+    """Return sha256 hex digests for brief files, or None when absent."""
+    brief_files = (
+        source if isinstance(source, dict) else (getattr(source, "brief_files", {}) or {})
+    )
     return {
         relative: (
             hashlib.sha256(brief_files[relative]).hexdigest()
@@ -123,17 +125,108 @@ def _brief_hashes(snapshot: Any) -> dict[str, str | None]:
     }
 
 
-def _write_brief_root(folder: Path, snapshot: Any) -> Path:
+def _read_live_brief_files(root: Path) -> dict[str, bytes]:
+    """Read the current live brief input files from disk, omitting missing paths."""
+    files: dict[str, bytes] = {}
+    for relative in _BRIEF_FILE_PATHS:
+        try:
+            files[relative] = (root / relative).read_bytes()
+        except FileNotFoundError:
+            pass
+    return files
+
+
+def _write_brief_root(
+    folder: Path,
+    snapshot: Any,
+    brief_files: dict[str, bytes] | None = None,
+) -> Path:
     """Populate a temporary project root containing retained project and brief files."""
     folder.mkdir(parents=True, exist_ok=True)
     small_files = getattr(snapshot, "small_files", {}) or {}
     if "project.json" in small_files:
         (folder / "project.json").write_bytes(small_files["project.json"])
-    for relative, data in (getattr(snapshot, "brief_files", {}) or {}).items():
+    files = (getattr(snapshot, "brief_files", {}) or {}) if brief_files is None else brief_files
+    for relative, data in files.items():
         target = folder / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(data)
     return folder
+
+
+def _same_verified_receipt(
+    data: dict[str, Any] | None, previous: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return data['verify'] when data is still the same verified receipt as previous."""
+    if (
+        data is None
+        or data.get("finished") != previous.get("finished")
+        or data.get("status") != "verified"
+    ):
+        return None
+    verify_data = data.get("verify")
+    if isinstance(verify_data, dict) and "media" in verify_data and "summary" in verify_data:
+        return verify_data
+    return None
+
+
+def _refresh_final_brief(
+    root: Path,
+    run: StageRun,
+    final: Path,
+    previous: dict[str, Any],
+    snapshot: Any,
+    platform: str,
+) -> None:
+    """Refresh the saved brief report on noop without overwriting a newer refresh."""
+    expected = previous.get("brief_inputs")
+    files: dict[str, bytes] = getattr(snapshot, "brief_files", {}) or {}
+    for attempt in range(2):
+        checked = _brief_hashes(files)
+        if expected == checked:
+            return
+        try:
+            info = ffmpeg.probe(final)
+            with tempfile.TemporaryDirectory(
+                prefix="brief-",
+                dir=paths.validate_output_dir(root / ".yap/work"),
+            ) as folder:
+                _write_brief_root(Path(folder), snapshot, files)
+                refreshed_brief = brief_report(
+                    final,
+                    info,
+                    platform=platform,
+                    project_dir=folder,
+                )
+        except (OSError, YapError):
+            return
+        with project_lock(root):
+            data = read_receipt(run.stage_dir)
+            verify_data = _same_verified_receipt(data, previous)
+            if verify_data is None:
+                return
+            assert data is not None
+            if (
+                data.get("brief_inputs") == expected
+                and _brief_hashes(_read_live_brief_files(root)) == checked
+            ):
+                findings, section = refreshed_brief
+                updated = refresh_brief(verify_data, findings, section)
+                data["verify"] = updated
+                for item in data.get("asserts", []):
+                    if item.get("id") == "verify.status":
+                        item["actual"] = updated["status"]
+                data["brief_inputs"] = checked
+                _write_json(run.receipt_path, data)
+                return
+        if attempt > 0:
+            return
+        current = read_receipt(run.stage_dir)
+        if _same_verified_receipt(current, previous) is None:
+            return
+        assert current is not None
+        expected = current.get("brief_inputs")
+        files = _read_live_brief_files(root)
 
 
 def require_voiceover_picture(total_frames: int, elements: list[dict[str, Any]],
@@ -1638,46 +1731,10 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                         and not previous.get("stills", {}).get("failed")
                     )
                 ):
-                    brief_hashes = _brief_hashes(snapshot)
-                    refreshed_brief: tuple[list[Any], dict[str, Any]] | None = None
-                    if previous.get("brief_inputs") != brief_hashes:
-                        try:
-                            info = ffmpeg.probe(root / out)
-                            with tempfile.TemporaryDirectory(
-                                prefix="brief-",
-                                dir=paths.validate_output_dir(root / ".yap/work"),
-                            ) as folder:
-                                _write_brief_root(Path(folder), snapshot)
-                                refreshed_brief = brief_report(
-                                    root / out,
-                                    info,
-                                    platform=context.project.platform,
-                                    project_dir=folder,
-                                )
-                        except (OSError, YapError):
-                            refreshed_brief = None
+                    _refresh_final_brief(
+                        root, run, root / out, previous, snapshot, context.project.platform,
+                    )
                     with project_lock(root):
-                        if refreshed_brief is not None:
-                            data = read_receipt(run.stage_dir)
-                            if (
-                                data is not None
-                                and data.get("finished") == previous.get("finished")
-                                and data.get("status") == "verified"
-                            ):
-                                verify_data = data.get("verify")
-                                if (
-                                    isinstance(verify_data, dict)
-                                    and "media" in verify_data
-                                    and "summary" in verify_data
-                                ):
-                                    findings, section = refreshed_brief
-                                    updated = refresh_brief(verify_data, findings, section)
-                                    data["verify"] = updated
-                                    for item in data.get("asserts", []):
-                                        if item.get("id") == "verify.status":
-                                            item["actual"] = updated["status"]
-                                    data["brief_inputs"] = brief_hashes
-                                    _write_json(run.receipt_path, data)
                         _clear_stale(root)
                     return {**result, "noop": True}
             targets = [out, str(Path(out).with_suffix(LAYOUT_SUFFIX)),
