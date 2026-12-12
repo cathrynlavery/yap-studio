@@ -305,7 +305,10 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    `needs_clarification`).
    If a note is completed in a later saved version, pass that version with `--version`;
    the reply measures that version without changing the batch's first resulting version.
-   Then run `yap-studio review --versions DIR --phone --json --detach` again. Repeat until
+   Run `yap-studio versions changes DIR` and read it before asking for review. Every line should
+   be a change you meant, and every note you replied `changed` to should appear under a change.
+   Undo or explain anything else in the version note, and fix any `changed` reply whose note is
+   missing. Then run `yap-studio review --versions DIR --phone --json --detach` again. Repeat until
    the creator is happy with the story. They say so with Make the final
    video on the review page or Yap Studio home, which arrives as a `final` request (see Yap
    Studio home in `AGENTS.md`), or in chat.
@@ -559,8 +562,9 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    Wait with `yap-studio status DIR --json --wait 540` as in step 6.
    Read its new version vM from `run.result`. Run
    `yap-studio feedback check DIR --version vM` so card and caption keeps are measured on
-   that final, and reply with
-   `--version vM` before the next `yap-studio review --versions DIR --phone --json --detach`.
+   that final, and reply with `--version vM`. Run `yap-studio versions changes DIR` on the new
+   final and check the list as in step 4 before the next
+   `yap-studio review --versions DIR --phone --json --detach`.
    After notes on the final, the next review is the new final (the whole video), with no
    separate cut review unless the creator asks to see the story again.
    `feedback apply` takes story and B-roll edits only; change cards, titles, and captions
