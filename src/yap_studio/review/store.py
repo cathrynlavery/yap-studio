@@ -396,12 +396,17 @@ class ReviewStore:
             approved = data["approved"]
             if approved is not None:
                 if (not isinstance(approved, dict)
-                        or set(approved) != {"approved_at", "reviewer"}
+                        or set(approved) not in ({"approved_at", "reviewer"},
+                                                 {"approved_at", "reviewer", "cover_choice"})
                         or not isinstance(approved["approved_at"], str)
                         or (approved["reviewer"] is not None
                             and not isinstance(approved["reviewer"], str))):
                     raise ValueError("invalid approval")
                 datetime.fromisoformat(approved["approved_at"])
+                if "cover_choice" in approved:
+                    from yap_studio.covers.parts import validate_choice_record
+
+                    validate_choice_record(approved["cover_choice"])
             if "scrapped" in data:
                 scrapped = data["scrapped"]
                 if (not isinstance(scrapped, dict)
@@ -425,7 +430,7 @@ class ReviewStore:
                             or not isinstance(ref["revision"], str)
                             or ref["kind"] not in ("fix", "keep")):
                         raise ValueError("invalid sent note")
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, ValidationError) as exc:
             raise InputError(str(path), _INVALID_DECISION_REASON) from exc
         return data
 
@@ -454,13 +459,19 @@ class ReviewStore:
             comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
             return self._decision_view(decision, comments)
 
-    def approve_media(self, sha256: str) -> dict:
+    def approve_media(self, sha256: str, *, cover_choice: dict | None = None) -> dict:
         """Record that the reviewer approved this exact file content."""
+        if cover_choice is not None:
+            from yap_studio.covers.parts import validate_choice_record
+
+            validate_choice_record(cover_choice)
         with self._write_lock():
             decision = self._decision(sha256)
             decision.pop("scrapped", None)
             decision["approved"] = {"approved_at": self._timestamp(),
                                     "reviewer": self._reviewer_unlocked()}
+            if cover_choice is not None:
+                decision["approved"]["cover_choice"] = cover_choice
             self._write(self._decision_path(sha256), decision)
             comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
             return self._decision_view(decision, comments)

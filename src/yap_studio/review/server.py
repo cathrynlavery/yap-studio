@@ -26,6 +26,7 @@ from yap_studio import ffmpeg, paths, receipt, voice
 from yap_studio.brief import load_brief
 from yap_studio.captions import _stripped
 from yap_studio.checks.model import format_time
+from yap_studio.covers.parts import CoverParts, RenderError, load_parts, render_parts, save_choice
 from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.feedback.clarify import (
     CarriedQuestionError,
@@ -403,6 +404,8 @@ class ReviewServer:
         self.list_token = secrets.token_urlsafe(24) if len(self.videos) > 1 else None
         self._thumbnails: dict[str, bytes] = {}
         self._thumbnail_lock = threading.Lock()
+        self._parts_lock = threading.Lock()
+        self._parts_warned: set[Path] = set()
         recovered = set()
         for video in self.videos:
             if video.series is not None and video.series.id not in recovered:
@@ -722,6 +725,7 @@ class ReviewServer:
                     else "claude-code",
                     "media_changed": self._selected._media_changed(),
                     "cover": {
+                        **self._cover_parts_json(),
                         "mockups": [
                             {"label": label, "url": f"api/cover-mockup?view={key}"}
                             for key, label, _ in cover_mockups(self._selected.media.path)
@@ -777,7 +781,71 @@ class ReviewServer:
                         previous and review.store.decision(previous)["approved"]),
                 }
 
-            def _record_cover(self, decision: str) -> None:
+            def _parts(self) -> CoverParts | None:
+                cover = self._selected.media.path
+                if not is_cover(cover):
+                    return None
+                with review._parts_lock:
+                    try:
+                        return load_parts(cover)
+                    except ValidationError as exc:
+                        if cover not in review._parts_warned:
+                            review._parts_warned.add(cover)
+                            print("Cover parts ignored: " + " ".join(str(exc).splitlines()),
+                                  file=sys.stderr)
+                return None
+
+            def _cover_parts_json(self) -> dict:
+                parts = self._parts()
+                if parts is None:
+                    return {}
+                approved = review.store.decision(self._selected.sha256)["approved"]
+                return {"parts": {
+                    "looks": [{"id": look.id, "label": look.label, "words": look.words}
+                              for look in parts.looks],
+                    "words": [{"id": words.id, "lines": list(words.lines)}
+                              for words in parts.words],
+                    "feed": [{"url": f"api/cover-feed?i={i}", "tile": list(feed.tile),
+                              "width": feed.width, "height": feed.height}
+                             for i, feed in enumerate(parts.feed)],
+                    "selected": {"look": parts.selected[0], "words": parts.selected[1]},
+                    "chosen": approved.get("cover_choice") if approved else None,
+                }}
+
+            def _cover_compose(self, query: dict[str, list[str]]) -> None:
+                parts = self._parts()
+                if parts is None:
+                    self._error(404, "not_found", "cover parts not found")
+                    return
+                fields = {key: values for key, values in query.items()
+                          if key not in {"t", "version"}}
+                if any(len(values) != 1 for values in fields.values()):
+                    raise ValidationError("cover_choice", "choose one look and one wording")
+                choice = {key: values[0] for key, values in fields.items()}
+                if "lines" in choice:
+                    try:
+                        choice["lines"] = json.loads(choice["lines"])
+                    except (ValueError, RecursionError) as exc:
+                        raise ValidationError("lines", "expected a JSON array of strings") from exc
+                look, _, lines = parts.choice(choice)
+                image = render_parts(look, lines, review.store.root)
+                self._bytes(200, image.read_bytes(), "image/png",
+                            {"Cache-Control": "private, max-age=3600"})
+
+            def _cover_feed(self, query: dict[str, list[str]]) -> None:
+                parts = self._parts()
+                indices = query.get("i", [])
+                if (parts is None or len(indices) != 1 or not re.fullmatch(r"[0-9]+", indices[0])
+                        or len(indices[0]) > 2 or int(indices[0]) >= len(parts.feed)):
+                    self._error(404, "not_found", "cover feed not found")
+                    return
+                image = parts.feed[int(indices[0])].image
+                try:
+                    self._bytes(200, image.read_bytes(), _MEDIA_TYPES[image.suffix.lower()])
+                except OSError:
+                    self._error(404, "not_found", "cover feed not found")
+
+            def _record_cover(self, decision: str, cover_choice: dict | None = None) -> None:
                 if not is_cover(self._selected.media.path):
                     return
                 try:
@@ -788,6 +856,7 @@ class ReviewServer:
                                    if not awaiting_answer(item)]
                                   if decision == "notes" else ()),
                         video=getattr(self._video, "cover_for", None),
+                        cover_choice=cover_choice,
                     )
                 except Exception as exc:
                     detail = " ".join(str(exc).splitlines())
@@ -797,10 +866,20 @@ class ReviewServer:
                 if self.command == "DELETE":
                     review.store.clear_media_approval(self._selected.sha256)
                 else:
-                    if self.headers.get("Content-Length") is not None and self._body():
-                        raise ValidationError("body", "must be an empty JSON object")
-                    review.store.approve_media(self._selected.sha256)
-                    self._record_cover("approved")
+                    body = self._body() if self.headers.get("Content-Length") is not None else {}
+                    choice = None
+                    if body:
+                        parts = self._parts()
+                        if parts is None or set(body) != {"cover_choice"}:
+                            raise ValidationError("body", "must be empty or contain a cover_choice")
+                        look, words_id, lines = parts.choice(body["cover_choice"])
+                        choice = save_choice(self._selected.media.path, look, words_id, lines,
+                                             review.store.root)
+                        if self._selected._media_changed():
+                            self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
+                            return
+                    review.store.approve_media(self._selected.sha256, cover_choice=choice)
+                    self._record_cover("approved", choice)
                 self._json(200, {"decision": self._decision_json()})
 
             def _file_scrap(self) -> None:
@@ -1847,6 +1926,8 @@ class ReviewServer:
                     "/api/review",
                     "/api/thumbnail",
                     "/api/cover-mockup",
+                    "/api/cover-compose",
+                    "/api/cover-feed",
                     "/api/export.txt",
                     "/api/export.json",
                     "/api/map",
@@ -1885,7 +1966,7 @@ class ReviewServer:
                                     "/api/voice-fixes", "/api/comments", "/api/rounds",
                                     "/api/questions/answer", "/api/restore", "/api/cut",
                                     "/api/captions", "/api/caption-fixes", "/api/thumbnail",
-                                    "/api/cover-mockup"}
+                                    "/api/cover-mockup", "/api/cover-compose", "/api/cover-feed"}
                            or (file_review and path in {"/api/approve", "/api/scrap"})
                            or match is not None or retry is not None)
                 if guarded and self._selected._media_changed():
@@ -1899,6 +1980,10 @@ class ReviewServer:
                     self._thumbnail()
                 elif path == "/api/cover-mockup":
                     self._cover_mockup(query)
+                elif path == "/api/cover-compose":
+                    self._cover_compose(query)
+                elif path == "/api/cover-feed":
+                    self._cover_feed(query)
                 elif path == "/media":
                     self._media()
                 elif path == "/api/ask-clip":
@@ -2063,6 +2148,8 @@ class ReviewServer:
                         self._json(409, {"error": exc.to_dict()})
                     except ValidationError as exc:
                         self._json(400, {"error": exc.to_dict()})
+                    except RenderError as exc:
+                        self._error(503, "cover_render", str(exc))
                     except YapError as exc:
                         self._json(500, {"error": exc.to_dict()})
                     except Exception:
