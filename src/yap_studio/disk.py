@@ -17,7 +17,7 @@ from yap_studio.errors import InputError, OutputPathError, ValidationError, YapE
 from yap_studio.feedback import release
 from yap_studio.project.lock import pid_alive, project_lock, timestamp, write_json_cas
 from yap_studio.project.model import load_project, parse_document
-from yap_studio.project.receipts import IdentityCache, read_receipt, receipt_output_paths
+from yap_studio.project.receipts import IdentityCache, read_receipt
 from yap_studio.project.status import STAGES
 from yap_studio.review.store import data_dir
 from yap_studio.stages import run_detach
@@ -28,6 +28,7 @@ _ARCHIVE_RESULT_SCHEMA = "yap-studio/archive-result@1"
 _RESTORE_SCHEMA = "yap-studio/restore@1"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _REBUILDABLE_STAGES = ("cut", "music", "captions", "graphics")
+_PROTECTED_STAGE_FILES = frozenset({"receipt.json", "receipt.pending.json", "progress.json"})
 _SCRATCH_DIRS: tuple[tuple[str, ...], ...] = (("pilot",), ("stills",), (".yap", "work"))
 
 
@@ -164,6 +165,59 @@ def _resolve_project_dir(raw: str | os.PathLike[str]) -> Path:
     return root
 
 
+def _receipt_outputs(
+    root: Path, data: dict[str, Any] | None,
+) -> list[tuple[Path, tuple[str, ...]]]:
+    """Collect receipt output paths joined to root without following symlinks."""
+    if data is None:
+        return []
+    targets: list[tuple[Path, tuple[str, ...]]] = []
+    for output in data.get("outputs") or []:
+        if not isinstance(output, dict):
+            continue
+        raw = output.get("path")
+        if not isinstance(raw, str) or not raw or "\x00" in raw:
+            continue
+        if (
+            raw.startswith(("/", "\\"))
+            or "\\" in raw
+            or PurePosixPath(raw).is_absolute()
+            or PureWindowsPath(raw).is_absolute()
+            or bool(PureWindowsPath(raw).drive)
+        ):
+            continue
+        parts = PurePosixPath(raw).parts
+        if not parts or ".." in parts:
+            continue
+        current = root
+        valid = True
+        for index, part in enumerate(parts):
+            current = current / part
+            try:
+                st = os.lstat(current)
+            except OSError:
+                valid = False
+                break
+            if stat.S_ISLNK(st.st_mode):
+                valid = False
+                break
+            if index < len(parts) - 1 and not stat.S_ISDIR(st.st_mode):
+                valid = False
+                break
+        if valid and stat.S_ISREG(st.st_mode):
+            targets.append((current, parts))
+    return targets
+
+
+def _is_rebuildable_stage_output(parts: tuple[str, ...], stage: str) -> bool:
+    """Allow rebuildable receipt outputs only inside their own stage folder."""
+    if len(parts) < 2 or parts[0] != stage:
+        return False
+    if parts[-1] in _PROTECTED_STAGE_FILES:
+        return False
+    return parts != ("music", "plan.json")
+
+
 def _classify_project(
     root: Path, protected_digests: set[str],
 ) -> tuple[dict[str, Any], list[str], list[str]]:
@@ -172,17 +226,18 @@ def _classify_project(
     take_paths = {(root / take.path).resolve() for take in project.takes}
 
     final_receipt = read_receipt(root / "final")
-    final_outputs = (
-        set(receipt_output_paths(root, final_receipt)) if final_receipt is not None else set()
-    )
+    final_outputs = {
+        target
+        for target, parts in _receipt_outputs(root, final_receipt)
+        if len(parts) >= 2 and parts[0] == "final" and parts[-1] not in _PROTECTED_STAGE_FILES
+    }
 
     path_to_stage: dict[Path, str] = {}
     for folder in _REBUILDABLE_STAGES:
         rec = read_receipt(root / folder)
-        if rec is None:
-            continue
-        for target in receipt_output_paths(root, rec):
-            path_to_stage.setdefault(target, folder)
+        for target, parts in _receipt_outputs(root, rec):
+            if _is_rebuildable_stage_output(parts, folder):
+                path_to_stage.setdefault(target, folder)
 
     by_kind = {"decisions": 0, "rebuildable": 0, "versions": 0, "takes": 0}
     candidates: list[tuple[Path, str, int, str | None]] = []

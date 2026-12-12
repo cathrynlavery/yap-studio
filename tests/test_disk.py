@@ -156,6 +156,57 @@ def test_report_dry_run_clean_and_rebuild(reel: Path) -> None:
     assert (reel / "cut/cut.mp4").is_file()
 
 
+def test_clean_skips_symlink_target_and_non_stage_receipt_outputs(reel: Path) -> None:
+    _finish_reel(reel)
+    edit_path = reel / "edit.json"
+    edit_bytes = edit_path.read_bytes()
+
+    cut_video = reel / "cut/cut.mp4"
+    cut_video.unlink()
+    cut_video.symlink_to(edit_path)
+
+    cut_receipt_path = reel / "cut/receipt.json"
+    cut_receipt = json.loads(cut_receipt_path.read_bytes())
+    cut_receipt["outputs"].extend([
+        {
+            "path": "edit.json",
+            "sha256": receipt.sha256_file(edit_path),
+            "bytes": len(edit_bytes),
+        },
+        {
+            "path": "cut/receipt.json",
+            "sha256": receipt.sha256_file(cut_receipt_path),
+            "bytes": cut_receipt_path.stat().st_size,
+        },
+    ])
+    write_json(cut_receipt_path, cut_receipt)
+
+    music_plan = reel / "music/plan.json"
+    write_json(music_plan, {"composition_plan": {}})
+    write_json(reel / "music/receipt.json", {
+        "schema": "yap-studio/stage-receipt@1",
+        "stage": "music",
+        "status": "verified",
+        "outputs": [{
+            "path": "music/plan.json",
+            "sha256": receipt.sha256_file(music_plan),
+            "bytes": music_plan.stat().st_size,
+        }],
+    })
+
+    cleaned = disk([str(reel)], clean=True, yes=True)
+    rebuildable_paths = {item["path"] for item in cleaned["projects"][0]["rebuildable"]}
+    assert "edit.json" not in rebuildable_paths
+    assert "cut/cut.mp4" not in rebuildable_paths
+    assert "cut/receipt.json" not in rebuildable_paths
+    assert "music/plan.json" not in rebuildable_paths
+    assert edit_path.is_file()
+    assert edit_path.read_bytes() == edit_bytes
+    assert cut_video.is_symlink()
+    assert cut_receipt_path.is_file()
+    assert music_plan.is_file()
+
+
 def test_review_protection_keeps_entire_stage(
     reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
