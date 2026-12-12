@@ -791,6 +791,61 @@ def _validate_zip_members(
     return extractable
 
 
+def _read_archived_project(zf: zipfile.ZipFile, archive_path: Path) -> dict[str, Any]:
+    """Read and validate project.json from an open zip archive before extraction."""
+    try:
+        info = zf.getinfo("project.json")
+    except KeyError as exc:
+        raise InputError(str(archive_path), "archive is missing project.json") from exc
+    mode = info.external_attr >> 16
+    file_type = stat.S_IFMT(mode)
+    if info.is_dir() or file_type not in (0, stat.S_IFREG):
+        raise InputError(str(archive_path), "project.json is not a regular file")
+    try:
+        project_data = json.loads(zf.read(info))
+    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as exc:
+        raise InputError(
+            str(archive_path), f"project.json is not valid JSON: {exc}",
+        ) from exc
+    parse_document("project", project_data)
+    return project_data
+
+
+def _validate_manifest_takes(
+    archive_path: Path,
+    project_data: dict[str, Any],
+    manifest_takes: list[dict[str, Any]],
+) -> None:
+    """Require a one-to-one match between project.json takes and archive.json takes."""
+    project_ids = [take["id"] for take in project_data["takes"]]
+    project_id_set = set(project_ids)
+    seen: set[str] = set()
+    duplicates: list[str] = []
+    extras: list[str] = []
+    for entry in manifest_takes:
+        take_id = entry["id"]
+        if take_id in seen:
+            if take_id not in duplicates:
+                duplicates.append(take_id)
+        else:
+            seen.add(take_id)
+            if take_id not in project_id_set:
+                extras.append(take_id)
+    missing = [take_id for take_id in project_ids if take_id not in seen]
+    problems: list[str] = []
+    if missing:
+        problems.append(f"missing takes: {', '.join(missing)}")
+    if duplicates:
+        problems.append(f"duplicate takes: {', '.join(duplicates)}")
+    if extras:
+        problems.append(f"unexpected takes: {', '.join(extras)}")
+    if problems:
+        raise InputError(
+            str(archive_path),
+            "archive.json takes do not match project.json (" + "; ".join(problems) + ")",
+        )
+
+
 def restore(archive: str, directory: str) -> dict:
     """Restore an archived project into a new or empty directory after verifying raw takes.
 
@@ -802,6 +857,8 @@ def restore(archive: str, directory: str) -> dict:
     try:
         with zipfile.ZipFile(archive_path, "r") as zf:
             manifest = _read_archive_manifest(zf, archive_path)
+            project_data = _read_archived_project(zf, archive_path)
+            _validate_manifest_takes(archive_path, project_data, manifest["takes"])
             _verify_archive_takes(manifest["takes"])
             dest = _validate_restore_dir(directory)
             members = _validate_zip_members(zf, archive_path, dest, manifest["final"])
@@ -816,18 +873,10 @@ def restore(archive: str, directory: str) -> dict:
         raise InputError(str(archive_path), "not a valid zip archive") from exc
 
     project_file = dest / "project.json"
-    try:
-        project_data = json.loads(project_file.read_bytes())
-    except (OSError, ValueError, UnicodeError) as exc:
-        raise InputError(str(project_file), f"cannot read restored project.json: {exc}") from exc
-    parse_document("project", project_data)
-
     recorded_by_id = {entry["id"]: entry["path"] for entry in manifest["takes"]}
     changed = False
     for take_entry in project_data["takes"]:
-        recorded = recorded_by_id.get(take_entry["id"])
-        if recorded is None:
-            continue
+        recorded = recorded_by_id[take_entry["id"]]
         if (dest / take_entry["path"]).resolve() != Path(recorded).resolve():
             take_entry["path"] = recorded
             changed = True

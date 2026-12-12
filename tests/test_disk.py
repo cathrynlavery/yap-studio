@@ -613,6 +613,34 @@ def test_restore_refuses_unsafe_zip_members(reel: Path, tmp_path: Path) -> None:
         assert not dest.exists()
 
 
+def test_restore_refuses_manifest_take_mismatch(reel: Path, tmp_path: Path) -> None:
+    archived = archive(str(reel), to=str(tmp_path / "base"))
+    with zipfile.ZipFile(archived["archive"], "r") as zf:
+        manifest = json.loads(zf.read("archive.json"))
+        other_members = [
+            (name, zf.read(name)) for name in zf.namelist() if name != "archive.json"
+        ]
+    take_entry = manifest["takes"][0]
+
+    for label, takes, expected_id in (
+        ("empty", [], "t1"),
+        ("duplicate", [take_entry, dict(take_entry)], "t1"),
+        ("extra", [take_entry, {**take_entry, "id": "t2"}], "t2"),
+    ):
+        rewritten = tmp_path / f"mismatch-{label}.zip"
+        bad_manifest = {**manifest, "takes": takes}
+        with zipfile.ZipFile(rewritten, "w") as zf:
+            for name, payload in other_members:
+                zf.writestr(name, payload)
+            zf.writestr("archive.json", json.dumps(bad_manifest))
+
+        dest = tmp_path / f"dest-{label}"
+        with pytest.raises(InputError) as exc_info:
+            restore(str(rewritten), str(dest))
+        assert expected_id in exc_info.value.message
+        assert not dest.exists()
+
+
 def _write_zip_symlink(zf: zipfile.ZipFile, name: str, target: str) -> None:
     info = zipfile.ZipInfo(name)
     info.create_system = 3
