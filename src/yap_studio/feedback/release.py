@@ -96,15 +96,19 @@ def _valid_target(name: object) -> bool:
         return False
     if name in _FIXED_TARGETS:
         return True
-    if name.startswith("/") or Path(name).is_absolute() or not name.endswith(".json"):
+    if name.startswith("/") or Path(name).is_absolute():
         return False
     parts = name.split("/")
-    if any(part in {"", ".", ".."} for part in parts) or parts[-1] == ".json":
+    if any(part in {"", ".", ".."} for part in parts):
         return False
     if parts[0] == "versions":
         return False
     if parts[0] == "timeline":
-        return len(parts) == 2 and _LANE_NAME.fullmatch(parts[1].removesuffix(".json")) is not None
+        return (
+            len(parts) == 2
+            and parts[1].endswith(".json")
+            and _LANE_NAME.fullmatch(parts[1].removesuffix(".json")) is not None
+        )
     return True
 
 

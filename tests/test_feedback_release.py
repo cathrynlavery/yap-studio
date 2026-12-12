@@ -831,7 +831,7 @@ def test_journal_validation_accepts_old_and_rejects_unsafe_targets(project: Path
 
     first = save_version(project)
     for bad in ("../escape.json", "versions/current.json", "timeline/bad lane.json",
-                "styles\\local.json", "styles/local.txt", "/abs/style.json"):
+                "styles\\local.json", "timeline/local.txt", "/abs/style.json"):
         _json(project / "versions" / ".rollback.json", {
             "schema": release.ROLLBACK_SCHEMA,
             "version": "v1",
@@ -1417,3 +1417,43 @@ def test_mix_save_records_mixed_and_changes_end_to_end(project: Path) -> None:
     assert reloaded.mixed == {"cut": "v1"}
     assert reloaded.changes is not None
     assert reloaded.changes[0]["text"] == "Mixed: cut from v1"
+
+
+def test_rollback_restores_non_json_style_file(project: Path) -> None:
+    project_doc = json.loads((project / "project.json").read_text(encoding="utf-8"))
+    project_doc["style"] = "styles/look.style"
+    _json(project / "project.json", project_doc)
+    style_path = project / "styles" / "look.style"
+    _json(style_path, {"schema": "yap-studio/style@1", "color": "blue"})
+    original_bytes = style_path.read_bytes()
+
+    save_version(project, now=lambda: NOW)
+
+    _json(style_path, {"schema": "yap-studio/style@1", "color": "green"})
+    assert style_path.read_bytes() != original_bytes
+
+    result = rollback(project, "v1")
+    assert "styles/look.style" in result["restored"]
+    assert style_path.read_bytes() == original_bytes
+
+
+def test_valid_target_accepts_non_json_style_and_rejects_unsafe_paths() -> None:
+    assert release._valid_target("styles/look.style")
+    assert release._valid_target("styles/brand")
+    assert release._valid_target("timeline/overlays.json")
+    assert release._valid_target("versions/mix.json")
+
+    for bad in (
+        "../x",
+        "/abs",
+        "a\\b",
+        "versions/x.json",
+        "timeline/bad name.json",
+        "timeline/overlays",
+        "timeline/.json",
+        "a\x00b",
+        "a/./b",
+        "a//b",
+        "",
+    ):
+        assert not release._valid_target(bad), f"expected rejection for {bad!r}"
