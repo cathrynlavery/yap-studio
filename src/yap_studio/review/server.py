@@ -833,23 +833,38 @@ class ReviewServer:
                                   file=sys.stderr)
                 return None
 
-            def _feed(self, parts: CoverParts | None) -> tuple[CoverFeed, ...]:
+            def _feed_mode(self, parts: CoverParts | None) -> tuple[bool, tuple[CoverFeed, ...]]:
                 cover = self._selected.media.path
                 if not is_cover(cover):
-                    return ()
+                    return False, ()
                 if parts is not None and parts.feed:
-                    return parts.feed
+                    return False, parts.feed
                 if cover_mockups(cover):
-                    return ()
-                return tuple(feed_library.pick(self._selected.sha256))
+                    return False, ()
+                return True, ()
 
             def _cover_parts_json(self) -> dict:
                 parts = self._parts()
-                feed = [
-                    {"url": f"api/cover-feed?i={i}", "tile": list(item.tile),
-                     "width": item.width, "height": item.height}
-                    for i, item in enumerate(self._feed(parts))
-                ]
+                uses_library, own_feed = self._feed_mode(parts)
+                if uses_library:
+                    feed = []
+                    for item in feed_library.pick(self._selected.sha256):
+                        try:
+                            ref = feed_library.feed_ref(item)
+                        except OSError:
+                            continue
+                        feed.append({
+                            "url": f"api/cover-feed?k={ref}",
+                            "tile": list(item.tile),
+                            "width": item.width,
+                            "height": item.height,
+                        })
+                else:
+                    feed = [
+                        {"url": f"api/cover-feed?i={i}", "tile": list(item.tile),
+                         "width": item.width, "height": item.height}
+                        for i, item in enumerate(own_feed)
+                    ]
                 if parts is None:
                     return {"feed": feed} if feed else {}
                 approved = review.store.decision(self._selected.sha256)["approved"]
@@ -884,13 +899,23 @@ class ReviewServer:
                             {"Cache-Control": "private, max-age=3600"})
 
             def _cover_feed(self, query: dict[str, list[str]]) -> None:
-                feeds = self._feed(self._parts())
+                uses_library, own_feed = self._feed_mode(self._parts())
+                keys = query.get("k", [])
                 indices = query.get("i", [])
-                if (len(indices) != 1 or not re.fullmatch(r"[0-9]+", indices[0])
-                        or len(indices[0]) > 2 or int(indices[0]) >= len(feeds)):
+                image: Path | None = None
+                if keys and not indices:
+                    if (uses_library and len(keys) == 1
+                            and re.fullmatch(r"[0-9a-f]{16}", keys[0])):
+                        found = feed_library.find(keys[0])
+                        if found is not None:
+                            image = found.image
+                elif indices and not keys:
+                    if (len(indices) == 1 and re.fullmatch(r"[0-9]+", indices[0])
+                            and len(indices[0]) <= 2 and int(indices[0]) < len(own_feed)):
+                        image = own_feed[int(indices[0])].image
+                if image is None:
                     self._error(404, "not_found", "cover feed not found")
                     return
-                image = feeds[int(indices[0])].image
                 try:
                     self._bytes(200, image.read_bytes(), _MEDIA_TYPES[image.suffix.lower()])
                 except OSError:

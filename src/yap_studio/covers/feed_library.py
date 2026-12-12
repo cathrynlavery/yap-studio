@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import sys
@@ -29,6 +30,7 @@ _MAX_IMAGE_PIXELS = 40_000_000
 _MIN_WIDTH = 150
 _MIN_HEIGHT = 300
 _MANUAL_TILE_HINT = "pass --tile X0,Y0,X1,Y1 to set it by hand"
+_FEED_REF_RE = re.compile(r"[0-9a-f]{16}\Z")
 
 
 class TileError(ValueError):
@@ -401,21 +403,50 @@ def entries() -> list[LibraryImage]:
     return [_load_or_detect(name, path) for name, path in _scan_images(library_dir())]
 
 
+def _usable_feeds() -> list[tuple[str, CoverFeed]]:
+    return [
+        (entry.name, CoverFeed(entry.path, entry.tile, entry.width, entry.height))
+        for entry in entries()
+        if entry.tile is not None
+        and entry.error is None
+        and entry.width is not None
+        and entry.height is not None
+        and entry.width > 0
+        and entry.height > 0
+    ]
+
+
+def feed_ref(feed: CoverFeed) -> str:
+    """Return a 16-hex ref over a screenshot's resolved path, stat, tile, and size."""
+    resolved = feed.image.resolve()
+    stat = resolved.stat()
+    x0, y0, x1, y1 = feed.tile
+    meta = f"\0{stat.st_size}\0{stat.st_mtime_ns}\0{x0},{y0},{x1},{y1}\0{feed.width}x{feed.height}"
+    return hashlib.sha256(os.fsencode(resolved) + meta.encode("ascii")).hexdigest()[:16]
+
+
+def find(ref: str) -> CoverFeed | None:
+    """Return the usable library screenshot whose feed_ref matches ref, else None."""
+    if not isinstance(ref, str) or _FEED_REF_RE.fullmatch(ref) is None:
+        return None
+    try:
+        for _, feed in _usable_feeds():
+            try:
+                if feed_ref(feed) == ref:
+                    return feed
+            except OSError:
+                continue
+        return None
+    except (OSError, ValueError):
+        return None
+
+
 def pick(cover_sha256: str, count: int = 3) -> list[CoverFeed]:
     """Deterministically pick up to count usable library screenshots for a cover hash."""
     if count <= 0:
         return []
     try:
-        usable = [
-            (entry.name, CoverFeed(entry.path, entry.tile, entry.width, entry.height))
-            for entry in entries()
-            if entry.tile is not None
-            and entry.error is None
-            and entry.width is not None
-            and entry.height is not None
-            and entry.width > 0
-            and entry.height > 0
-        ]
+        usable = _usable_feeds()
         usable.sort(
             key=lambda item: hashlib.sha256(f"{cover_sha256}\0{item[0]}".encode()).hexdigest()
         )

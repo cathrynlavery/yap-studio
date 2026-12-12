@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -669,3 +670,62 @@ def test_read_pixels_stops_stream_when_decoded_bytes_exceed_expected(
         read_pixels(small)
     assert yielded == 2
     assert not exhausted
+
+
+def test_feed_ref_and_find(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+    assert feed_library.find("0" * 16) is None
+
+    src_a, _ = _write_grid(tmp_path / "a.png", seed=1)
+    src_b, _ = _write_grid(tmp_path / "b.png", seed=2)
+    assert not add([src_a])["skipped"]
+    assert not add([src_b], person="sam")["skipped"]
+
+    # Unusable entries must never be returned by find().
+    bad_img, _ = _write_grid(library_dir() / "broken.png", seed=3)
+    sidecar_path(bad_img).write_text(
+        json.dumps({"tile": None, "source": "detected", "width": 306, "height": 640, "error": "x"})
+    )
+
+    picked = pick("a" * 64, count=2)
+    assert len(picked) == 2
+    by_name = {item.image.name: item for item in picked}
+    item_a = by_name["a.png"]
+    item_b = by_name["b.png"]
+
+    ref_a = feed_library.feed_ref(item_a)
+    ref_b = feed_library.feed_ref(item_b)
+    assert re.fullmatch(r"[0-9a-f]{16}", ref_a)
+    assert re.fullmatch(r"[0-9a-f]{16}", ref_b)
+    assert ref_a == feed_library.feed_ref(item_a)
+    assert ref_a != ref_b
+
+    assert feed_library.find(ref_a) == item_a
+    assert feed_library.find(ref_b) == item_b
+    for bad_ref in ("", "unknown", "0" * 16, ref_a.upper() if ref_a != ref_a.upper() else "A" * 16):
+        assert feed_library.find(bad_ref) is None
+
+    # Replacing a screenshot changes its ref so the old ref stops matching.
+    replacement, _ = _write_grid(tmp_path / "a.png", seed=99, dark=True)
+    assert not add([replacement])["skipped"]
+    refreshed_a = next(item for item in pick("a" * 64, count=2) if item.image.name == "a.png")
+    new_ref_a = feed_library.feed_ref(refreshed_a)
+    assert re.fullmatch(r"[0-9a-f]{16}", new_ref_a)
+    assert new_ref_a != ref_a
+    assert feed_library.find(ref_a) is None
+    assert feed_library.find(new_ref_a) == refreshed_a
+
+    # Removing a screenshot makes find() return None.
+    remove("a.png")
+    assert feed_library.find(new_ref_a) is None
+    assert feed_library.find(ref_b) == item_b
+
+    # find() never raises on OSError or ValueError.
+    monkeypatch.setattr(
+        feed_library, "entries", lambda: (_ for _ in ()).throw(OSError("disk error"))
+    )
+    assert feed_library.find(ref_b) is None
+    monkeypatch.setattr(
+        feed_library, "entries", lambda: (_ for _ in ()).throw(ValueError("bad value"))
+    )
+    assert feed_library.find(ref_b) is None
