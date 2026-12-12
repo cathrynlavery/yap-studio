@@ -167,6 +167,17 @@ test('offline covers include every mockup with its token, prefix and selected ve
       assert.ok(urls.data.includes(`${prefix}api/cover-mockup?view=feed-1${version}&t=cover-token`));
       assert.ok(urls.data.includes(`${prefix}api/cover-mockup?view=grid${version}&t=cover-token`));
       assert.equal(urls.data.some((url) => /cover-(compose|feed)/u.test(url)), false);
+
+      // Flat cover library feed is not downloaded for offline review either.
+      const flat = {series: current === null ? null : {current}, cover: {
+        mockups: [],
+        feed: [
+          {url: 'api/cover-feed?i=0', tile: [103, 209, 203, 343], width: 306, height: 640},
+          {url: 'api/cover-feed?i=1', tile: [103, 209, 203, 343], width: 306, height: 640},
+        ],
+      }};
+      const flatUrls = offlineUrls(prefix, 'cover-token', flat);
+      assert.equal(flatUrls.data.some((url) => /cover-feed/u.test(url)), false);
     }
   }
 });

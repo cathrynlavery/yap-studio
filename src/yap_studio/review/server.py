@@ -26,7 +26,15 @@ from yap_studio import ffmpeg, paths, receipt, voice
 from yap_studio.brief import load_brief
 from yap_studio.captions import _stripped
 from yap_studio.checks.model import format_time
-from yap_studio.covers.parts import CoverParts, RenderError, load_parts, render_parts, save_choice
+from yap_studio.covers import feed_library
+from yap_studio.covers.parts import (
+    CoverFeed,
+    CoverParts,
+    RenderError,
+    load_parts,
+    render_parts,
+    save_choice,
+)
 from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.feedback.changes import series_changes
 from yap_studio.feedback.clarify import (
@@ -825,19 +833,47 @@ class ReviewServer:
                                   file=sys.stderr)
                 return None
 
+            def _feed_mode(self, parts: CoverParts | None) -> tuple[bool, tuple[CoverFeed, ...]]:
+                cover = self._selected.media.path
+                if not is_cover(cover):
+                    return False, ()
+                if parts is not None and parts.feed:
+                    return False, parts.feed
+                if cover_mockups(cover):
+                    return False, ()
+                return True, ()
+
             def _cover_parts_json(self) -> dict:
                 parts = self._parts()
+                uses_library, own_feed = self._feed_mode(parts)
+                if uses_library:
+                    feed = []
+                    for item in feed_library.pick(self._selected.sha256):
+                        try:
+                            ref = feed_library.feed_ref(item)
+                        except OSError:
+                            continue
+                        feed.append({
+                            "url": f"api/cover-feed?k={ref}",
+                            "tile": list(item.tile),
+                            "width": item.width,
+                            "height": item.height,
+                        })
+                else:
+                    feed = [
+                        {"url": f"api/cover-feed?i={i}", "tile": list(item.tile),
+                         "width": item.width, "height": item.height}
+                        for i, item in enumerate(own_feed)
+                    ]
                 if parts is None:
-                    return {}
+                    return {"feed": feed} if feed else {}
                 approved = review.store.decision(self._selected.sha256)["approved"]
                 return {"parts": {
                     "looks": [{"id": look.id, "label": look.label, "words": look.words}
                               for look in parts.looks],
                     "words": [{"id": words.id, "lines": list(words.lines)}
                               for words in parts.words],
-                    "feed": [{"url": f"api/cover-feed?i={i}", "tile": list(feed.tile),
-                              "width": feed.width, "height": feed.height}
-                             for i, feed in enumerate(parts.feed)],
+                    "feed": feed,
                     "selected": {"look": parts.selected[0], "words": parts.selected[1]},
                     "chosen": approved.get("cover_choice") if approved else None,
                 }}
@@ -863,13 +899,23 @@ class ReviewServer:
                             {"Cache-Control": "private, max-age=3600"})
 
             def _cover_feed(self, query: dict[str, list[str]]) -> None:
-                parts = self._parts()
+                uses_library, own_feed = self._feed_mode(self._parts())
+                keys = query.get("k", [])
                 indices = query.get("i", [])
-                if (parts is None or len(indices) != 1 or not re.fullmatch(r"[0-9]+", indices[0])
-                        or len(indices[0]) > 2 or int(indices[0]) >= len(parts.feed)):
+                image: Path | None = None
+                if keys and not indices:
+                    if (uses_library and len(keys) == 1
+                            and re.fullmatch(r"[0-9a-f]{16}", keys[0])):
+                        found = feed_library.find(keys[0])
+                        if found is not None:
+                            image = found.image
+                elif indices and not keys:
+                    if (len(indices) == 1 and re.fullmatch(r"[0-9]+", indices[0])
+                            and len(indices[0]) <= 2 and int(indices[0]) < len(own_feed)):
+                        image = own_feed[int(indices[0])].image
+                if image is None:
                     self._error(404, "not_found", "cover feed not found")
                     return
-                image = parts.feed[int(indices[0])].image
                 try:
                     self._bytes(200, image.read_bytes(), _MEDIA_TYPES[image.suffix.lower()])
                 except OSError:

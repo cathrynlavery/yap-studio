@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from yap_studio.brief import brief_approve, brief_set, brief_show
+from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
@@ -195,6 +196,7 @@ _DISK_DOC = inspect.getdoc(disk) or ""
 _ARCHIVE_DOC = inspect.getdoc(archive) or ""
 _RESTORE_DOC = inspect.getdoc(restore) or ""
 _CHANGES_DOC = inspect.getdoc(changes_report) or ""
+_DISCOVER_DOC = inspect.getdoc(discover) or ""
 _VERSION_ROLLBACK_DOC = inspect.getdoc(version_rollback) or ""
 _VERSION_MIX_DOC = inspect.getdoc(version_mix) or ""
 REGISTRY: dict[str, Op] = {
@@ -263,6 +265,15 @@ REGISTRY: dict[str, Op] = {
         side_effects=(
             "Reads the project's saved versions, feedback batches and review replies. "
             "Writes nothing."
+        ),
+    ),
+    "discover": Op(
+        "discover",
+        discover,
+        summary=_DISCOVER_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the Discover library and writes tile sidecars for new images. "
+            "Copies or deletes library files for add and remove."
         ),
     ),
     "version_rollback": Op(

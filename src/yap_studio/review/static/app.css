@@ -211,7 +211,7 @@ video { display: block; width: auto; max-width: 100%; height: min(72vh, 860px); 
 .cover-pin-marker.ask::before { background: var(--turn-ink); border-color: var(--turn-bg); }
 .cover-pin-marker.selected { color: #161616; }
 .cover-pin-marker.selected::before { background: var(--fix); border-color: #fff; }
-.cover-feed { margin-top: 16px; }
+.cover-feed { margin-top: 16px; min-width: 0; max-width: 100%; }
 .cover-parts { min-width: 0; max-width: 100%; margin-top: 20px; overflow-wrap: anywhere; }
 .cover-parts h2 { font-size: 1.1rem; }
 .cover-parts h3 { font-size: 0.95rem; margin: 16px 0 8px; }
@@ -236,10 +236,12 @@ video { display: block; width: auto; max-width: 100%; height: min(72vh, 860px); 
 .cover-parts-mini img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
 .cover-parts-mini-loading { position: absolute; right: 0; bottom: 0; left: 0; padding: 5px 2px; background: rgb(0 0 0 / .75); color: #fff; font-size: 11px; text-align: center; }
 .cover-feed h2 { font-size: 1rem; }
-.cover-mockups { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+.cover-mockups { display: flex; max-width: 100%; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
 .cover-mockups a { flex: 0 0 auto; }
-.cover-mockups img { display: block; height: 96px; width: auto; border-radius: 6px; }
+.cover-mockups a img { display: block; height: 96px; width: auto; border-radius: 6px; }
 .cover-mockups span { display: block; font-size: 0.8rem; margin-top: 4px; }
+.cover-mockups figure { flex: 0 0 min(240px, 78%); min-width: 0; margin: 0; }
+.cover-mockups figcaption { margin-top: 6px; font-size: 0.85rem; }
 .cover-review .review-axis, .cover-review .readouts,
 .cover-review .playback-controls > :not(#new-comment), .cover-review #shortcut-hint,
 .cover-review #compose-time, .cover-review .compose-hint,

@@ -3825,3 +3825,278 @@ def test_parts_routes_on_multi_review(parts_cover_server):
         server, "GET", "/v/2/api/cover-feed?i=0", token="second-token")[0] == 200
     assert _in_process_request(server, "GET", "/v/2/api/cover-compose?look=b&words=w1",
                                token="second-token")[0] == 200
+
+
+def _populate_discover_library(tmp_path: Path, count: int = 6) -> tuple[int, int, int, int]:
+    from test_covers_feed_library import _write_grid
+
+    from yap_studio.covers import feed_library
+
+    source_dir = tmp_path / "discover-sources"
+    source_dir.mkdir(exist_ok=True)
+    expected_tile: tuple[int, int, int, int] = (0, 0, 0, 0)
+    for index in range(count):
+        src, expected_tile = _write_grid(
+            source_dir / f"discover_secret_{index}.png", seed=100 + index,
+        )
+        person = "secretperson" if index % 2 == 0 else None
+        result = feed_library.add([src], person=person)
+        assert not result["skipped"]
+    return expected_tile
+
+
+def _assert_no_library_leaks(server: ReviewServer, prefix: str = "", token: str = "test-token"):
+    from yap_studio.covers import feed_library
+
+    lib_dir = str(feed_library.library_dir())
+    for route in ("/api/review", "/api/export.txt", "/api/export.json"):
+        status, _, payload = _in_process_request(server, "GET", prefix + route, token=token)
+        assert status == 200
+        body = payload.decode("utf-8")
+        for secret in (lib_dir, "secretperson", "discover_secret", ".tile.json"):
+            assert secret not in body, f"{secret!r} leaked in {route}"
+
+
+def test_discover_library_for_parts_without_feed_and_own_feed_wins(
+    parts_cover_server: ReviewServer, tmp_path: Path,
+) -> None:
+    from yap_studio.covers import feed_library
+
+    server = parts_cover_server
+    expected_tile = _populate_discover_library(tmp_path, count=5)
+
+    # Own sidecar feed wins even when the Discover library has screenshots.
+    status, _, payload = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    cover = json.loads(payload)["cover"]
+    assert "feed" not in cover
+    assert cover["parts"]["feed"] == [
+        {"url": "api/cover-feed?i=0", "tile": [40, 90, 240, 490], "width": 400, "height": 600},
+    ]
+    assert _in_process_request(server, "GET", "/api/cover-feed?i=0")[2] == (
+        server.media.path.parent / "feed.png"
+    ).read_bytes()
+    assert _in_process_request(server, "GET", "/api/cover-feed?i=1")[0] == 404
+
+    # Removing the sidecar's own feed falls back to the Discover library.
+    parts_file = server.media.path.with_suffix(".parts.json")
+    data = json.loads(parts_file.read_text(encoding="utf-8"))
+    data["feed"] = []
+    parts_file.write_text(json.dumps(data), encoding="utf-8")
+
+    picked = feed_library.pick(server.sha256)
+    assert len(picked) == 3
+    status, _, payload = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    cover = json.loads(payload)["cover"]
+    assert "feed" not in cover
+    assert cover["parts"]["feed"] == [
+        {"url": f"api/cover-feed?k={feed_library.feed_ref(item)}",
+         "tile": list(expected_tile), "width": 306, "height": 640}
+        for item in picked
+    ]
+    for entry, item in zip(cover["parts"]["feed"], picked, strict=True):
+        status, headers, image = _in_process_request(server, "GET", "/" + entry["url"])
+        assert status == 200 and headers["Content-Type"] == "image/png"
+        assert image == item.image.read_bytes()
+    first_url = "/" + cover["parts"]["feed"][0]["url"]
+    assert _in_process_request(server, "GET", "/api/cover-feed?i=0")[0] == 404
+    assert _in_process_request(server, "GET", first_url, token="wrong")[0] == 403
+    assert _in_process_request(server, "POST", first_url, {})[0] == 405
+    _assert_no_library_leaks(server)
+
+
+def test_discover_library_yields_to_own_mockups_for_parts_without_feed(
+    parts_cover_server: ReviewServer, tmp_path: Path,
+) -> None:
+    from yap_studio.covers import feed_library
+
+    server = parts_cover_server
+    _populate_discover_library(tmp_path, count=5)
+    library_ref = feed_library.feed_ref(feed_library.pick(server.sha256)[0])
+    parts_file = server.media.path.with_suffix(".parts.json")
+    data = json.loads(parts_file.read_text(encoding="utf-8"))
+    data["feed"] = []
+    parts_file.write_text(json.dumps(data), encoding="utf-8")
+    (server.media.path.parent / "option-feed-1.png").write_bytes(server.media.path.read_bytes())
+
+    status, _, payload = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    assert json.loads(payload)["cover"]["parts"]["feed"] == []
+    assert _in_process_request(server, "GET", "/api/cover-feed?i=0")[0] == 404
+    assert _in_process_request(server, "GET", f"/api/cover-feed?k={library_ref}")[0] == 404
+
+
+def test_discover_library_for_flat_cover_and_own_mockups_win(
+    cover_server: ReviewServer, tmp_path: Path,
+) -> None:
+    from yap_studio.covers import feed_library
+
+    # Empty library adds no feed key on a flat cover.
+    empty_cover = json.loads(_in_process_request(cover_server, "GET", "/api/review")[2])["cover"]
+    assert empty_cover == {"mockups": []}
+    assert _in_process_request(cover_server, "GET", "/api/cover-feed?i=0")[0] == 404
+
+    expected_tile = _populate_discover_library(tmp_path, count=6)
+    picked = feed_library.pick(cover_server.sha256)
+    assert len(picked) == 3
+
+    # Flat cover without mockups gets up to 3 library entries on cover["feed"].
+    status, _, payload = _in_process_request(cover_server, "GET", "/api/review")
+    assert status == 200
+    cover = json.loads(payload)["cover"]
+    assert cover == {
+        "mockups": [],
+        "feed": [
+            {"url": f"api/cover-feed?k={feed_library.feed_ref(item)}",
+             "tile": list(expected_tile), "width": 306, "height": 640}
+            for item in picked
+        ],
+    }
+    for entry, item in zip(cover["feed"], picked, strict=True):
+        status, headers, image = _in_process_request(cover_server, "GET", "/" + entry["url"])
+        assert status == 200 and headers["Content-Type"] == "image/png"
+        assert image == item.image.read_bytes()
+    first_url = "/" + cover["feed"][0]["url"]
+    assert _in_process_request(cover_server, "GET", "/api/cover-feed?i=0")[0] == 404
+    assert _in_process_request(cover_server, "GET", first_url, token="wrong")[0] == 403
+    assert _in_process_request(cover_server, "POST", first_url, {})[0] == 405
+    _assert_no_library_leaks(cover_server)
+
+    # Non-cover video never uses the Discover library.
+    video = cover_server.media.path.with_suffix(".mp4")
+    video.write_bytes(VIDEO)
+    video_server = ReviewServer(
+        replace(cover_server.media, path=video, name=video.name),
+        receipt.sha256_file(video), None, cover_server.store, token="test-token",
+    )
+    assert json.loads(_in_process_request(video_server, "GET", "/api/review")[2])["cover"] is None
+    assert _in_process_request(video_server, "GET", first_url)[0] == 404
+
+    # Own mockups win over the Discover library for a flat cover.
+    mockups = cover_server.media.path.parent / "feed-mockups"
+    mockups.mkdir()
+    (mockups / "option-feed-1.png").write_bytes(cover_server.media.path.read_bytes())
+    with_mockups = json.loads(_in_process_request(cover_server, "GET", "/api/review")[2])["cover"]
+    assert with_mockups == {"mockups": [{"label": "Feed 1", "url": "api/cover-mockup?view=feed-1"}]}
+    assert _in_process_request(cover_server, "GET", first_url)[0] == 404
+
+
+def test_discover_library_feed_deterministic_and_different_across_covers(
+    cover_server: ReviewServer, tmp_path: Path,
+) -> None:
+    _populate_discover_library(tmp_path, count=6)
+
+    second = cover_server.media.path.parent / "option-2.png"
+    ffmpeg.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=108x192",
+                "-frames:v", "1", str(second)], timeout_s=30)
+    first_item = cover_server.videos[0]
+    second_item = server_module.ReviewVideo(
+        media_module.probe_media(second), receipt.sha256_file(second), token="second-token",
+    )
+    cover_server.videos = (first_item, second_item)
+
+    def fetch_feed(prefix: str, token: str) -> tuple[list[dict], list[bytes]]:
+        status, _, payload = _in_process_request(
+            cover_server, "GET", prefix + "/api/review", token=token,
+        )
+        assert status == 200
+        entries = json.loads(payload)["cover"]["feed"]
+        assert len(entries) == 3
+        images = []
+        for entry in entries:
+            img_status, _, img_bytes = _in_process_request(
+                cover_server, "GET", prefix + "/" + entry["url"], token=token,
+            )
+            assert img_status == 200
+            images.append(img_bytes)
+        return entries, images
+
+    first_run = fetch_feed("/v/1", "test-token")
+    first_repeat = fetch_feed("/v/1", "test-token")
+    second_run = fetch_feed("/v/2", "second-token")
+
+    assert first_run == first_repeat
+    assert first_run[1] != second_run[1]
+    _assert_no_library_leaks(cover_server, "/v/1", "test-token")
+    _assert_no_library_leaks(cover_server, "/v/2", "second-token")
+
+
+def test_discover_library_feed_urls_stay_bound_across_library_changes(
+    cover_server: ReviewServer, tmp_path: Path,
+) -> None:
+    from test_covers_feed_library import _write_grid
+    from test_covers_parts import sidecar
+
+    from yap_studio.covers import feed_library
+
+    _populate_discover_library(tmp_path, count=4)
+    picked = feed_library.pick(cover_server.sha256)
+    assert len(picked) == 3
+
+    status, _, payload = _in_process_request(cover_server, "GET", "/api/review")
+    assert status == 200
+    described = json.loads(payload)["cover"]["feed"]
+    assert len(described) == 3
+    _assert_no_library_leaks(cover_server)
+
+    expected_bytes = [item.image.read_bytes() for item in picked]
+    for entry, expected in zip(described, expected_bytes, strict=True):
+        img_status, _, img_bytes = _in_process_request(cover_server, "GET", "/" + entry["url"])
+        assert img_status == 200
+        assert img_bytes == expected
+
+    # Remove one picked screenshot and add more until this cover's pick changes.
+    removed_name = picked[0].image.relative_to(feed_library.library_dir()).as_posix()
+    feed_library.remove(removed_name)
+    extra_dir = tmp_path / "discover-extra"
+    extra_dir.mkdir()
+    for index in range(12):
+        src, _ = _write_grid(extra_dir / f"discover_secret_extra_{index}.png", seed=500 + index)
+        assert not feed_library.add([src], person="secretperson")["skipped"]
+        if [item.image for item in feed_library.pick(cover_server.sha256)] != [
+            item.image for item in picked
+        ]:
+            if index >= 5:
+                break
+    assert [item.image for item in feed_library.pick(cover_server.sha256)] != [
+        item.image for item in picked
+    ]
+
+    # Removed screenshot returns 404; surviving described URLs still return their exact bytes.
+    assert _in_process_request(cover_server, "GET", "/" + described[0]["url"])[0] == 404
+    for entry, expected in zip(described[1:], expected_bytes[1:], strict=True):
+        img_status, _, img_bytes = _in_process_request(cover_server, "GET", "/" + entry["url"])
+        assert img_status == 200
+        assert img_bytes == expected
+
+    # Replacing a surviving screenshot invalidates its previously described URL.
+    replaced_rel = picked[2].image.relative_to(feed_library.library_dir())
+    replaced_person = replaced_rel.parts[0] if len(replaced_rel.parts) == 2 else None
+    replacement, _ = _write_grid(extra_dir / replaced_rel.name, seed=999, dark=True)
+    assert not feed_library.add([replacement], person=replaced_person)["skipped"]
+    assert _in_process_request(cover_server, "GET", "/" + described[2]["url"])[0] == 404
+
+    # Library-mode cover rejects index queries, malformed refs, unknown refs, and mixed params.
+    valid_url = "/" + described[1]["url"]
+    valid_key = valid_url.split("k=", 1)[-1]
+    for bad_route in (
+        "/api/cover-feed",
+        "/api/cover-feed?i=0",
+        "/api/cover-feed?k=",
+        "/api/cover-feed?k=bad",
+        f"/api/cover-feed?k={'0' * 15}",
+        f"/api/cover-feed?k={'0' * 17}",
+        f"/api/cover-feed?k={'A' * 16}",
+        f"/api/cover-feed?k={'0' * 16}",
+        f"{valid_url}&k={valid_key}",
+        f"{valid_url}&i=0",
+        f"{valid_url}&i=",
+    ):
+        assert _in_process_request(cover_server, "GET", bad_route)[0] == 404
+    _assert_no_library_leaks(cover_server)
+
+    # A valid library key returns 404 once the cover has its own sidecar feed.
+    sidecar(cover_server.media.path)
+    assert _in_process_request(cover_server, "GET", valid_url)[0] == 404
+    assert _in_process_request(cover_server, "GET", "/api/cover-feed?i=0")[0] == 200
