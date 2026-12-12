@@ -136,6 +136,8 @@ Made something with it? Share it in [Discussions](https://github.com/cathrynlave
 
 ## What goes into the edit
 
+- A short brief before the first cut: the point, who it's for, the hook and the ask. You
+  approve it, and it sits at the top of every review.
 - A story cut from your own words. Fillers, restarts and long pauses come out, and every join
   is checked for clicks and clipped words.
 - Captions in your look: font, colours, highlight, one word at a time or whole phrases.
@@ -154,10 +156,31 @@ Made something with it? Share it in [Discussions](https://github.com/cathrynlave
   them fails its check. Otherwise, verify reports face clearance as "not measured".
 - Hook treatments if you want them: text in a box, words behind you, or a cutout reveal over
   your video.
-- Covers and YouTube thumbnails, checked in feed mockups before you post.
+- Covers and YouTube thumbnails, reviewed under the video they belong to. Take the look from
+  one option and the words from another, or type your own, see it in a Discover feed (yours,
+  or screenshots you add of other people's), then approve it.
 - Review in your browser with comments pinned to a frame, a range or a spot on the picture,
   versions side by side with earlier comments carried over, and Approve or Send notes when
   you're done. On a phone, a review can be saved for watching with no connection.
+
+## Every version, and what it was for
+
+- Every saved version is kept with the notes it answered. Under the version picker, What
+  changed lists each change in plain words and links it to the note that asked for it.
+- Verify checks each final against the brief and says what is missing: the length, a line you
+  had to say, the ask.
+- Go back to any version, or mix parts of two: the cut from one, the captions or the look from
+  another.
+- See which footage your videos used, which you never touched, and where a clip ended up, even
+  after it was moved or renamed.
+- See how much disk each project takes, clear what can be rebuilt, and archive a finished
+  project to restore later.
+
+[Versions](https://github.com/cathrynlavery/yap-studio/blob/main/docs/review.md#versions),
+[brief checks](https://github.com/cathrynlavery/yap-studio/blob/main/docs/verify.md#brief-checks),
+[footage library](https://github.com/cathrynlavery/yap-studio/blob/main/docs/editing.md#footage-library) and
+[disk and archive](https://github.com/cathrynlavery/yap-studio/blob/main/docs/editing.md#free-disk-space-and-archive)
+have the details.
 
 ## Your notes become your taste
 
