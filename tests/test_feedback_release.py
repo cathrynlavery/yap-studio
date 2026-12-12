@@ -995,14 +995,16 @@ def test_mix_captions_keeps_other_style_keys_and_refuses_preset(
     _render_media(final, 135, label="final v3 preset")
     save_version(root, media=final, now=lambda: NOW + timedelta(minutes=10))
 
-    watched = [root / "project.json", root / "styles" / "b.json", root / "versions" / "mix.json"]
+    watched = [root / "project.json", root / "styles" / "b.json"]
     before = {path: path.read_bytes() for path in watched}
+    assert not (root / "versions" / "mix.json").exists()
 
     for bad_parts in ({"captions": "v1"}, {"style": "v3", "captions": "v1"},
                       {"style": "v2", "captions": "v3"}):
         with pytest.raises(VersionError, match="style file"):
             mix(root, bad_parts)
         assert {path: path.read_bytes() for path in watched} == before
+        assert not (root / "versions" / "mix.json").exists()
 
 
 def _anchored_versions(root: Path) -> tuple:
@@ -1194,3 +1196,31 @@ def test_mix_rejects_empty_and_unknown_parts(
         mix(root, {"cut": "v1", "bogus": "v2"})
     assert unknown_exc.value.parameter == "parts"
     assert not (root / "versions" / "mix.json").exists()
+
+
+def test_mix_save_records_mixed_and_changes_end_to_end(project: Path) -> None:
+    save_version(project, now=lambda: NOW)
+
+    _json(project / "edit.json", {
+        "schema": "yap-studio/edit@1",
+        "words_sha256": {"t1": "a" * 64},
+        "segments": [],
+        "end_hold_s": 0.5,
+    })
+    _json(project / "styles" / "local.json", {"schema": "yap-studio/style@1", "color": "green"})
+    _update_cut(project, label="v2 render")
+    save_version(project, now=lambda: NOW + timedelta(minutes=5))
+
+    mix(project, {"cut": "v1"})
+    _update_cut(project, label="v3 mixed render")
+    v3 = save_version(project, now=lambda: NOW + timedelta(minutes=10))
+
+    assert v3.mixed == {"cut": "v1"}
+    assert v3.changes is not None
+    assert v3.changes[0]["kind"] == "mixed"
+    assert v3.changes[0]["text"] == "Mixed: cut from v1"
+    assert not (project / "versions" / "mix.json").exists()
+    reloaded = load_version(project, "v3")
+    assert reloaded.mixed == {"cut": "v1"}
+    assert reloaded.changes is not None
+    assert reloaded.changes[0]["text"] == "Mixed: cut from v1"

@@ -2168,3 +2168,53 @@ def test_range_does_not_link_v2_grade_note_to_earlier_music_change(
         ('Changed the music to "B"', []),
         ("Changed the colour grade", expected_note),
     ]
+
+
+def test_diff_versions_puts_mixed_line_first_and_never_links_notes(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from yap_studio.feedback.changes import _CandidateNote, _link_changes
+
+    v1 = _synthetic_manifest(tmp_path, "v1", style={"captions": {"size_px": 64}})
+    v2 = replace(
+        _synthetic_manifest(tmp_path, "v2", style={"captions": {"size_px": 72}}),
+        mixed={"captions": "v4", "cut": "v2"},
+    )
+    changes = diff_versions(v1, v2)
+    assert changes[0] == {
+        "kind": "mixed",
+        "text": "Mixed: cut from v2, captions from v4",
+        "words": [],
+        "element": None,
+        "section": None,
+    }
+    assert changes[1]["kind"] == "style"
+
+    all_parts = replace(
+        _synthetic_manifest(tmp_path, "v3", style={"captions": {"size_px": 72}}),
+        mixed={
+            "grade": "v7",
+            "music": "v6",
+            "text_hook": "v5",
+            "style": "v4",
+            "graphics": "v3",
+            "captions": "v2",
+            "cut": "v1",
+        },
+    )
+    assert diff_versions(v2, all_parts) == [{
+        "kind": "mixed",
+        "text": (
+            "Mixed: cut from v1, captions from v2, graphics from v3, "
+            "style from v4, text hook from v5, music from v6, grade from v7"
+        ),
+        "words": [],
+        "element": None,
+        "section": None,
+    }]
+
+    linked = _link_changes(
+        changes,
+        [_CandidateNote(version="v1", id="c1", text="Whole video note", whole_video=True)],
+    )
+    assert linked[0]["kind"] == "mixed" and linked[0]["notes"] == []

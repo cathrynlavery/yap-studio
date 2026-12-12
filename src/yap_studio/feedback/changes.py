@@ -56,6 +56,15 @@ _STYLE_SECTIONS = {
     "music": "Music",
     "grade": "Colour grade",
 }
+_MIX_LABELS = (
+    ("cut", "cut"),
+    ("captions", "captions"),
+    ("graphics", "graphics"),
+    ("style", "style"),
+    ("text_hook", "text hook"),
+    ("music", "music"),
+    ("grade", "grade"),
+)
 
 
 @dataclass(frozen=True)
@@ -722,9 +731,19 @@ def _length_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return [_change("length", text)]
 
 
+def _mixed_changes(new: VersionManifest) -> list[dict]:
+    if not new.mixed:
+        return []
+    parts = [f"{label} from {new.mixed[key]}" for key, label in _MIX_LABELS if key in new.mixed]
+    if not parts:
+        return []
+    return [_change("mixed", f"Mixed: {', '.join(parts)}")]
+
+
 def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
     """Return a deterministic list of plain-words changes from old to new."""
     changes: list[dict] = []
+    changes.extend(_mixed_changes(new))
     changes.extend(_word_and_removal_changes(old, new))
     changes.extend(_element_changes(old, new))
     changes.extend(_text_hook_changes(old, new))
@@ -740,7 +759,7 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
 
 
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
-_UNLINKED_KINDS = frozenset({"length", "pauses"})
+_UNLINKED_KINDS = frozenset({"length", "pauses", "mixed"})
 _SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
 _WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste", "text_hook", "music", "grade"})
 _UNACTED_STATUSES = frozenset({"declined", "needs_clarification"})
