@@ -481,7 +481,8 @@ def _project_root_for(media: Path) -> Path | None:
     return None
 
 
-def _load_hook_text(root: Path) -> str | None:
+def load_hook_text(root: Path) -> str | None:
+    """Return the chosen text hook from plans/text-hook.json, or None when unavailable."""
     path = root / "plans" / "text-hook.json"
     if not path.is_file():
         return None
@@ -524,7 +525,7 @@ def brief_inputs(
             words: tuple[CutWord, ...] | None = version_cut_words(manifest).words
         except (YapError, OSError, ValueError):
             words = None
-        return brief, words, _load_hook_text(root), source, None
+        return brief, words, load_hook_text(root), source, None
 
     source = "plans/brief.json"
     try:
@@ -540,7 +541,7 @@ def brief_inputs(
             words = load_cut_words(cut_words_path).words
         except (YapError, OSError, ValueError):
             words = None
-    return brief, words, _load_hook_text(root), source, None
+    return brief, words, load_hook_text(root), source, None
 
 
 def brief_line(section: dict[str, Any]) -> str | None:
