@@ -27,6 +27,7 @@ from yap_studio.receipt import sha256_file
 from yap_studio.review.store import ReviewStore
 
 EXPECTED_KEYS = {"kind", "text", "words", "element", "section"}
+_UNSET = object()
 
 
 def _write_snapshot(folder: Path, filename: str, data: object) -> dict:
@@ -49,6 +50,7 @@ def _synthetic_manifest(
     fps: str = "30/1",
     duration_s: float = 10.0,
     caption_phrases: dict | None = None,
+    text_hook: object = _UNSET,
 ) -> VersionManifest:
     folder = tmp_path / "versions" / version_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -99,6 +101,8 @@ def _synthetic_manifest(
             "media_sha256": "0" * 64,
             "caption_phrases": caption_phrases,
         })
+    if text_hook is not _UNSET:
+        snapshots["text_hook"] = text_hook
     media = {
         "file": "media.mp4",
         "source": source,
@@ -1562,3 +1566,159 @@ def test_replaced_word_runs_ordering_ellipsis_and_caption_layout_suppression(
         "element": None,
         "section": None,
     }]
+
+
+def test_text_hook_change_between_finals_and_note_linking(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from test_feedback_versions import _render_media
+
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    root = feedback_project
+    _json(root / "plans" / "text-hook.json", {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": [],
+        "chosen": "a",
+        "source": "typed",
+        "kind": "text_hook",
+    })
+    v1_layers = root / "v1-layers.json"
+    _json(v1_layers, {
+        "schema": "yap-studio/layer-windows@1",
+        "time_base": "output",
+        "layers": [
+            {"id": "agent-text-hook", "kind": "title", "start": 0.0, "end": 2.0, "text": "a"},
+        ],
+    })
+    final = root / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    _render_media(final, 120, label="final v1")
+    v1 = save_version(root, media=final, layers=v1_layers, now=lambda: NOW)
+
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW + timedelta(minutes=1))
+    video = version_video([str(root)], store, lambda _: [])
+    facts = video.media.facts(v1.media["sha256"])
+    comments = [
+        store.add_comment(v1.media["sha256"], facts, {
+            "kind": "fix",
+            "target": "video",
+            "text": "Punch up the text hook",
+            "start_frame": 3,
+        }),
+        store.add_comment(v1.media["sha256"], facts, {
+            "kind": "fix",
+            "target": "element",
+            "text": "Change the hook line",
+            "start_frame": 6,
+            "end_frame": 18,
+        }),
+    ]
+    round_ = store.start_round(video.series.id, 1, comments)
+    send_round(
+        store, video.series, video.series.versions[0], round_.id,
+        now=NOW + timedelta(minutes=1),
+    )
+
+    _json(root / "plans" / "text-hook.json", {
+        "schema": "yap-studio/text-hook@1",
+        "ideas": [],
+        "chosen": "b",
+        "source": "typed",
+        "kind": "text_hook",
+    })
+    _render_media(final, 120, label="final v2")
+    v2 = save_version(root, media=final, layers=v1_layers, now=lambda: NOW + timedelta(minutes=5))
+
+    expected = {
+        "kind": "text_hook",
+        "text": 'Changed the text hook from "a" to "b"',
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }
+    assert v2.changes == [expected]
+    assert diff_versions(v1, v2) == [expected]
+
+    report = version_changes(root, store=store)
+    assert report["from"] == "v1" and report["to"] == "v2"
+    assert report["changes"] == [{
+        **expected,
+        "notes": [
+            {"version": "v1", "id": "c1", "text": "Punch up the text hook"},
+            {"version": "v1", "id": "c2", "text": "Change the hook line"},
+        ],
+    }]
+
+    # An older version without the text_hook key next to a new one: no change, no error.
+    v1_doc = json.loads((v1.path / "manifest.json").read_text(encoding="utf-8"))
+    del v1_doc["snapshots"]["text_hook"]
+    _json(v1.path / "manifest.json", v1_doc)
+    v2_doc = json.loads((v2.path / "manifest.json").read_text(encoding="utf-8"))
+    del v2_doc["changes"]
+    _json(v2.path / "manifest.json", v2_doc)
+    assert diff_versions(load_version(root, "v1"), load_version(root, "v2")) == []
+    assert version_changes(root, store=store)["changes"] == []
+
+
+def test_text_hook_diff_variants_and_opening_ignored(tmp_path: Path) -> None:
+    no_hook = _synthetic_manifest(tmp_path, "v1", text_hook=None)
+    hook_a = _synthetic_manifest(
+        tmp_path, "v2",
+        text_hook={"chosen": "a", "kind": "text_hook", "whole_video": False},
+    )
+    hook_a_whole = _synthetic_manifest(
+        tmp_path, "v3",
+        text_hook={"chosen": "a", "kind": "text_hook", "whole_video": True},
+    )
+    opening_a = _synthetic_manifest(
+        tmp_path, "v4",
+        text_hook={"chosen": "a", "kind": "opening", "whole_video": False},
+    )
+    opening_b = _synthetic_manifest(
+        tmp_path, "v5",
+        text_hook={"chosen": "b", "kind": "opening", "whole_video": False},
+    )
+    legacy = _synthetic_manifest(tmp_path, "v6")
+
+    assert diff_versions(no_hook, hook_a) == [{
+        "kind": "text_hook",
+        "text": 'Added the text hook "a"',
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }]
+    assert diff_versions(hook_a, no_hook) == [{
+        "kind": "text_hook",
+        "text": 'Removed the text hook "a"',
+        "words": [],
+        "element": "agent/agent-text-hook",
+        "section": None,
+    }]
+    assert diff_versions(hook_a, hook_a_whole) == []
+    assert diff_versions(opening_a, opening_b) == []
+    assert diff_versions(legacy, hook_a) == []
+    assert diff_versions(hook_a, legacy) == []
+
+    # Ordering: right after element changes and before style changes; long text truncated with "…".
+    long_text = "word " * 20
+    before = _synthetic_manifest(
+        tmp_path, "v7",
+        timeline={"agent": []},
+        style={"grade": {"contrast": 1.0}},
+        text_hook={"chosen": "Short", "kind": "text_hook", "whole_video": False},
+    )
+    after = _synthetic_manifest(
+        tmp_path, "v8",
+        timeline={"agent": [
+            {"id": "title1", "kind": "title", "start": {"time": 0.0}, "lines": ["Intro"]},
+        ]},
+        style={"grade": {"contrast": 1.2}},
+        text_hook={"chosen": long_text, "kind": "text_hook", "whole_video": False},
+    )
+    ordered = diff_versions(before, after)
+    assert [item["kind"] for item in ordered] == ["element", "text_hook", "style"]
+    assert ordered[1]["text"].startswith('Changed the text hook from "Short" to "word ')
+    assert ordered[1]["text"].endswith('…"')

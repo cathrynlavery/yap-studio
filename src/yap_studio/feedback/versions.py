@@ -22,7 +22,7 @@ from yap_studio.feedback.audio import media_envelope, parse_envelope
 from yap_studio.plan import snap_frame
 from yap_studio.project import load_project
 from yap_studio.project.lock import project_lock
-from yap_studio.project.model import Brief, CutWords, Edit, parse_document
+from yap_studio.project.model import Brief, CutWords, Edit, TextHook, parse_document
 from yap_studio.project.receipts import projection_sha256, read_receipt
 from yap_studio.project.status import ProjectContext
 from yap_studio.receipt import sha256_file
@@ -36,6 +36,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _RULE_ID = re.compile(r"r-[0-9a-f]{12}\Z")
 _LAYER_KINDS = ("caption", "title", "chapter", "graphic", "insert", "overlay", "background",
                 "zoom", "caption_gap", "music_level")
+_TEXT_HOOK_KINDS = ("text_hook", "opening")
 
 
 class VersionError(YapError):
@@ -288,6 +289,18 @@ def _taste_snapshot(data: object) -> dict:
     return copy.deepcopy(data)
 
 
+def _text_hook_snapshot(data: object) -> dict:
+    data = _fields(data, {"chosen", "kind", "whole_video"})
+    chosen = data["chosen"]
+    if chosen is not None and not _string(chosen):
+        raise ValueError("text_hook chosen must be a nonempty string or null")
+    if not isinstance(data["kind"], str) or data["kind"] not in _TEXT_HOOK_KINDS:
+        raise ValueError("text_hook kind must be text_hook or opening")
+    if type(data["whole_video"]) is not bool:
+        raise ValueError("text_hook whole_video must be a boolean")
+    return copy.deepcopy(data)
+
+
 def _render_taste_pin(taste: Mapping[str, Any], source_hash: str) -> dict:
     try:
         if not isinstance(taste, Mapping):
@@ -372,7 +385,7 @@ def _manifest(path: Path) -> VersionManifest:
             "style", "taste"
         }
         # Earlier versions have no delivery evidence or saved check report.
-        for optional in ("voice_envelope", "verify", "caption_layout", "brief"):
+        for optional in ("voice_envelope", "verify", "caption_layout", "brief", "text_hook"):
             if isinstance(data["snapshots"], dict) and optional in data["snapshots"]:
                 snapshot_keys.add(optional)
         snapshots = _fields(data["snapshots"], snapshot_keys)
@@ -384,6 +397,8 @@ def _manifest(path: Path) -> VersionManifest:
             _snapshot(snapshots["caption_layout"], "caption_layout.json")
         if snapshots.get("brief") is not None:
             _snapshot(snapshots["brief"], "brief.json")
+        if snapshots.get("text_hook") is not None:
+            _text_hook_snapshot(snapshots["text_hook"])
         for key, name in (("edit", "edit.json"), ("spans", "spans.json"),
                           ("cut_words", "cut-words.json"), ("cut_pieces", "cut-pieces.json")):
             _snapshot(snapshots[key], name)
@@ -704,6 +719,35 @@ def save_version(
                 if (isinstance(layout, dict) and layout.get("media_sha256") == source_hash
                         and isinstance(layout.get("caption_phrases"), dict)):
                     snapshots["caption_layout"] = snapshot(layout_path, "caption_layout.json")
+            if not is_cut:
+                text_hook_path = root / "plans" / "text-hook.json"
+                if text_hook_path.exists():
+                    try:
+                        hook = cast(
+                            TextHook,
+                            parse_document(
+                                "text-hook",
+                                cast(dict, _read_json(text_hook_path)),
+                                filename="plans/text-hook.json",
+                            ),
+                        )
+                    except YapError as exc:
+                        detail = (
+                            f"plans/text-hook.json: {exc.reason}"
+                            if isinstance(exc, InputError)
+                            else str(exc)
+                        )
+                        raise VersionError(
+                            f"Cannot save text hook snapshot: {detail}.",
+                            suggested_action="Fix plans/text-hook.json, then save the version.",
+                        ) from exc
+                    snapshots["text_hook"] = {
+                        "chosen": hook.chosen,
+                        "kind": hook.kind,
+                        "whole_video": hook.whole_video,
+                    }
+                else:
+                    snapshots["text_hook"] = None
             if envelope is not None:
                 envelope_path = temporary / "voice-envelope.json"
                 envelope_path.write_text(json.dumps(envelope) + "\n", encoding="utf-8")

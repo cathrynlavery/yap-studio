@@ -20,6 +20,7 @@ from yap_studio.feedback.versions import (
     version_cut_words,
 )
 from yap_studio.project.model import CutWord, CutWords, Removal, Removals, parse_document
+from yap_studio.text_hook import TEXT_HOOK_ID
 
 if TYPE_CHECKING:
     from yap_studio.review.series import Series
@@ -475,6 +476,42 @@ def _element_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return changes
 
 
+def _text_snippet(text: str, limit: int = 80) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= limit:
+        return clean
+    return clean[: limit - 1].rstrip() + "…"
+
+
+def _active_text_hook(manifest: VersionManifest) -> str | None:
+    hook = manifest.snapshots.get("text_hook")
+    if isinstance(hook, dict) and hook.get("kind") == "text_hook":
+        chosen = hook.get("chosen")
+        if isinstance(chosen, str) and chosen.strip():
+            return " ".join(chosen.split())
+    return None
+
+
+def _text_hook_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
+    if "text_hook" not in old.snapshots or "text_hook" not in new.snapshots:
+        return []
+    old_chosen = _active_text_hook(old)
+    new_chosen = _active_text_hook(new)
+    if old_chosen == new_chosen:
+        return []
+    if old_chosen is not None and new_chosen is not None:
+        text = (
+            f'Changed the text hook from "{_text_snippet(old_chosen)}" '
+            f'to "{_text_snippet(new_chosen)}"'
+        )
+    elif new_chosen is not None:
+        text = f'Added the text hook "{_text_snippet(new_chosen)}"'
+    else:
+        assert old_chosen is not None
+        text = f'Removed the text hook "{_text_snippet(old_chosen)}"'
+    return [_change("text_hook", text, element=f"agent/{TEXT_HOOK_ID}")]
+
+
 def _style_ref_name(ref: str) -> str:
     return ref[7:] if ref.startswith("preset:") else Path(ref).name
 
@@ -639,6 +676,7 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
     changes: list[dict] = []
     changes.extend(_word_and_removal_changes(old, new))
     changes.extend(_element_changes(old, new))
+    changes.extend(_text_hook_changes(old, new))
     changes.extend(_style_changes(old, new))
     changes.extend(_taste_changes(old, new))
     changes.extend(_end_hold_changes(old, new))
@@ -652,7 +690,7 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _UNLINKED_KINDS = frozenset({"length", "pauses"})
 _SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
-_WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste"})
+_WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste", "text_hook"})
 _UNACTED_STATUSES = frozenset({"declined", "needs_clarification"})
 
 
@@ -1000,7 +1038,7 @@ def _change_matches_note(change: dict, note: _CandidateNote) -> bool:
         seg is not None and seg in note.segments for _, seg in words
     ):
         return True
-    if kind == "element":
+    if kind in {"element", "text_hook"}:
         element = change.get("element")
         if isinstance(element, str) and "/" in element:
             elem_id = element.split("/", 1)[1]
