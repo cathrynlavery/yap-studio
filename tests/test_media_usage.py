@@ -222,6 +222,40 @@ def test_record_version_usage_is_idempotent_and_updates_moved_project_dir(
     assert items[broll_sha]["used"][0]["project_dir"] == str(moved_project.resolve())
 
 
+def test_identical_render_bytes_across_versions_and_projects_preserve_usage(
+    tmp_path: Path, sample_take: Path,
+) -> None:
+    root_a, _, take_sha = _make_project(tmp_path / "a", sample_take, name="project-a")
+    v1_bytes = (root_a / "cut" / "cut.mp4").read_bytes()
+    v1_a = save_version(root_a, now=lambda: NOW)
+
+    _update_cut(root_a, label="other")
+    _set_take_input(root_a, take_sha)
+    save_version(root_a, now=lambda: datetime(2026, 10, 6, 22, 0, tzinfo=UTC))
+
+    _update_cut(root_a, content=v1_bytes)
+    _set_take_input(root_a, take_sha)
+    v3_a = save_version(root_a, now=lambda: datetime(2026, 10, 7, 22, 0, tzinfo=UTC))
+
+    root_b, _, take_sha_b = _make_project(tmp_path / "b", sample_take, name="project-b")
+    assert take_sha_b == take_sha
+    _update_cut(root_b, content=v1_bytes)
+    _set_take_input(root_b, take_sha_b)
+    v1_b = save_version(root_b, now=lambda: datetime(2026, 10, 8, 22, 0, tzinfo=UTC))
+
+    assert v1_a.media["sha256"] == v3_a.media["sha256"] == v1_b.media["sha256"]
+
+    items = {item["sha256"]: item for item in list_items()}
+    assert set(items) == {take_sha}
+    assert {(entry["project"], entry["version"]) for entry in items[take_sha]["used"]} == {
+        ("project-a", "v1"),
+        ("project-a", "v2"),
+        ("project-a", "v3"),
+        ("project-b", "v1"),
+    }
+    assert len(items[take_sha]["used"]) == 4
+
+
 def test_moved_and_deleted_catalogued_files_match_by_identity(
     tmp_path: Path, sample_take: Path, sample_broll: Path, sample_still: Path,
 ) -> None:
