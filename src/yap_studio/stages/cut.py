@@ -1229,6 +1229,17 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
             with run:
                 for name, digest in inputs.items():
                     run.record_inputs(name, digest)
+                staged_brief = work / "brief.json"
+                brief_warning: str | None = None
+                try:
+                    brief = load_brief(root)
+                except ProjectFileError:
+                    brief = None
+                    brief_warning = "plans/brief.json is not valid, so this cut records no brief"
+                if brief is not None:
+                    _write_json(staged_brief, brief.to_dict())
+                else:
+                    staged_brief.write_text(json.dumps(None) + "\n", encoding="utf-8")
                 pictures: list[Path] = []
                 sounds: list[np.ndarray] = []
                 for index, piece in enumerate(plan.pieces):
@@ -1414,17 +1425,6 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                 ]
                 staged_spans = work / "spans.json"
                 staged_words = work / "cut-words.json"
-                staged_brief = work / "brief.json"
-                brief_warning: str | None = None
-                try:
-                    brief = load_brief(root)
-                except ProjectFileError:
-                    brief = None
-                    brief_warning = "plans/brief.json is not valid, so this cut records no brief"
-                if brief is not None:
-                    _write_json(staged_brief, brief.to_dict())
-                else:
-                    staged_brief.write_text(json.dumps(None) + "\n", encoding="utf-8")
                 spans = _spans(plan, root / "cut", voice_fixes)
                 if voice_patches:
                     from yap_studio.voice.splice import write_wav

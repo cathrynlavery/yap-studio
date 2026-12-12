@@ -2466,3 +2466,60 @@ def test_cut_restoring_deleted_brief_preserves_ownership_and_version_revision(
     saved = version_brief(manifest)
     assert saved is not None
     assert saved.revision == 2
+
+
+def test_cut_snapshots_brief_before_rendering_when_edited_mid_cut(
+    tmp_path: Path, calibration: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.brief import approve_brief, load_brief, update_brief
+    from yap_studio.feedback.versions import save_version, version_brief
+
+    root = make_project(tmp_path / "project", [calibration])
+    write_edit(root, [time_segment("s1", "t1", 0.3, 2.7)])
+
+    update_brief(root, {
+        "point": "One clear point",
+        "audience": "Solo creators",
+        "hook": "Start strong",
+        "ask": "Try it today",
+        "platforms": ["youtube"],
+        "length_s": 30,
+    })
+    approved, _ = approve_brief(root)
+    assert approved.revision == 1
+
+    original_picture = cut_stage._picture
+    edited = False
+
+    def edit_brief_on_first_picture(*args: Any, **kwargs: Any) -> Any:
+        nonlocal edited
+        if not edited:
+            edited = True
+            updated, changed = update_brief(root, {"hook": "Changed mid-cut"})
+            assert changed is True
+            assert updated.revision == 2
+            assert not updated.approved
+        return original_picture(*args, **kwargs)
+
+    monkeypatch.setattr(cut_stage, "_picture", edit_brief_on_first_picture)
+
+    result = cut(root)
+    assert result["status"] == "verified", result
+    assert edited is True
+
+    recorded_brief = json.loads((root / "cut/brief.json").read_bytes())
+    assert recorded_brief["revision"] == 1
+    assert recorded_brief["hook"] == "Start strong"
+
+    manifest = save_version(root)
+    saved = version_brief(manifest)
+    assert saved is not None
+    assert saved.revision == 1
+    assert saved.hook == "Start strong"
+
+    current_brief = load_brief(root)
+    assert current_brief is not None
+    assert current_brief.revision == 2
+    assert current_brief.hook == "Changed mid-cut"
+    assert not current_brief.approved
+    assert json.loads((root / "plans/brief.json").read_bytes())["revision"] == 2
