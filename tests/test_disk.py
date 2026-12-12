@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import threading
 import zipfile
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from yap_studio import disk as disk_module
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import InputError, OutputPathError, ValidationError, YapError
 from yap_studio.feedback import release
+from yap_studio.project.lock import project_lock
 from yap_studio.project.receipts import read_receipt, receipt_output_paths
 from yap_studio.project.status import status
 from yap_studio.review.store import data_dir
@@ -737,3 +739,76 @@ def test_disk_counts_external_takes_once_plus_in_project_takes(
         sizes["decisions"] + sizes["rebuildable"] + sizes["versions"] + sizes["takes"]
         == sizes["total"]
     )
+
+
+def test_archive_holds_project_lock_across_manifest_and_zip(
+    reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    extra_take = tmp_path / "extra-take.mp4"
+    extra_take.write_bytes(b"extra-take-bytes")
+
+    started = threading.Event()
+    writer_error: list[BaseException] = []
+
+    def append_take_under_lock() -> None:
+        started.set()
+        try:
+            with project_lock(reel, timeout_s=5):
+                project_file = reel / "project.json"
+                data = json.loads(project_file.read_bytes())
+                data["takes"].append({"id": "t2", "path": str(extra_take)})
+                write_json(project_file, data)
+        except BaseException as exc:
+            writer_error.append(exc)
+
+    writer = threading.Thread(target=append_take_under_lock)
+    real_classify = disk_module._classify_project
+    real_write = zipfile.ZipFile.write
+    locked_during_zip_write = False
+
+    def classify_with_concurrent_writer(
+        root: Path, protected_digests: set[str],
+    ) -> tuple[dict, list[str], list[str], dict[str, int]]:
+        writer.start()
+        assert started.wait(timeout=5)
+        writer.join(timeout=0.15)
+        return real_classify(root, protected_digests)
+
+    def checked_write(
+        self: zipfile.ZipFile,
+        filename: str | os.PathLike[str],
+        arcname: str | os.PathLike[str] | None = None,
+        compress_type: int | None = None,
+        compresslevel: int | None = None,
+    ) -> None:
+        nonlocal locked_during_zip_write
+        if arcname == "project.json":
+            locked_during_zip_write = writer.is_alive()
+        real_write(self, filename, arcname, compress_type, compresslevel)
+
+    monkeypatch.setattr(disk_module, "_classify_project", classify_with_concurrent_writer)
+    monkeypatch.setattr(zipfile.ZipFile, "write", checked_write)
+
+    try:
+        archived = archive(str(reel), to=str(tmp_path / "archives"))
+    finally:
+        if writer.ident is not None:
+            writer.join(timeout=5)
+
+    assert not writer.is_alive()
+    assert not writer_error
+
+    with zipfile.ZipFile(archived["archive"], "r") as zf:
+        manifest = json.loads(zf.read("archive.json"))
+        archived_project = json.loads(zf.read("project.json"))
+
+    assert [take["id"] for take in archived_project["takes"]] == [
+        take["id"] for take in manifest["takes"]
+    ] == ["t1"]
+    assert locked_during_zip_write
+
+    restored = restore(archived["archive"], str(tmp_path / "restored"))
+    assert [take["id"] for take in restored["takes"]] == ["t1"]
+    assert [
+        take["id"] for take in json.loads((reel / "project.json").read_bytes())["takes"]
+    ] == ["t1", "t2"]

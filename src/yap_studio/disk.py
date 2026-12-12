@@ -518,8 +518,6 @@ def archive(
         with_final: Include the approved version's rendered final video in the archive.
     """
     root = _resolve_project_dir(project)
-    proj = load_project(root / "project.json")
-
     if to is not None:
         dest_dir = Path(to).expanduser().resolve()
         if dest_dir.exists() and not dest_dir.is_dir():
@@ -529,80 +527,93 @@ def archive(
     else:
         dest_dir = root.parent
 
-    archive_path = dest_dir / f"{proj.name}-archive.zip"
-    if archive_path.exists() or archive_path.is_symlink():
-        err = OutputPathError(f"Archive already exists: {archive_path}", code="archive_exists")
-        err.suggested_action = "Choose another --to directory or remove the existing archive."
-        raise err
+    with paths.operation(), project_lock(root):
+        proj = load_project(root / "project.json")
 
-    final_entry: dict[str, Any] | None = None
-    final_rel: str | None = None
-    if with_final:
-        approved = release.approved_version(root)
-        if approved is None:
-            raise YapError(
-                "No approved version to include in the archive.",
-                error_type="project_refusal",
-                code="no_approved_final",
-                suggested_action=(
-                    "Approve a version with yap-studio versions approve, or drop --with-final."
-                ),
+        archive_path = dest_dir / f"{proj.name}-archive.zip"
+        if archive_path.exists() or archive_path.is_symlink():
+            err = OutputPathError(
+                f"Archive already exists: {archive_path}", code="archive_exists",
             )
-        final_rel = f"versions/{approved.id}/{approved.media['file']}"
-        if _safe_regular_size(root, root / final_rel) is None:
-            raise InputError(str(root / final_rel), "approved final media is missing or unsafe")
-        final_entry = {
-            "version": approved.id,
-            "path": final_rel,
-            "sha256": approved.media["sha256"],
+            err.suggested_action = (
+                "Choose another --to directory or remove the existing archive."
+            )
+            raise err
+
+        final_entry: dict[str, Any] | None = None
+        final_rel: str | None = None
+        if with_final:
+            approved = release.approved_version(root)
+            if approved is None:
+                raise YapError(
+                    "No approved version to include in the archive.",
+                    error_type="project_refusal",
+                    code="no_approved_final",
+                    suggested_action=(
+                        "Approve a version with yap-studio versions approve, "
+                        "or drop --with-final."
+                    ),
+                )
+            final_rel = f"versions/{approved.id}/{approved.media['file']}"
+            if _safe_regular_size(root, root / final_rel) is None:
+                raise InputError(
+                    str(root / final_rel), "approved final media is missing or unsafe",
+                )
+            final_entry = {
+                "version": approved.id,
+                "path": final_rel,
+                "sha256": approved.media["sha256"],
+            }
+
+        identity = IdentityCache(root, lock_held=True)
+        takes_manifest: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        for take in proj.takes:
+            take_path = (root / take.path).resolve()
+            if not take_path.is_file():
+                raise InputError(str(take_path), f"take {take.id} is missing")
+            size = take_path.stat().st_size
+            digest = identity.sha256(take_path)
+            takes_manifest.append({
+                "id": take.id,
+                "path": str(take_path),
+                "bytes": size,
+                "sha256": digest,
+            })
+            if take_path.is_relative_to(root):
+                warnings.append(
+                    f"take {take.id} is inside the project folder; "
+                    f"keep {take_path} if you delete the project"
+                )
+
+        _, decision_paths, version_json_paths, _ = _classify_project(root, set())
+        member_set = {rel for rel in decision_paths if _include_decision_in_archive(rel)}
+        member_set.update(version_json_paths)
+        if final_rel is not None:
+            member_set.add(final_rel)
+        members = sorted(member_set)
+
+        manifest = {
+            "schema": _ARCHIVE_SCHEMA,
+            "project": proj.name,
+            "created": timestamp(),
+            "takes": takes_manifest,
+            "final": final_entry,
         }
-
-    identity = IdentityCache(root)
-    takes_manifest: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    for take in proj.takes:
-        take_path = (root / take.path).resolve()
-        if not take_path.is_file():
-            raise InputError(str(take_path), f"take {take.id} is missing")
-        size = take_path.stat().st_size
-        digest = identity.sha256(take_path)
-        takes_manifest.append({
-            "id": take.id,
-            "path": str(take_path),
-            "bytes": size,
-            "sha256": digest,
-        })
-        if take_path.is_relative_to(root):
-            warnings.append(
-                f"take {take.id} is inside the project folder; "
-                f"keep {take_path} if you delete the project"
+        manifest_text = (
+            json.dumps(
+                manifest, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False,
             )
+            + "\n"
+        )
 
-    _, decision_paths, version_json_paths, _ = _classify_project(root, set())
-    member_set = {rel for rel in decision_paths if _include_decision_in_archive(rel)}
-    member_set.update(version_json_paths)
-    if final_rel is not None:
-        member_set.add(final_rel)
-    members = sorted(member_set)
-
-    manifest = {
-        "schema": _ARCHIVE_SCHEMA,
-        "project": proj.name,
-        "created": timestamp(),
-        "takes": takes_manifest,
-        "final": final_entry,
-    }
-    manifest_text = (
-        json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    )
-
-    with paths.operation(), paths.atomic_output(
-        archive_path, allowed_existing_suffixes=frozenset(),
-    ) as temporary:
-        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for rel in members:
-                zf.write(root / rel, rel)
-            zf.writestr("archive.json", manifest_text)
+        with paths.atomic_output(
+            archive_path, allowed_existing_suffixes=frozenset(),
+        ) as temporary:
+            with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel in members:
+                    zf.write(root / rel, rel)
+                zf.writestr("archive.json", manifest_text)
 
     archive_bytes = archive_path.stat().st_size
     return {
