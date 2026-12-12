@@ -26,6 +26,7 @@ _SCHEMA = "yap-studio/disk@1"
 _ARCHIVE_SCHEMA = "yap-studio/archive@1"
 _ARCHIVE_RESULT_SCHEMA = "yap-studio/archive-result@1"
 _RESTORE_SCHEMA = "yap-studio/restore@1"
+_MAX_ARCHIVE_JSON_BYTES = 16 * 1024 * 1024
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _REBUILDABLE_STAGES = ("cut", "music", "captions", "graphics")
 _PROTECTED_STAGE_FILES = frozenset({"receipt.json", "receipt.pending.json", "progress.json"})
@@ -628,6 +629,41 @@ def archive(
     }
 
 
+def _read_archive_json(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    archive_path: Path,
+    member: str,
+) -> Any:
+    """Read and JSON-decode a bounded metadata member from an open zip archive."""
+    cap = _MAX_ARCHIVE_JSON_BYTES
+    if info.file_size > cap:
+        raise InputError(
+            str(archive_path),
+            f"{member} exceeds maximum size of {cap} bytes",
+        )
+    limit = min(cap, max(0, info.file_size))
+    try:
+        with zf.open(info, "r") as stream:
+            raw = stream.read(limit + 1)
+    except (OSError, zipfile.BadZipFile) as exc:
+        raise InputError(str(archive_path), f"{member} is not valid JSON: {exc}") from exc
+    if len(raw) > cap:
+        raise InputError(
+            str(archive_path),
+            f"{member} exceeds maximum size of {cap} bytes",
+        )
+    if len(raw) > info.file_size:
+        raise InputError(
+            str(archive_path),
+            f"{member} exceeds declared zip size of {info.file_size} bytes",
+        )
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise InputError(str(archive_path), f"{member} is not valid JSON: {exc}") from exc
+
+
 def _read_archive_manifest(zf: zipfile.ZipFile, archive_path: Path) -> dict[str, Any]:
     """Read and validate archive.json from an open zip archive."""
     try:
@@ -637,10 +673,7 @@ def _read_archive_manifest(zf: zipfile.ZipFile, archive_path: Path) -> dict[str,
     mode = info.external_attr >> 16
     if info.is_dir() or stat.S_ISLNK(mode):
         raise InputError(str(archive_path), "archive.json is not a regular file")
-    try:
-        data = json.loads(zf.read(info))
-    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as exc:
-        raise InputError(str(archive_path), f"archive.json is not valid JSON: {exc}") from exc
+    data = _read_archive_json(zf, info, archive_path, "archive.json")
     if not isinstance(data, dict) or data.get("schema") != _ARCHIVE_SCHEMA:
         raise InputError(
             str(archive_path), "archive.json does not have schema yap-studio/archive@1",
@@ -832,12 +865,7 @@ def _read_archived_project(zf: zipfile.ZipFile, archive_path: Path) -> dict[str,
     file_type = stat.S_IFMT(mode)
     if info.is_dir() or file_type not in (0, stat.S_IFREG):
         raise InputError(str(archive_path), "project.json is not a regular file")
-    try:
-        project_data = json.loads(zf.read(info))
-    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as exc:
-        raise InputError(
-            str(archive_path), f"project.json is not valid JSON: {exc}",
-        ) from exc
+    project_data = _read_archive_json(zf, info, archive_path, "project.json")
     parse_document("project", project_data)
     return project_data
 

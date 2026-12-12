@@ -675,6 +675,27 @@ def test_restore_refuses_manifest_take_mismatch(reel: Path, tmp_path: Path) -> N
         assert not dest.exists()
 
 
+def test_restore_refuses_oversized_archive_json_members(reel: Path, tmp_path: Path) -> None:
+    archived = archive(str(reel), to=str(tmp_path / "base"))
+    with zipfile.ZipFile(archived["archive"], "r") as zf:
+        members = {name: zf.read(name) for name in zf.namelist()}
+
+    padding = b" " * (16 * 1024 * 1024 + 1)
+    for oversized_member in ("archive.json", "project.json"):
+        bad_zip = tmp_path / f"oversized-{oversized_member}.zip"
+        with zipfile.ZipFile(bad_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, payload in members.items():
+                if name == oversized_member:
+                    payload = payload + padding
+                zf.writestr(name, payload)
+
+        dest = tmp_path / f"dest-{oversized_member}"
+        with pytest.raises(InputError) as exc_info:
+            restore(str(bad_zip), str(dest))
+        assert oversized_member in exc_info.value.message
+        assert not dest.exists()
+
+
 def _write_zip_symlink(zf: zipfile.ZipFile, name: str, target: str) -> None:
     info = zipfile.ZipInfo(name)
     info.create_system = 3
