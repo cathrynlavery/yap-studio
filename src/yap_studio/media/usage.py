@@ -137,6 +137,9 @@ def _collect_sources(
         if take_id in take_paths:
             candidates.setdefault(sha, []).extend(take_paths[take_id])
 
+    if manifest.media["source"] == "cut/cut.mp4":
+        return sources, candidates
+
     timeline = manifest.snapshots.get("timeline")
     lanes = timeline.get("lanes") if isinstance(timeline, dict) else None
     if isinstance(lanes, dict):

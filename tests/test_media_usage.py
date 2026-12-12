@@ -10,14 +10,20 @@ import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 import synth_broll as synth
-from test_feedback_versions import _json, _receipt_inputs, _update_cut
+from test_feedback_versions import _json, _receipt_inputs, _render_media, _update_cut
 
 from yap_studio.cli import main
 from yap_studio.errors import InputError, ValidationError
-from yap_studio.feedback.versions import LAYERS_SCHEMA, load_versions, save_version
+from yap_studio.feedback.versions import (
+    LAYERS_SCHEMA,
+    VersionManifest,
+    load_versions,
+    save_version,
+)
 from yap_studio.media.catalog import (
     add_paths,
     catalog_path,
@@ -134,6 +140,50 @@ def _write_broll(
     return layers_path
 
 
+def _save_render(root: Path, *, label: str, **kwargs: Any) -> VersionManifest:
+    media = root / "final.mov"
+    _render_media(media, 60, label=label)
+    return save_version(root, media=media, **kwargs)
+
+
+def test_story_cut_save_ignores_planned_broll_lanes(
+    tmp_path: Path, sample_take: Path, sample_broll: Path,
+) -> None:
+    root, take_path, take_sha = _make_project(tmp_path, sample_take)
+    broll_path = Path(shutil.copyfile(sample_broll, tmp_path / "planned-broll.mp4"))
+    broll_sha = sha256_file(broll_path)
+    layers_path = _write_broll(
+        root,
+        [{
+            "id": "broll-1",
+            "kind": "insert",
+            "start": {"time": 0.2},
+            "end": {"time": 1.2},
+            "media": {"path": str(broll_path), "sha256": broll_sha, "in_s": 0.5},
+        }],
+        [{"id": "broll-1", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
+    )
+
+    manifest = save_version(root, layers=layers_path, now=lambda: NOW)
+    assert manifest.media["source"] == "cut/cut.mp4"
+
+    items = {item["sha256"]: item for item in list_items()}
+    assert set(items) == {take_sha}
+    assert items[take_sha]["used"] == [{
+        "project": "sample-video",
+        "project_dir": str(root.resolve()),
+        "version": "v1",
+        "version_sha256": manifest.media["sha256"],
+        "saved_at": STAMP,
+        "as": "take",
+        "ranges": [[0.0, 1.0], [2.0, 3.0]],
+    }]
+    where = media_where(str(broll_path))
+    assert where["catalogued"] is False
+    assert where["uses"] == []
+    assert [item["path"] for item in media_used()["items"]] == [str(take_path.resolve())]
+
+
 def test_record_on_save_adds_take_and_broll_with_ranges(
     tmp_path: Path, sample_take: Path, sample_broll: Path,
 ) -> None:
@@ -152,7 +202,7 @@ def test_record_on_save_adds_take_and_broll_with_ranges(
         [{"id": "broll-1", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
     )
 
-    manifest = save_version(root, layers=layers_path, now=lambda: NOW)
+    manifest = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
 
     items = {item["sha256"]: item for item in list_items()}
     assert set(items) == {take_sha, broll_sha}
@@ -202,7 +252,7 @@ def test_record_version_usage_is_idempotent_and_updates_moved_project_dir(
         }],
         [{"id": "broll-1", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
     )
-    manifest = save_version(root, layers=layers_path, now=lambda: NOW)
+    manifest = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
     before = load_catalog()
 
     result = record_version_usage(root, manifest)
@@ -296,7 +346,7 @@ def test_moved_and_deleted_catalogued_files_match_by_identity(
         ],
     )
 
-    manifest = save_version(root, layers=layers_path, now=lambda: NOW)
+    manifest = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
 
     items = list_items()
     assert len(items) == 3
@@ -396,7 +446,7 @@ def test_speed_fit_numeric_speed_no_window_and_missing_source(
         ],
     )
 
-    manifest = save_version(root, layers=layers_path, now=lambda: NOW)
+    manifest = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
     result = _record_version(root, manifest)
     assert result == {
         "version": "v1",
@@ -433,7 +483,7 @@ def test_ingest_copy_candidate_and_unreadable_lane_skipped(
     (root / "timeline").mkdir(parents=True, exist_ok=True)
     (root / "timeline" / "broken.json").write_text("{not json", encoding="utf-8")
 
-    manifest = save_version(root, now=lambda: NOW)
+    manifest = _save_render(root, label="v1", now=lambda: NOW)
     take_path.unlink()
     (root / "project.json").write_text("{unreadable", encoding="utf-8")
     catalog_path().unlink()
@@ -532,7 +582,7 @@ def test_media_used_lists_sources_orders_newest_first_and_filters_since(
         }],
         [{"id": "broll-1", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
     )
-    v1 = save_version(root, layers=layers_path, now=lambda: NOW)
+    v1 = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
 
     result = media_used()
     assert result["schema"] == "yap-studio/media-used@1"
@@ -700,7 +750,7 @@ def test_media_where_used_renamed_uncatalogued_and_missing(
         }],
         [{"id": "broll-1", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
     )
-    manifest = save_version(root, layers=layers_path, now=lambda: NOW)
+    manifest = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
 
     found = media_where(str(broll_path))
     assert found["schema"] == "yap-studio/media-where@1"
@@ -766,12 +816,12 @@ def test_media_backfill_explicit_projects_idempotent_and_review_discovery(
         }],
         [{"id": "broll-1", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
     )
-    v1 = save_version(root, layers=layers_path, now=lambda: NOW)
+    v1 = _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
 
     later = datetime(2026, 10, 6, 22, 0, tzinfo=UTC)
     _update_cut(root, label="second render")
     _set_take_input(root, take_sha)
-    save_version(root, layers=layers_path, now=lambda: later)
+    _save_render(root, label="v2", layers=layers_path, now=lambda: later)
 
     # Strip all used entries from the catalog, then backfill explicitly (with duplicate path).
     def clear_used(doc: dict) -> None:
@@ -923,7 +973,7 @@ def test_media_usage_cli_used_unused_where_backfill_and_registry(
         ],
         [{"id": "broll-fit", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
     )
-    save_version(root, layers=layers_path, now=lambda: NOW)
+    _save_render(root, label="v1", layers=layers_path, now=lambda: NOW)
 
     # media used --json returns the used items after a save.
     assert main(["media", "used", "--json"]) == 0
