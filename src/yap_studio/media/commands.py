@@ -16,6 +16,7 @@ from yap_studio.media.inventory import search_inventory, sync_inventory
 from yap_studio.media.select import parse_request, rank_candidates
 from yap_studio.media.sheet import make_sheet
 from yap_studio.media.sound import find_sound
+from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 
 
 def register(subparsers: argparse._SubParsersAction) -> None:
@@ -69,6 +70,29 @@ def register(subparsers: argparse._SubParsersAction) -> None:
         if name == "search":
             command.add_argument("--type", required=True, choices=("video", "image"))
             command.add_argument("intent", metavar="INTENT")
+    used = commands.add_parser("used", help="list catalogued media used in saved versions")
+    used.add_argument("--since", metavar="DATE")
+    used.add_argument("--json", action="store_true")
+    used.set_defaults(func=_media)
+    unused = commands.add_parser("unused", help="list catalogued media not used in saved versions")
+    unused.add_argument("--folder", metavar="FOLDER")
+    unused.add_argument("--since", metavar="DATE")
+    unused.add_argument("--until", metavar="DATE")
+    unused.add_argument(
+        "--type", dest="media_type", choices=("clip", "photo", "screenshot", "screen_recording"),
+    )
+    unused.add_argument("--json", action="store_true")
+    unused.set_defaults(func=_media)
+    where = commands.add_parser("where", help="find where a local media file has been used")
+    where.add_argument("file", metavar="FILE")
+    where.add_argument("--json", action="store_true")
+    where.set_defaults(func=_media)
+    backfill = commands.add_parser(
+        "backfill", help="scan saved project versions and record their source media",
+    )
+    backfill.add_argument("projects", nargs="*", metavar="PROJECT")
+    backfill.add_argument("--json", action="store_true")
+    backfill.set_defaults(func=_media)
 
 
 def _list_line(item: dict) -> str:
@@ -190,6 +214,84 @@ def _pick_line(candidate: dict) -> str:
     )
 
 
+def _format_range(span: list[float | None]) -> str:
+    start, end = span
+    if end is None:
+        return f"{start:g} s to end"
+    return f"{start:g}-{end:g} s"
+
+
+def _use_line(entry: dict) -> str:
+    date = entry["saved_at"][:10]
+    ranges = entry["ranges"]
+    span = ", ".join(_format_range(item) for item in ranges) if ranges else "seconds not known"
+    return f"  {entry['project']} {entry['version']} ({date}) {entry['as']} {span}"
+
+
+def _used_text(result: dict) -> str:
+    items = result["items"]
+    if not items:
+        return (
+            "No saved version has used catalogued media yet. "
+            "Run yap-studio media backfill to scan saved projects."
+        )
+    lines: list[str] = []
+    for item in items:
+        name = Path(item["path"]).name if item["path"] else "(no locations)"
+        uses = item["uses"]
+        noun = "use" if len(uses) == 1 else "uses"
+        lines.append(f"{item['id']} {item['media_type']} {name}: {len(uses)} {noun}")
+        lines.extend(_use_line(entry) for entry in uses)
+    return "\n".join(lines)
+
+
+def _unused_text(result: dict) -> str:
+    items = result["items"]
+    if not items:
+        return "No unused catalogued media."
+    lines: list[str] = []
+    for item in items:
+        duration = "still" if item["duration_s"] is None else f"{item['duration_s']:.1f} s"
+        name = Path(item["path"]).name if item["path"] else "(no locations)"
+        lines.append(f"{item['id']} {item['media_type']} {item['date']} {duration} {name}")
+    lines.append(f"{len(items)} unused.")
+    return "\n".join(lines)
+
+
+def _where_text(result: dict) -> str:
+    file_path = result["file"]
+    if not result["catalogued"]:
+        return (
+            f"{file_path} is not in the catalog. "
+            f"Run yap-studio media add {file_path} to add it."
+        )
+    uses = result["uses"]
+    if not uses:
+        return f"{file_path} is {result['id']}; no saved version has used it."
+    version_count = len({(entry["project_dir"], entry["version"]) for entry in uses})
+    noun = "version" if version_count == 1 else "versions"
+    lines = [f"{file_path} is {result['id']}; used in {version_count} saved {noun}:"]
+    lines.extend(_use_line(entry) for entry in uses)
+    return "\n".join(lines)
+
+
+def _backfill_text(result: dict) -> str:
+    versions = result["versions"]
+    project_count = len(result["projects"])
+    version_noun = "version" if versions == 1 else "versions"
+    project_noun = "project" if project_count == 1 else "projects"
+    lines = [
+        f"Scanned {versions} {version_noun} in {project_count} {project_noun}; "
+        f"recorded {result['recorded']}."
+    ]
+    if result["missing"]:
+        lines.append(
+            f"missing: {len(result['missing'])} source(s) not in the catalog "
+            "and not found on disk."
+        )
+    return "\n".join(lines)
+
+
 def _media(args: argparse.Namespace) -> int:
     exit_code = 0
     try:
@@ -281,6 +383,30 @@ def _media(args: argparse.Namespace) -> int:
                 f"Media type: {item['media_type']}; provenance: {item['provenance']['kind']}"
             )
             text = "\n".join(lines)
+        elif args.media_command == "used":
+            result = media_used(since=args.since)
+            text = _used_text(result)
+        elif args.media_command == "unused":
+            result = media_unused(
+                folder=args.folder,
+                since=args.since,
+                until=args.until,
+                media_type=args.media_type,
+            )
+            text = _unused_text(result)
+        elif args.media_command == "where":
+            result = media_where(args.file)
+            text = _where_text(result)
+        elif args.media_command == "backfill":
+            result = media_backfill(projects=args.projects or None)
+            text = _backfill_text(result)
+            if result["errors"]:
+                for err in result["errors"]:
+                    target = (
+                        f"{err['project']} {err['version']}" if err["version"] else err["project"]
+                    )
+                    print(f"error: {target}: {err['error']}", file=sys.stderr)
+                exit_code = 1
         else:
             result = get_item(args.id)
             result["locations"] = [
@@ -294,8 +420,10 @@ def _media(args: argparse.Namespace) -> int:
                 argument = args.paths[0]
             elif args.media_command in {"show", "sheet", "sound", "describe"}:
                 argument = args.id
-            elif args.media_command == "pick":
+            elif args.media_command in {"pick", "where"}:
                 argument = args.file
+            elif args.media_command == "backfill" and args.projects:
+                argument = args.projects[0]
             elif args.media_command == "album":
                 argument = str(args.out)
             else:

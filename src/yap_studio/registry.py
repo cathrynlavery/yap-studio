@@ -11,6 +11,7 @@ from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 from yap_studio.brief import brief_approve, brief_set, brief_show
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
+from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 from yap_studio.verify import verify
 
 _EMPTY = inspect.Parameter.empty
@@ -192,6 +193,10 @@ _VERIFY_DOC = inspect.getdoc(verify) or ""
 _DISK_DOC = inspect.getdoc(disk) or ""
 _ARCHIVE_DOC = inspect.getdoc(archive) or ""
 _RESTORE_DOC = inspect.getdoc(restore) or ""
+_MEDIA_USED_DOC = inspect.getdoc(media_used) or ""
+_MEDIA_UNUSED_DOC = inspect.getdoc(media_unused) or ""
+_MEDIA_WHERE_DOC = inspect.getdoc(media_where) or ""
+_MEDIA_BACKFILL_DOC = inspect.getdoc(media_backfill) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -249,6 +254,36 @@ REGISTRY: dict[str, Op] = {
         side_effects=(
             "Reads the archive and hashes referenced takes. Extracts into a new or empty "
             "directory and updates project.json take paths when needed."
+        ),
+    ),
+    "media_used": Op(
+        "media_used",
+        media_used,
+        summary=_MEDIA_USED_DOC.splitlines()[0],
+        side_effects="Reads the local media catalog only.",
+    ),
+    "media_unused": Op(
+        "media_unused",
+        media_unused,
+        summary=_MEDIA_UNUSED_DOC.splitlines()[0],
+        side_effects="Reads the local media catalog only.",
+    ),
+    "media_where": Op(
+        "media_where",
+        media_where,
+        summary=_MEDIA_WHERE_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the file and the local media catalog; hashes the file when the catalog "
+            "does not know it."
+        ),
+    ),
+    "media_backfill": Op(
+        "media_backfill",
+        media_backfill,
+        summary=_MEDIA_BACKFILL_DOC.splitlines()[0],
+        side_effects=(
+            "Reads saved project versions. Writes usage to the local media catalog and adds "
+            "source files not catalogued yet."
         ),
     ),
 }

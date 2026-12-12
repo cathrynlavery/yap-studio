@@ -6,6 +6,8 @@ import copy
 import json
 import logging
 import shutil
+import subprocess
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -13,6 +15,7 @@ import pytest
 import synth_broll as synth
 from test_feedback_versions import _json, _receipt_inputs, _update_cut
 
+from yap_studio.cli import main
 from yap_studio.errors import InputError, ValidationError
 from yap_studio.feedback.versions import LAYERS_SCHEMA, load_versions, save_version
 from yap_studio.media.catalog import (
@@ -34,7 +37,7 @@ from yap_studio.media.usage import (
     record_version_usage,
 )
 from yap_studio.receipt import sha256_file
-from yap_studio.registry import Op
+from yap_studio.registry import REGISTRY, Op
 from yap_studio.review.store import ReviewStore, data_dir
 
 NOW = datetime(2026, 10, 5, 22, 0, tzinfo=UTC)
@@ -846,3 +849,145 @@ def test_public_functions_derive_registry_schemas() -> None:
         schema = op.input_schema()
         assert schema["type"] == "object"
         assert schema["additionalProperties"] is False
+
+
+def test_media_usage_cli_used_unused_where_backfill_and_registry(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    sample_take: Path,
+    sample_broll: Path,
+    extra_clip: Path,
+    sample_still: Path,
+) -> None:
+    # Empty catalog messages.
+    assert main(["media", "used"]) == 0
+    assert capsys.readouterr().out == (
+        "No saved version has used catalogued media yet. "
+        "Run yap-studio media backfill to scan saved projects.\n"
+    )
+    assert main(["media", "unused"]) == 0
+    assert capsys.readouterr().out == "No unused catalogued media.\n"
+
+    root, take_path, _ = _make_project(tmp_path, sample_take)
+    broll_path = Path(shutil.copyfile(sample_broll, tmp_path / "broll-fit.mp4"))
+    broll_sha = sha256_file(broll_path)
+    layers_path = _write_broll(
+        root,
+        [
+            {
+                "id": "broll-fit",
+                "kind": "insert",
+                "media": {
+                    "path": str(broll_path), "sha256": broll_sha, "in_s": 0.5, "speed": "fit",
+                },
+            },
+            {
+                "id": "broll-nowin",
+                "kind": "overlay",
+                "media": {"path": str(broll_path), "sha256": broll_sha},
+            },
+        ],
+        [{"id": "broll-fit", "kind": "insert", "start": 0.2, "end": 1.2, "text": None}],
+    )
+    save_version(root, layers=layers_path, now=lambda: NOW)
+
+    # media used --json returns the used items after a save.
+    assert main(["media", "used", "--json"]) == 0
+    used_json = json.loads(capsys.readouterr().out)
+    assert used_json["schema"] == "yap-studio/media-used@1"
+    assert {item["path"] for item in used_json["items"]} == {
+        str(take_path.resolve()),
+        str(broll_path.resolve()),
+    }
+
+    # media used plain text formats closed ranges, open-end ranges, and unknown ranges.
+    assert main(["media", "used"]) == 0
+    used_text = capsys.readouterr().out
+    assert "t1.mp4: 1 use" in used_text
+    assert "  sample-video v1 (2026-10-05) take 0-1 s, 2-3 s" in used_text
+    assert "broll-fit.mp4: 2 uses" in used_text
+    assert "  sample-video v1 (2026-10-05) insert 0.5 s to end" in used_text
+    assert "  sample-video v1 (2026-10-05) overlay seconds not known" in used_text
+
+    # Add an unused clip and an unused still; media unused text lists them and the count line.
+    unused_clip = Path(shutil.copyfile(extra_clip, tmp_path / "unused-clip.mp4"))
+    unused_still = Path(shutil.copyfile(sample_still, tmp_path / "unused-still.png"))
+    add_paths([unused_clip, unused_still], now=lambda: NOW)
+    assert main(["media", "unused"]) == 0
+    unused_out = capsys.readouterr().out.splitlines()
+    assert any("clip" in line and "unused-clip.mp4" in line for line in unused_out)
+    assert any("still unused-still.png" in line for line in unused_out)
+    assert unused_out[-1] == "2 unused."
+
+    assert main(["media", "unused", "--type", "clip"]) == 0
+    filtered_out = capsys.readouterr().out.splitlines()
+    assert len(filtered_out) == 2
+    assert "unused-clip.mp4" in filtered_out[0]
+    assert filtered_out[-1] == "1 unused."
+
+    # media where FILE text for a used file, a catalogued unused file, and an uncatalogued file.
+    assert main(["media", "where", str(take_path)]) == 0
+    where_used = capsys.readouterr().out
+    assert f"{take_path.resolve()} is " in where_used
+    assert "; used in 1 saved version:" in where_used
+    assert "  sample-video v1 (2026-10-05) take 0-1 s, 2-3 s" in where_used
+
+    assert main(["media", "where", str(unused_clip)]) == 0
+    where_unused = capsys.readouterr().out.strip()
+    assert where_unused.startswith(f"{unused_clip.resolve()} is m")
+    assert where_unused.endswith("; no saved version has used it.")
+
+    uncatalogued = tmp_path / "not-in-catalog.mp4"
+    synth.clip(uncatalogued, colour="yellow", duration=1.0)
+    assert main(["media", "where", str(uncatalogued)]) == 0
+    assert capsys.readouterr().out == (
+        f"{uncatalogued.resolve()} is not in the catalog. "
+        f"Run yap-studio media add {uncatalogued.resolve()} to add it.\n"
+    )
+
+    # MCP-free registry call.
+    via_registry = REGISTRY["media_where"].call({"file": str(take_path)})
+    assert via_registry["schema"] == "yap-studio/media-where@1"
+    assert via_registry["catalogued"] is True
+    assert via_registry["uses"][0]["version"] == "v1"
+
+    # media where on a missing file exits 2 with an error: line.
+    assert main(["media", "where", str(tmp_path / "does-not-exist.mp4")]) == 2
+    missing_captured = capsys.readouterr()
+    assert missing_captured.out == ""
+    assert "error:" in missing_captured.err
+
+    # media backfill PROJECT --json reports the version count.
+    assert main(["media", "backfill", str(root), "--json"]) == 0
+    backfill_json = json.loads(capsys.readouterr().out)
+    assert backfill_json["schema"] == "yap-studio/media-backfill@1"
+    assert backfill_json["projects"] == [str(root.resolve())]
+    assert backfill_json["versions"] == 1
+    assert backfill_json["recorded"] == 1
+    assert backfill_json["errors"] == []
+
+    # media backfill plain text reports errors on stderr and exits 1.
+    bad_root, _, _ = _make_project(tmp_path, sample_take, name="broken-video")
+    save_version(bad_root, now=lambda: NOW)
+    (bad_root / "versions" / "v1" / "cut-pieces.json").write_text("{broken", encoding="utf-8")
+    assert main(["media", "backfill", str(root), str(bad_root)]) == 1
+    bad_captured = capsys.readouterr()
+    assert "Scanned 2 versions in 2 projects; recorded 1." in bad_captured.out
+    assert f"error: {bad_root.resolve()} v1:" in bad_captured.err
+
+
+def test_media_usage_parser_and_registry_keep_feedback_versions_lazy() -> None:
+    result = subprocess.run([
+        sys.executable, "-c",
+        "import sys\n"
+        "from yap_studio.cli import _parser\n"
+        "import yap_studio.registry\n"
+        "parser = _parser()\n"
+        "used_args = parser.parse_args(['media', 'used'])\n"
+        "assert used_args.media_command == 'used'\n"
+        "backfill_args = parser.parse_args(['media', 'backfill', 'p'])\n"
+        "assert backfill_args.media_command == 'backfill'\n"
+        "assert backfill_args.projects == ['p']\n"
+        "assert 'yap_studio.feedback.versions' not in sys.modules\n",
+    ], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
