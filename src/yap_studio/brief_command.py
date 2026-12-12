@@ -12,24 +12,27 @@ from yap_studio.errors import InputError, YapError
 
 def _print_text(args: argparse.Namespace, result: dict) -> None:
     if args.brief_command == "set" and not result["changed"]:
-        print("Brief unchanged.")
+        print("Brief unchanged.", file=sys.stderr)
     data = result["brief"]
     if data is None:
-        print("No brief yet.")
+        print("No brief yet.", file=sys.stderr)
     else:
         if result["text"]:
             print(result["text"].rstrip("\n"))
         if result["approved"]:
-            print(f"Revision {result['revision']}, approved at {result['approved_at']}.")
+            print(
+                f"Revision {result['revision']}, approved at {result['approved_at']}.",
+                file=sys.stderr,
+            )
         else:
-            print(f"Revision {result['revision']}, not approved yet.")
+            print(f"Revision {result['revision']}, not approved yet.", file=sys.stderr)
         if result["missing"]:
-            print("Missing: " + ", ".join(result["missing"]))
+            print("Missing: " + ", ".join(result["missing"]), file=sys.stderr)
         if args.brief_command == "set" and args.from_audio is not None and data.get("transcript"):
-            print("Transcript:")
-            print(data["transcript"])
+            print("Transcript:", file=sys.stderr)
+            print(data["transcript"], file=sys.stderr)
     if result["next"]:
-        print(f"next: {result['next']}")
+        print(f"next: {result['next']}", file=sys.stderr)
 
 
 def _run(args: argparse.Namespace) -> int:
