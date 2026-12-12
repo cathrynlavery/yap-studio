@@ -1941,7 +1941,7 @@ def test_brief_refresh_reaches_final_from_before_brief_tracking(
 
     second = stage.assemble(project)
     assert second["noop"] is True
-    assert "brief_note" not in second
+    assert not any(n.startswith("Brief checks") for n in second["notices"])
     assert calls == 1
     refreshed = read_receipt(project / "final")
     assert refreshed is not None
@@ -2010,7 +2010,8 @@ def test_brief_refresh_skips_older_final_when_words_unpinned(
 
     second = stage.assemble(project)
     assert second["noop"] is True
-    assert second["brief_note"] == (
+    assert "brief_note" not in second
+    assert second["notices"][-1] == (
         "Brief checks not refreshed: this final predates brief tracking and its words "
         "can't be confirmed; the next rebuild records them."
     )
@@ -2048,7 +2049,7 @@ def test_older_final_without_brief_returns_no_note(
 
     second = stage.assemble(project)
     assert second["noop"] is True
-    assert "brief_note" not in second
+    assert not any(n.startswith("Brief checks") for n in second["notices"])
     assert receipt_path.read_bytes() == before
 
 

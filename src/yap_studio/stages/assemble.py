@@ -1753,7 +1753,9 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                     )
                     with project_lock(root):
                         _clear_stale(root)
-                    return {**result, "noop": True, **({"brief_note": note} if note else {})}
+                    if note:  # notices are what assemble and run both print
+                        result["notices"] = [*result["notices"], note]
+                    return {**result, "noop": True}
             targets = [out, str(Path(out).with_suffix(LAYOUT_SUFFIX)),
                        str(Path(out).with_suffix(CONTRAST_SUFFIX)),
                        str(Path(out).with_suffix(".faces.json")), "final/verify-edl.json", *[
