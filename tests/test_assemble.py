@@ -26,6 +26,8 @@ from test_stage_graphics import graphic, title
 from test_text_hook import choice
 
 from yap_studio import cli, elevenlabs, ffmpeg, receipt, sfx
+from yap_studio.brief import approve_brief, update_brief
+from yap_studio.checks.brief_checks import brief_inputs, check_brief
 from yap_studio.checks.caption_layout import check_caption_cards, read_layout_record
 from yap_studio.checks.face_clearance import check_face_clearance
 from yap_studio.checks.model import TransitionWindow
@@ -1441,7 +1443,10 @@ def test_assembly_renders_transition_from_retained_cut_and_records_window(
 
     def verify_final(*args: Any, **kwargs: Any) -> dict:
         assert kwargs["transitions"] == [TransitionWindow(60, 54, 66, item.id)]
-        assert Path(kwargs["project_dir"]).resolve() == project.resolve()
+        brief_root = Path(kwargs["project_dir"]).resolve()
+        assert brief_root != project.resolve()
+        assert brief_root.is_relative_to((project / ".yap/work").resolve())
+        assert (brief_root / "project.json").is_file()
         verified.append(args[0])
         return {"status": "pass"}
 
@@ -1478,13 +1483,16 @@ def test_final_verify_receives_click_stem_when_present(
     seen = []
 
     def verify_final(*args: Any, **kwargs: Any) -> dict:
+        brief_root = Path(kwargs["project_dir"]).resolve()
+        assert brief_root != project.resolve()
+        assert brief_root.is_relative_to((project / ".yap/work").resolve())
+        assert (brief_root / "project.json").is_file()
         seen.append(kwargs)
         return {"status": "pass"}
 
     monkeypatch.setattr(stage, "verify", verify_final)
     stage.assemble(project)
     assert len(seen) == 1
-    assert Path(seen[0]["project_dir"]).resolve() == project.resolve()
     assert ("click_audio" in seen[0]) is (bed or effects)
     assert ("words_audio" in seen[0]) is effects
     if effects:
@@ -1493,6 +1501,97 @@ def test_final_verify_receives_click_stem_when_present(
             assert seen[0]["click_audio"] == seen[0]["words_audio"]
     if bed:
         assert seen[0]["click_audio"].endswith("/voice-stem.wav")
+
+
+def test_final_brief_checks_read_retained_words(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Final brief checks must read the retained brief and words, not later live edits."""
+    initial_words = json.loads((project / "cut/cut-words.json").read_bytes())
+    assert [word["text"] for word in initial_words["words"]] == ["First", "words"]
+    update_brief(
+        project,
+        {
+            "point": "Show retained brief checks",
+            "audience": "Solo creators",
+            "hook": "First words",
+            "ask": "First words",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 4,
+            "must_say": ["First words"],
+        },
+    )
+    approve_brief(project)
+
+    original_render_audio = stage.render_audio
+
+    def render_audio_and_mutate_live(*args: Any, **kwargs: Any) -> Any:
+        result = original_render_audio(*args, **kwargs)
+        live_words = json.loads((project / "cut/cut-words.json").read_bytes())
+        for word, replacement in zip(live_words["words"], ("Other", "talk"), strict=True):
+            word["text"] = replacement
+        write_json(project / "cut/cut-words.json", live_words)
+        live_brief = json.loads((project / "plans/brief.json").read_bytes())
+        live_brief["revision"] += 1
+        live_brief["notes"] = "Updated while assemble was running"
+        write_json(project / "plans/brief.json", live_brief)
+        return result
+
+    monkeypatch.setattr(stage, "render_audio", render_audio_and_mutate_live)
+    observed: list[dict[str, Any]] = []
+
+    def verify_final(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        media = Path(args[0])
+        brief, words, hook_text, source, reason = brief_inputs(
+            media, project_dir=kwargs["project_dir"],
+        )
+        assert reason is None and brief is not None and words is not None
+        info = ffmpeg.probe(media)
+        _, section = check_brief(
+            brief,
+            words,
+            duration_s=info.duration_s,
+            info=info,
+            platform="none",
+            hook_text=hook_text,
+            source=source,
+        )
+        observed.append({"brief": brief, "words": words, "section": section})
+        return {"status": "pass"}
+
+    monkeypatch.setattr(stage, "verify", verify_final)
+    stage.assemble(project)
+
+    assert len(observed) == 1
+    brief = observed[0]["brief"]
+    words = observed[0]["words"]
+    section = observed[0]["section"]
+    assert brief.revision == 1
+    assert [word.text for word in words] == ["First", "words"]
+    assert section["revision"] == 1
+    assert section["checks"]["brief.must_say"]["ran"] is True
+    assert section["checks"]["brief.must_say"]["met"] is True
+    assert section["checks"]["brief.must_say"]["missing"] == []
+
+
+def test_final_brief_checks_skip_cleanly_without_brief(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Projects without plans/brief.json still skip brief checks cleanly."""
+    assert not (project / "plans/brief.json").exists()
+    seen: list[tuple[Any, ...]] = []
+
+    def verify_final(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen.append(brief_inputs(Path(args[0]), project_dir=kwargs["project_dir"]))
+        return {"status": "pass"}
+
+    monkeypatch.setattr(stage, "verify", verify_final)
+    stage.assemble(project)
+
+    assert len(seen) == 1
+    brief, words, hook_text, source, reason = seen[0]
+    assert brief is None and words is None and hook_text is None and source is None
+    assert reason == "no brief"
 
 
 def test_no_transition_assembly_does_not_render_shaders(

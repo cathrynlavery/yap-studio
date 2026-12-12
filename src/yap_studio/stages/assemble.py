@@ -363,6 +363,8 @@ class AssemblySnapshot:
     picture: str | None = None
     layer_findings: tuple[dict[str, Any], ...] = ()
     layer_check_status: dict[str, str] = field(default_factory=dict)
+    # Brief inputs the final brief checks read, retained with the render.
+    brief_files: dict[str, bytes] = field(default_factory=dict)
 
 
 def _visual_media_key(item: ResolvedElement) -> str:
@@ -576,6 +578,12 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
              "cut/spans.json": context.read("cut/spans.json")}
     if style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
+    brief_files: dict[str, bytes] = {}
+    for relative in ("plans/brief.json", "cut/cut-words.json", "plans/text-hook.json"):
+        try:
+            brief_files[relative] = context.read(relative)
+        except FileNotFoundError:
+            pass
     media: dict[str, Path] = {}
 
     def retain(key: str, source: Path) -> str:
@@ -767,7 +775,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                                 key: captions.plan.variables[key] for key in (
                                 "text_color", "highlight_color", "highlight_text_color",
                                 "highlight_style",
-                            )})
+                            )},
+                            brief_files=brief_files)
 
 
 def _audio_clips(snapshot: AssemblySnapshot) -> list[dict[str, Any]]:
@@ -1779,13 +1788,21 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 windows.extend(jump_cuts.verification_windows(smooth))
                 words_stem = getattr(sound, "words_stem", None)
                 click_stem = sound.click_stem or words_stem
+                # Brief checks read the retained brief and words, not the live project.
+                brief_root = work / "brief-inputs"
+                brief_root.mkdir(parents=True, exist_ok=True)
+                (brief_root / "project.json").write_bytes(snapshot.small_files["project.json"])
+                for relative, data in snapshot.brief_files.items():
+                    target = brief_root / relative
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
                 report = verify(str(final), edl=str(verify_path),
                                 platform=context.project.platform,
                                 asr=context.project.asr["engine"],
                                 asr_model=context.project.asr.get("model"),
                                 loudness="check" if policy["mode"] == "loudnorm" else "note",
                                 loudness_target=policy.get("integrated_lufs", -14), detail="full",
-                                project_dir=root,
+                                project_dir=brief_root,
                                 **({"click_audio": str(click_stem)}
                                    if click_stem is not None else {}),
                                 **({"words_audio": str(words_stem)}
