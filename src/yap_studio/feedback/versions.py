@@ -770,6 +770,9 @@ def save_version(
                     ) from exc
                 raise
             (versions_dir / "current.json").unlink(missing_ok=True)
+            from yap_studio.media.usage import record_version_usage
+
+            record_version_usage(root, manifest)
             return manifest
         finally:
             if temporary.exists():

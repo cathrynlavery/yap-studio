@@ -27,11 +27,14 @@ _INVALID = "not a valid media catalog; move it aside to start a new one"
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _ITEM_ID = re.compile(r"m([1-9][0-9]*)\Z")
 _DECISION_ID = re.compile(r"d([1-9][0-9]*)\Z")
+_VERSION_ID = re.compile(r"v[1-9][0-9]*\Z")
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
 _FPS = re.compile(r"[1-9][0-9]*/[1-9][0-9]*\Z")
 _VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mkv", ".webm", ".avi", ".mts", ".m2ts", ".3gp"}
 _IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".tif", ".tiff"}
 _MEDIA_TYPES = {"clip", "photo", "screenshot", "screen_recording"}
+_USAGE_ROLES = {"take", "insert", "overlay", "background"}
+_USAGE_KEYS = {"project", "project_dir", "version", "version_sha256", "saved_at", "as", "ranges"}
 _ITEM_KEYS = {
     "id", "sha256", "bytes", "kind", "media_type", "media_type_by", "format", "codec",
     "width", "height", "rotation", "orientation", "duration_s", "fps", "variable_frame_rate",
@@ -187,10 +190,34 @@ def _validate_enrichment(item: dict) -> None:
         _timestamp(speech["at"])
 
 
+def _validate_used(value: object) -> None:
+    for entry in _sequence(value):
+        entry = _keys(entry, _USAGE_KEYS)
+        _string(entry["project"])
+        if not entry["project"].strip():
+            raise ValueError("invalid project name")
+        _absolute(entry["project_dir"])
+        if not isinstance(entry["version"], str) or _VERSION_ID.fullmatch(entry["version"]) is None:
+            raise ValueError("invalid version id")
+        _digest(entry["version_sha256"])
+        _timestamp(entry["saved_at"])
+        _enum(entry["as"], _USAGE_ROLES)
+        for span in _sequence(entry["ranges"]):
+            if len(_sequence(span)) != 2:
+                raise ValueError("invalid usage range")
+            start, end = span
+            _number(start)
+            _number(end, nullable=True)
+            if end is not None and end < start:
+                raise ValueError("invalid usage range")
+
+
 def _validate_item(item: object) -> dict:
     optional = {"stock"} if isinstance(item, dict) and "stock" in item else set()
     if isinstance(item, dict) and "generated" in item:
         optional.add("generated")
+    if isinstance(item, dict) and "used" in item:
+        optional.add("used")
     item = _keys(item, _ITEM_KEYS | optional)
     if "stock" in item:
         from yap_studio.stock.metadata import validate_stock
@@ -200,6 +227,8 @@ def _validate_item(item: object) -> dict:
         from yap_studio.pictures.metadata import validate_generated
 
         validate_generated(item["generated"])
+    if "used" in item:
+        _validate_used(item["used"])
     _digest(item["sha256"])
     _integer(item["bytes"], 0)
     _enum(item["kind"], {"video", "image"})
