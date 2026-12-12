@@ -640,6 +640,7 @@ _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _UNLINKED_KINDS = frozenset({"length", "pauses"})
 _SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
 _WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste"})
+_UNACTED_STATUSES = frozenset({"declined", "needs_clarification"})
 
 
 @dataclass
@@ -794,6 +795,22 @@ def _populate_from_item(
             note.layer_ids.add(op["element"])
 
 
+def _latest_reply_status(
+    series: Series | None, target_version: int,
+) -> dict[tuple[str | None, str], str]:
+    if series is None:
+        return {}
+    latest: dict[tuple[str | None, str], tuple[int, str]] = {}
+    for reply in series.replies:
+        if reply.version > target_version:
+            continue
+        key: tuple[str | None, str] = (f"v{reply.comment_version}", reply.comment_id)
+        prev = latest.get(key)
+        if prev is None or reply.version > prev[0]:
+            latest[key] = (reply.version, reply.status)
+    return {key: status for key, (_, status) in latest.items()}
+
+
 def _candidate_notes(
     from_manifest: VersionManifest,
     to_manifest: VersionManifest,
@@ -814,6 +831,7 @@ def _candidate_notes(
         manifest.parent for manifest in target_versions if manifest.parent is not None
     }
     batches_by_id = {batch["id"]: batch for batch in batches}
+    latest_replies = _latest_reply_status(series, to_manifest.number)
 
     candidates: dict[tuple[str | None, str], _CandidateNote] = {}
 
@@ -830,11 +848,15 @@ def _candidate_notes(
             comment = item.get("comment") if isinstance(item.get("comment"), dict) else {}
             if comment.get("kind") != "fix":
                 continue
+            if item.get("disposition") in _UNACTED_STATUSES:
+                continue
             note_id = comment.get("id")
             if not isinstance(note_id, str) or not note_id:
                 continue
             note_version = comment.get("version")
             key = (note_version, note_id)
+            if latest_replies.get(key) in _UNACTED_STATUSES:
+                continue
             note = candidates.get(key)
             if note is None:
                 note = _CandidateNote(
@@ -853,6 +875,8 @@ def _candidate_notes(
                 continue
             note_version = f"v{reply.comment_version}"
             key = (note_version, reply.comment_id)
+            if latest_replies.get(key) in _UNACTED_STATUSES:
+                continue
             note = candidates.get(key)
             if note is None:
                 batch_id = (

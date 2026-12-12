@@ -1076,3 +1076,140 @@ def test_range_does_not_link_later_note_to_earlier_version_change(
     _json(manifest_path, legacy)
     assert version_changes(root, to_version="v3", from_version="v1", store=store) == ranged
     assert version_changes(root, to_version="v3", store=store) == adjacent
+
+
+def _style_round(
+    root: Path, data: Path, comments: list[dict],
+) -> tuple[ReviewStore, VersionManifest, VersionManifest]:
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    project_data["style"] = "styles/local.json"
+    _json(root / "project.json", project_data)
+    _json(root / "styles" / "local.json", {
+        "schema_version": 1,
+        "grade": {"contrast": 1.0},
+    })
+    v1 = save_version(root, now=lambda: NOW)
+    store = ReviewStore(data, now=lambda: NOW + timedelta(minutes=1))
+    video = version_video([str(root)], store, lambda _: [])
+    facts = video.media.facts(v1.media["sha256"])
+    added = [store.add_comment(v1.media["sha256"], facts, item) for item in comments]
+    round_ = store.start_round(video.series.id, 1, added)
+    send_round(
+        store, video.series, video.series.versions[0], round_.id,
+        now=NOW + timedelta(minutes=1),
+    )
+    _json(root / "styles" / "local.json", {
+        "schema_version": 1,
+        "grade": {"contrast": 1.2},
+    })
+    _cut(root, label="v2 grade render")
+    v2 = save_version(root, now=lambda: NOW + timedelta(minutes=5))
+    return store, v1, v2
+
+
+def test_declined_and_needs_clarification_whole_video_notes_not_linked_to_style_change(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from yap_studio.feedback.clarify import ask_clarification
+
+    root = feedback_project
+    comments = [
+        {"kind": "fix", "target": "video", "text": "Make it moodier", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Add warm film look", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Adjust overall vibe", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Try softer tones", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Boost contrast overall", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Keep punchy look", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Try crisp highlights", "start_frame": 3},
+    ]
+    store, _, _ = _style_round(root, tmp_path / "data", comments)
+
+    # c1: disposition declined; c3: disposition needs_clarification.
+    set_disposition(root, "b1", "v1", "c1", "declined")
+    set_disposition(root, "b1", "v1", "c3", "needs_clarification")
+    # c4: open disposition, but replied needs_clarification in v2.
+    ask_clarification(root, "b1", "v1", "c4", "Warmer or cooler?")
+    set_disposition(root, "b1", "v1", "c4", "open")
+    # c5: applied + replied changed; c6: open; c7: awaiting_acceptance.
+    set_disposition(root, "b1", "v1", "c5", "applied")
+    set_disposition(root, "b1", "v1", "c7", "awaiting_acceptance")
+
+    # c2: open disposition, replied declined in v2.
+    write_reply(root, store, "b1", "v1", "c2", "declined", "Keeping bright grade", version_id="v2")
+    write_reply(
+        root, store, "b1", "v1", "c4", "needs_clarification",
+        "Warmer or cooler?", version_id="v2",
+    )
+    write_reply(root, store, "b1", "v1", "c5", "changed", "Boosted contrast", version_id="v2")
+
+    report = version_changes(root, to_version="v2", store=store)
+    style = next(item for item in report["changes"] if item["kind"] == "style")
+    assert [note["id"] for note in style["notes"]] == ["c5", "c6", "c7"]
+
+    series_v2 = series_changes(root, store=store)["v2"]
+    assert series_v2 is not None
+    series_style = next(item for item in series_v2 if item["kind"] == "style")
+    assert [note["id"] for note in series_style["notes"]] == ["c5", "c6", "c7"]
+
+    # Without store, batch dispositions still drop c1 and c3 on both paths.
+    no_store_style = next(
+        item for item in version_changes(root, to_version="v2", store=None)["changes"]
+        if item["kind"] == "style"
+    )
+    assert [note["id"] for note in no_store_style["notes"]] == ["c2", "c4", "c5", "c6", "c7"]
+    no_store_series = series_changes(root, store=None)["v2"]
+    assert no_store_series is not None
+    no_store_series_style = next(item for item in no_store_series if item["kind"] == "style")
+    assert [note["id"] for note in no_store_series_style["notes"]] == [
+        "c2", "c4", "c5", "c6", "c7",
+    ]
+
+
+def test_latest_reply_status_precedence_across_versions(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    root = feedback_project
+    comments = [
+        {"kind": "fix", "target": "video", "text": "Make it moodier", "start_frame": 3},
+        {"kind": "fix", "target": "video", "text": "Make it brighter", "start_frame": 3},
+    ]
+    store, _, _ = _style_round(root, tmp_path / "data", comments)
+
+    # In v2: c1 is declined, c2 is changed.
+    write_reply(root, store, "b1", "v1", "c1", "declined", "Keeping bright grade", version_id="v2")
+    write_reply(root, store, "b1", "v1", "c2", "changed", "Lifted contrast", version_id="v2")
+
+    # Save v3 with another grade change; in v3: c1 is changed (wins over v2 declined),
+    # while c2 is declined (wins over v2 changed).
+    _json(root / "styles" / "local.json", {
+        "schema_version": 1,
+        "grade": {"contrast": 1.4},
+    })
+    _cut(root, label="v3 grade render")
+    save_version(root, now=lambda: NOW + timedelta(minutes=10))
+    write_reply(root, store, "b1", "v1", "c1", "changed", "Made grade moodier", version_id="v3")
+    write_reply(
+        root, store, "b1", "v1", "c2", "declined", "Pulled back brightness", version_id="v3",
+    )
+
+    def style_note_ids(changes: list[dict] | None) -> list[str]:
+        assert changes is not None
+        style = next(item for item in changes if item["kind"] == "style")
+        return [note["id"] for note in style["notes"]]
+
+    # v2 target sees replies up to v2 only: c1 declined, c2 changed.
+    assert style_note_ids(version_changes(root, to_version="v2", store=store)["changes"]) == ["c2"]
+    # v3 target (adjacent and ranged) sees v3 replies winning over v2 replies: c1 changed, c2 not.
+    assert style_note_ids(version_changes(root, to_version="v3", store=store)["changes"]) == ["c1"]
+    assert style_note_ids(
+        version_changes(root, from_version="v1", to_version="v3", store=store)["changes"]
+    ) == ["c1"]
+
+    by_version = series_changes(root, store=store)
+    assert style_note_ids(by_version["v2"]) == ["c2"]
+    assert style_note_ids(by_version["v3"]) == ["c1"]
