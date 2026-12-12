@@ -3597,3 +3597,71 @@ def test_cover_approval_with_cover_for_records_video_in_proposal_and_api(
         "video_version": "v1",
     }]
     assert proposal["context"].endswith(" for demo-v1.mp4")
+
+
+def test_series_review_includes_version_changes_with_linked_notes_and_none_for_files(
+    feedback_project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_feedback_replies import _round
+
+    root = feedback_project
+    store, first, second = _round(root, tmp_path / "data")
+    monkeypatch.setattr(
+        server_module,
+        "_QuietThreadingHTTPServer",
+        lambda *_args: SimpleNamespace(server_port=0, server_close=lambda: None),
+    )
+    video = version_video([str(root)], store, lambda _: [])
+    server = ReviewServer(
+        video.media, video.sha256, None, store, token="test-token", series=video.series,
+    )
+
+    status, _, body = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    series = json.loads(body)["series"]
+    versions = series["versions"]
+    assert versions[0]["changes"] == []
+    assert len(versions[1]["changes"]) == 1
+    cut = versions[1]["changes"][0]
+    assert cut["kind"] == "cut"
+    assert cut["text"] == 'Cut "Start really"'
+    assert cut["notes"] == [{
+        "version": 1,
+        "id": "c1",
+        "text": "Remove the repeated opening",
+    }]
+    assert any(
+        thread["version"] == 1 and thread["id"] == "c1"
+        for thread in series["threads"]
+    )
+
+    # Notes referencing a version not present in the series are dropped.
+    server.series = replace(
+        video.series, versions=(replace(video.series.versions[1], number=1),),
+    )
+    status, _, body = _in_process_request(server, "GET", "/api/review?version=1")
+    assert status == 200
+    only_v2 = json.loads(body)["series"]["versions"]
+    assert len(only_v2) == 1
+    assert only_v2[0]["changes"][0]["kind"] == "cut"
+    assert only_v2[0]["changes"][0]["notes"] == []
+
+    # A file (non-project) series reports changes as None for every version.
+    server.series = replace(video.series, project_dir=None)
+    status, _, body = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    assert [
+        item["changes"] for item in json.loads(body)["series"]["versions"]
+    ] == [None, None]
+
+    # When a project version cannot be compared, only that version's changes is None.
+    server.series = video.series
+    v2_manifest = json.loads((second.path / "manifest.json").read_text(encoding="utf-8"))
+    del v2_manifest["changes"]
+    _json(second.path / "manifest.json", v2_manifest)
+    (first.path / "cut-words.json").write_text("{}\n", encoding="utf-8")
+    status, _, body = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    degraded = json.loads(body)["series"]["versions"]
+    assert degraded[0]["changes"] == []
+    assert degraded[1]["changes"] is None

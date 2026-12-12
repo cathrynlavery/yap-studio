@@ -70,6 +70,7 @@ const el = {
   toast: $('toast'), copyFallback: $('copy-fallback'),
   copyFallbackText: $('copy-fallback-text'), copyFallbackClose: $('copy-fallback-close'),
   versionBar: $('version-bar'), versionButtons: $('version-buttons'),
+  versionChanges: $('version-changes'), versionChain: $('version-chain'),
   versionActions: $('version-actions'), rollback: $('rollback-version'), approve: $('approve-version'),
   makeFinal: $('make-final'), approveHint: $('approve-hint'),
   youtubeChapters: $('youtube-chapters'), youtubeChapterText: $('youtube-chapter-text'),
@@ -172,6 +173,8 @@ const questionDrafts = new Map();
 const tasteDrafts = new Map();
 const tasteErrors = new Map();
 const tasteSaving = new Set();
+const openedChainVersions = new Set();
+const seenChainVersions = new Set();
 let tasteDecidedOpen = false;
 const voiceFixSaving = new Set();
 const voiceFixErrors = new Map();
@@ -1131,7 +1134,10 @@ function renderVersions() {
     el.youtubeChapterCopy.onclick = () => copyText(chapterText);
   }
   el.versionBar.hidden = !series;
-  if (!series) return;
+  if (!series) {
+    renderVersionChain();
+    return;
+  }
   el.versionButtons.replaceChildren();
   for (const item of series.versions) {
     const button = makeButton(`Version ${item.number} · ${reportStatusLabel(item.report_status)}`,
@@ -1190,6 +1196,111 @@ function renderVersions() {
   history.replaceState(null, '', versionUrl(
     `${location.pathname}${location.search}${location.hash}`, selectedVersion));
   if (compareOpen) setCompareOpen(true);
+  renderVersionChain();
+}
+
+function renderVersionChain() {
+  if (!el.versionChanges || !el.versionChain) return;
+  const series = review?.series;
+  if (!series || series.versions.length < 2) {
+    el.versionChanges.hidden = true;
+    el.versionChain.replaceChildren();
+    return;
+  }
+  if (selectedVersion !== null && selectedVersion !== undefined
+    && !seenChainVersions.has(selectedVersion)) {
+    seenChainVersions.add(selectedVersion);
+    openedChainVersions.add(selectedVersion);
+  }
+  const chain = [...series.versions]
+    .filter((item) => item.number <= selectedVersion)
+    .sort((a, b) => a.number - b.number);
+  el.versionChanges.hidden = false;
+  el.versionChain.replaceChildren();
+  const threads = series.threads ?? [];
+  const findThread = (note) => threads.find(
+    (thread) => thread.version === note.version && thread.id === note.id,
+  );
+  for (const item of chain) {
+    const row = document.createElement('li');
+    row.className = 'version-link';
+    const parts = [`Version ${item.number}`];
+    if (item.number === 1) {
+      parts.push('first version');
+    } else if (Array.isArray(item.changes)) {
+      const count = item.changes.length;
+      parts.push(`${count} ${count === 1 ? 'change' : 'changes'}`);
+    }
+    const noteCount = item.comment_count ?? 0;
+    if (noteCount > 0) {
+      parts.push(`${noteCount} ${noteCount === 1 ? 'note' : 'notes'}`);
+    }
+    const summaryText = parts.join(' · ');
+    const hasUnavailable = item.number > 1 && item.changes === null;
+    const changes = item.number > 1 && Array.isArray(item.changes) ? item.changes : [];
+    if (!hasUnavailable && changes.length === 0) {
+      const line = document.createElement('p');
+      line.className = 'version-summary';
+      line.textContent = summaryText;
+      row.append(line);
+      el.versionChain.append(row);
+      continue;
+    }
+    const details = document.createElement('details');
+    details.open = openedChainVersions.has(item.number);
+    details.addEventListener('toggle', () => {
+      if (details.isConnected === false) return;
+      if (details.open) openedChainVersions.add(item.number);
+      else openedChainVersions.delete(item.number);
+    });
+    const summary = document.createElement('summary');
+    summary.textContent = summaryText;
+    details.append(summary);
+    if (hasUnavailable) {
+      const unavailable = document.createElement('p');
+      unavailable.className = 'muted change-unavailable';
+      unavailable.textContent = 'Could not compare this version.';
+      details.append(unavailable);
+    } else {
+      const list = document.createElement('ul');
+      list.className = 'change-list';
+      for (const change of changes) {
+        const line = document.createElement('li');
+        line.className = 'change-line';
+        const text = document.createElement('span');
+        text.className = 'change-text';
+        text.textContent = change.text ?? '';
+        line.append(text);
+        const notes = Array.isArray(change.notes) ? change.notes : [];
+        if (notes.length > 0) {
+          for (const note of notes) {
+            const thread = findThread(note);
+            const button = makeButton(
+              `Your note: "${note.text ?? ''}"`,
+              'link-button change-note',
+              () => {
+                if (!thread) return;
+                const result = openThread(thread);
+                el.players?.scrollIntoView?.({block: 'start'});
+                return result;
+              },
+            );
+            button.disabled = !thread;
+            line.append(button);
+          }
+        } else if (change.kind !== 'length') {
+          const tag = document.createElement('span');
+          tag.className = 'no-note';
+          tag.textContent = 'no note';
+          line.append(tag);
+        }
+        list.append(line);
+      }
+      details.append(list);
+    }
+    row.append(details);
+    el.versionChain.append(row);
+  }
 }
 
 async function releaseVersion(action) {
