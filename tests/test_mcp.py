@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
+from yap_studio.covers.feed_library import discover
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
 from yap_studio.verify import verify
@@ -91,16 +92,50 @@ async def _call_tool(arguments: dict):
 
 def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     listed = asyncio.run(_list_tools())
-    assert [tool.name for tool in listed.tools] == ["verify"]
-    mcp_names = set(listed.tools[0].inputSchema["properties"])
-    registry_names = {param.name for param in REGISTRY["verify"].params()}
-    signature_names = set(inspect.signature(verify).parameters) - REGISTRY["verify"].excluded_params
-    assert mcp_names == registry_names == signature_names
-    loudness = listed.tools[0].inputSchema["properties"]["loudness"]
+    assert [tool.name for tool in listed.tools] == ["verify", "discover"]
+    by_name = {tool.name: tool for tool in listed.tools}
+
+    verify_mcp = set(by_name["verify"].inputSchema["properties"])
+    verify_reg = {param.name for param in REGISTRY["verify"].params()}
+    verify_sig = set(inspect.signature(verify).parameters) - REGISTRY["verify"].excluded_params
+    assert verify_mcp == verify_reg == verify_sig
+    loudness = by_name["verify"].inputSchema["properties"]["loudness"]
     assert loudness["type"] == "string"
     assert loudness["enum"] == ["check", "note"]
     assert loudness["default"] == "check"
     assert "intermediate render" in loudness["description"]
+
+    discover_schema = by_name["discover"].inputSchema
+    assert set(discover_schema["properties"]) == {
+        param.name for param in REGISTRY["discover"].params()
+    } == set(inspect.signature(discover).parameters)
+    assert discover_schema["required"] == ["action"]
+    assert discover_schema["additionalProperties"] is False
+    assert discover_schema["properties"]["action"]["enum"] == ["add", "list", "remove"]
+    assert discover_schema["properties"]["paths"]["anyOf"] == [
+        {"type": "array", "items": {"type": "string"}},
+        {"type": "null"},
+    ]
+
+
+def test_mcp_discover_list_returns_structured_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+
+    async def call_discover(arguments: dict):
+        async with create_connected_server_and_client_session(build_server()) as client:
+            return await client.call_tool("discover", arguments)
+
+    listed = asyncio.run(call_discover({"action": "list"}))
+    assert listed.structuredContent == {
+        "success": True,
+        "library": str(tmp_path / "config" / "discover"),
+        "images": [],
+    }
+    bad = asyncio.run(call_discover({"action": "remove", "name": "../escape.png"}))
+    assert bad.structuredContent["success"] is False
+    assert bad.structuredContent["error"]["type"] == "validation_error"
 
 
 @pytest.mark.parametrize("loudness", ["check", "note"])
@@ -278,7 +313,8 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
         send(tools_request)
         tools_reply = read_until_reply(2)
         assert [tool["name"] for tool in tools_reply["result"]["tools"]] == [
-            "verify"
+            "verify",
+            "discover",
         ]
 
         process.stdin.close()

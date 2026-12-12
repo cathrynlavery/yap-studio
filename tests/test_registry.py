@@ -8,6 +8,7 @@ import inspect
 import pytest
 
 from yap_studio.cli import _parser
+from yap_studio.covers.feed_library import discover
 from yap_studio.errors import ValidationError
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
@@ -116,3 +117,41 @@ def test_cli_covers_every_registry_parameter() -> None:
             assert actions[param.name].option_strings == []
         else:
             assert f"--{param.name.replace('_', '-')}" in actions[param.name].option_strings
+
+
+def test_discover_registry_schema_and_cli_subcommands() -> None:
+    op = REGISTRY["discover"]
+    assert op.fn is discover
+    expected = {
+        "action": {"type": "string", "enum": ["add", "list", "remove"]},
+        "paths": {
+            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+            "default": None,
+        },
+        "person": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "name": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "tile": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+    }
+    assert list(inspect.signature(discover).parameters) == list(expected)
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["action"]
+    assert schema["additionalProperties"] is False
+    assert list(schema["properties"]) == list(expected)
+    assert all(prop["description"] for prop in schema["properties"].values())
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in schema["properties"].items()
+    } == expected
+
+    parser = _parser()
+    subparsers = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    discover_parser = subparsers.choices["discover"]
+    discover_subs = next(
+        action
+        for action in discover_parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    assert set(discover_subs.choices) == {"add", "list", "remove"}

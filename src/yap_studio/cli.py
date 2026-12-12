@@ -2112,6 +2112,9 @@ def _parser() -> argparse.ArgumentParser:
     add_cards_parser(subparsers)
     from yap_studio.covers.command import add_cover_parser
     add_cover_parser(subparsers)
+    from yap_studio.covers.feed_library import add_discover_parser
+
+    add_discover_parser(subparsers)
     add_broll_parser(subparsers)
     from yap_studio.stock.command import register as add_stock_parser
 

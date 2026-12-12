@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
+from yap_studio.covers.feed_library import discover
 from yap_studio.errors import ValidationError
 from yap_studio.verify import verify
 
@@ -187,6 +188,7 @@ def parse_args_block(docstring: str | None) -> dict[str, str]:
 
 
 _VERIFY_DOC = inspect.getdoc(verify) or ""
+_DISCOVER_DOC = inspect.getdoc(discover) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -196,7 +198,16 @@ REGISTRY: dict[str, Op] = {
             "Reads the video, edit list and sources. Writes only the report and artifacts paths "
             "when given."
         ),
-    )
+    ),
+    "discover": Op(
+        "discover",
+        discover,
+        summary=_DISCOVER_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the Discover library and writes tile sidecars for new images. "
+            "Copies or deletes library files for add and remove."
+        ),
+    ),
 }
 
 # Validate registered signatures at import time so unsupported future parameters fail loudly.
