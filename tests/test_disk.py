@@ -1,9 +1,11 @@
-"""Disk usage reports, review-protected cleanups, busy checks, and CLI."""
+"""Disk usage reports, review-protected cleanups, archive/restore, busy checks, and CLI."""
 
 from __future__ import annotations
 
 import json
 import os
+import stat
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -14,8 +16,9 @@ from test_stage_captions import set_elements
 from test_stage_graphics import graphic
 
 from yap_studio import cache, cli, receipt
-from yap_studio.disk import disk
-from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.disk import archive, disk, restore
+from yap_studio.errors import InputError, OutputPathError, ValidationError, YapError
+from yap_studio.feedback import release
 from yap_studio.project.receipts import read_receipt, receipt_output_paths
 from yap_studio.project.status import status
 from yap_studio.review.store import data_dir
@@ -260,3 +263,217 @@ def test_cli_disk_json_text_and_validation(
     dry_text = capsys.readouterr().out
     assert "would remove" in dry_text
     assert "--clean --yes" in dry_text
+
+
+def test_archive_restore_round_trip_with_final(reel: Path, tmp_path: Path) -> None:
+    write_json(reel / "qa/report.json", {"status": "pass"})
+    _finish_reel(reel)
+    _add_scratch(reel)
+    paid_music = reel / ".yap/cache/music/paid.mp3"
+    paid_music.parent.mkdir(parents=True, exist_ok=True)
+    paid_music.write_bytes(b"paid-music" * 32)
+    release.approve(reel, "v1")
+
+    take_path = (reel / json.loads((reel / "project.json").read_bytes())["takes"][0]["path"])
+    take_path = take_path.resolve()
+
+    out_dir = tmp_path / "archives"
+    archived = archive(str(reel), to=str(out_dir), with_final=True)
+    assert archived["schema"] == "yap-studio/archive-result@1"
+    archive_file = Path(archived["archive"])
+    assert archive_file == (out_dir / "story-archive.zip").resolve()
+    assert archive_file.is_file()
+    assert archived["bytes"] == archive_file.stat().st_size
+    assert archived["final"]["version"] == "v1"
+    assert archived["final"]["path"] == "versions/v1/media.mp4"
+    assert archived["final"]["sha256"] == receipt.sha256_file(reel / "versions/v1/media.mp4")
+    assert archived["takes"] == [{
+        "id": "t1",
+        "path": str(take_path),
+        "bytes": take_path.stat().st_size,
+        "sha256": receipt.sha256_file(take_path),
+    }]
+    assert any(
+        "take t1 is inside the project folder" in warning and str(take_path) in warning
+        for warning in archived["warnings"]
+    )
+    assert archived["next"].startswith("yap-studio restore ")
+
+    media_suffixes = {".mp4", ".mov", ".wav", ".mp3", ".png", ".jpg", ".jpeg", ".webm"}
+    with zipfile.ZipFile(archive_file, "r") as zf:
+        names = set(zf.namelist())
+        assert archived["files"] == len(names)
+        assert {
+            "project.json",
+            "edit.json",
+            "archive.json",
+            "versions/v1/manifest.json",
+            "versions/v1/media.mp4",
+            ".yap/cache/music/paid.mp3",
+        } <= names
+        assert not any(
+            name.startswith(("cut/", "captions/", "graphics/", "final/"))
+            and Path(name).suffix.lower() in media_suffixes
+            for name in names
+        )
+        assert not any(name.startswith(("takes/", "ingest/takes/", "pilot/", "stills/"))
+                       for name in names)
+        assert all(
+            name.startswith(".yap/cache/music/")
+            for name in names
+            if name.startswith(".yap/")
+        )
+        manifest = json.loads(zf.read("archive.json"))
+        assert manifest["schema"] == "yap-studio/archive@1"
+        assert manifest["project"] == "story"
+        assert manifest["created"]
+        assert manifest["takes"] == archived["takes"]
+        assert manifest["final"] == archived["final"]
+
+    restored_dir = tmp_path / "restored" / "project"
+    restored = restore(str(archive_file), str(restored_dir))
+    assert restored["schema"] == "yap-studio/restore@1"
+    assert restored["dir"] == str(restored_dir.resolve())
+    assert restored["takes"] == archived["takes"]
+    assert restored["final"] == archived["final"]
+    assert restored["next"].startswith("yap-studio run ")
+    assert not (restored_dir / "archive.json").exists()
+    assert (restored_dir / "versions/v1/media.mp4").is_file()
+    assert (restored_dir / ".yap/cache/music/paid.mp3").is_file()
+
+    restored_project = json.loads((restored_dir / "project.json").read_bytes())
+    assert restored_project["takes"][0]["path"] == str(take_path)
+    assert restored_project["takes"][0]["crop_x"] == 0.5
+
+    rebuilt = chain.run(restored_dir)
+    assert rebuilt["status"] == "finished", rebuilt["stopped"]
+    assert rebuilt["final"] and (restored_dir / rebuilt["final"]).is_file()
+
+
+def test_restore_refuses_changed_or_missing_take(reel: Path, tmp_path: Path) -> None:
+    _finish_reel(reel)
+    archived = archive(str(reel), to=str(tmp_path / "archives"))
+    archive_file = archived["archive"]
+    take_path = Path(archived["takes"][0]["path"])
+
+    with take_path.open("ab") as handle:
+        handle.write(b"x")
+
+    target = tmp_path / "cannot-restore"
+    with pytest.raises(YapError) as exc_info:
+        restore(archive_file, str(target))
+    assert exc_info.value.code == "takes_changed"
+    assert exc_info.value.error_type == "input_error"
+    assert "t1" in exc_info.value.message
+    assert str(take_path) in exc_info.value.message
+    assert "changed" in exc_info.value.message
+    assert exc_info.value.suggested_action == (
+        "Put the original take back at that path, then restore again."
+    )
+    assert not target.exists()
+
+    take_path.unlink()
+    empty_target = tmp_path / "empty-target"
+    empty_target.mkdir()
+    with pytest.raises(YapError) as missing_info:
+        restore(archive_file, str(empty_target))
+    assert missing_info.value.code == "takes_changed"
+    assert "t1" in missing_info.value.message
+    assert str(take_path) in missing_info.value.message
+    assert "missing" in missing_info.value.message
+    assert list(empty_target.iterdir()) == []
+
+
+def test_archive_with_final_requires_approval(reel: Path, tmp_path: Path) -> None:
+    _finish_reel(reel)
+    with pytest.raises(YapError) as exc_info:
+        archive(str(reel), to=str(tmp_path / "archives"), with_final=True)
+    assert exc_info.value.code == "no_approved_final"
+    assert exc_info.value.suggested_action == (
+        "Approve a version with yap-studio versions approve, or drop --with-final."
+    )
+    assert not (tmp_path / "archives" / "story-archive.zip").exists()
+
+
+def test_archive_existing_and_nonempty_restore_refuse(
+    reel: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _finish_reel(reel)
+    out_dir = tmp_path / "archives"
+    first = archive(str(reel), to=str(out_dir))
+
+    with pytest.raises(OutputPathError):
+        archive(str(reel), to=str(out_dir))
+    assert cli.main(["archive", str(reel), "--to", str(out_dir), "--json"]) == 3
+    err = json.loads(capsys.readouterr().err)["error"]
+    assert err["code"] == "archive_exists"
+
+    nonempty = tmp_path / "already-used"
+    nonempty.mkdir()
+    (nonempty / "keep.txt").write_text("hi\n", encoding="utf-8")
+    with pytest.raises(OutputPathError):
+        restore(first["archive"], str(nonempty))
+    assert cli.main(["restore", first["archive"], str(nonempty), "--json"]) == 3
+    err = json.loads(capsys.readouterr().err)["error"]
+    assert err["type"] == "validation_error"
+
+
+def test_restore_refuses_unsafe_zip_members(reel: Path, tmp_path: Path) -> None:
+    _finish_reel(reel)
+    archived = archive(str(reel), to=str(tmp_path / "base"))
+    with zipfile.ZipFile(archived["archive"], "r") as zf:
+        manifest_bytes = zf.read("archive.json")
+        project_bytes = zf.read("project.json")
+
+    for label, setup in (
+        ("absolute", lambda z: z.writestr("/etc/evil.txt", b"x")),
+        ("traversal", lambda z: z.writestr("../escape.txt", b"x")),
+        ("symlink", lambda z: _write_zip_symlink(z, "link.txt", "project.json")),
+    ):
+        bad_zip = tmp_path / f"bad-{label}.zip"
+        with zipfile.ZipFile(bad_zip, "w") as zf:
+            zf.writestr("archive.json", manifest_bytes)
+            zf.writestr("project.json", project_bytes)
+            setup(zf)
+        dest = tmp_path / f"dest-{label}"
+        with pytest.raises(InputError):
+            restore(str(bad_zip), str(dest))
+        assert not dest.exists()
+
+
+def _write_zip_symlink(zf: zipfile.ZipFile, name: str, target: str) -> None:
+    info = zipfile.ZipInfo(name)
+    info.create_system = 3
+    info.external_attr = (stat.S_IFLNK | 0o777) << 16
+    zf.writestr(info, target)
+
+
+def test_cli_archive_and_restore_json(
+    reel: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _finish_reel(reel)
+    out_dir = tmp_path / "cli-archives"
+    assert cli.main(["archive", str(reel), "--to", str(out_dir), "--json"]) == 0
+    archive_payload = json.loads(capsys.readouterr().out)
+    assert archive_payload["schema"] == "yap-studio/archive-result@1"
+    assert Path(archive_payload["archive"]).is_file()
+
+    dest = tmp_path / "cli-restored"
+    assert cli.main(["restore", archive_payload["archive"], str(dest), "--json"]) == 0
+    restore_payload = json.loads(capsys.readouterr().out)
+    assert restore_payload["schema"] == "yap-studio/restore@1"
+    assert restore_payload["dir"] == str(dest.resolve())
+    assert (dest / "project.json").is_file()
+
+    text_out_dir = tmp_path / "cli-text-archives"
+    assert cli.main(["archive", str(reel), "--to", str(text_out_dir)]) == 0
+    archive_text = capsys.readouterr().out
+    assert "archived " in archive_text
+    assert "warning: take t1 is inside the project folder" in archive_text
+    assert "next: yap-studio restore " in archive_text
+
+    text_dest = tmp_path / "cli-text-restored"
+    assert cli.main(["restore", str(text_out_dir / "story-archive.zip"), str(text_dest)]) == 0
+    restore_text = capsys.readouterr().out
+    assert "restored " in restore_text
+    assert "next: yap-studio run " in restore_text

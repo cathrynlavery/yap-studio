@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
-from yap_studio.disk import disk
+from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.verify import verify
 
@@ -189,6 +189,8 @@ def parse_args_block(docstring: str | None) -> dict[str, str]:
 
 _VERIFY_DOC = inspect.getdoc(verify) or ""
 _DISK_DOC = inspect.getdoc(disk) or ""
+_ARCHIVE_DOC = inspect.getdoc(archive) or ""
+_RESTORE_DOC = inspect.getdoc(restore) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -206,6 +208,23 @@ REGISTRY: dict[str, Op] = {
         side_effects=(
             "Reads project folders and the shared cache. Removes rebuildable outputs only "
             "with clean and yes."
+        ),
+    ),
+    "archive": Op(
+        "archive",
+        archive,
+        summary=_ARCHIVE_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the project folder and hashes takes. Writes a new archive zip file."
+        ),
+    ),
+    "restore": Op(
+        "restore",
+        restore,
+        summary=_RESTORE_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the archive and hashes referenced takes. Extracts into a new or empty "
+            "directory and updates project.json take paths when needed."
         ),
     ),
 }

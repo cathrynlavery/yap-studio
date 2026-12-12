@@ -1,23 +1,32 @@
-"""Report project and shared-cache disk usage and remove rebuildable outputs."""
+"""Report disk usage, clean rebuildable outputs, and archive or restore projects."""
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shlex
+import shutil
 import stat
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from yap_studio import background, cache, paths, receipt
-from yap_studio.errors import InputError, ValidationError, YapError
-from yap_studio.project.lock import pid_alive, project_lock
-from yap_studio.project.model import load_project
+from yap_studio.errors import InputError, OutputPathError, ValidationError, YapError
+from yap_studio.feedback import release
+from yap_studio.project.lock import pid_alive, project_lock, timestamp, write_json_cas
+from yap_studio.project.model import load_project, parse_document
 from yap_studio.project.receipts import IdentityCache, read_receipt, receipt_output_paths
 from yap_studio.project.status import STAGES
 from yap_studio.review.store import data_dir
 from yap_studio.stages import run_detach
 
 _SCHEMA = "yap-studio/disk@1"
+_ARCHIVE_SCHEMA = "yap-studio/archive@1"
+_ARCHIVE_RESULT_SCHEMA = "yap-studio/archive-result@1"
+_RESTORE_SCHEMA = "yap-studio/restore@1"
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _REBUILDABLE_STAGES = ("cut", "music", "captions", "graphics")
 _SCRATCH_DIRS: tuple[tuple[str, ...], ...] = (("pilot",), ("stills",), (".yap", "work"))
 
@@ -155,8 +164,10 @@ def _resolve_project_dir(raw: str | os.PathLike[str]) -> Path:
     return root
 
 
-def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
-    """Classify regular files in a project by kind and apply review protection."""
+def _classify_project(
+    root: Path, protected_digests: set[str],
+) -> tuple[dict[str, Any], list[str], list[str]]:
+    """Classify regular files in a project and collect decision and version JSON paths."""
     project = load_project(root / "project.json")
     take_paths = {(root / take.path).resolve() for take in project.takes}
 
@@ -175,6 +186,8 @@ def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
 
     by_kind = {"decisions": 0, "rebuildable": 0, "versions": 0, "takes": 0}
     candidates: list[tuple[Path, str, int, str | None]] = []
+    decision_paths: list[str] = []
+    version_json_paths: list[str] = []
 
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         dirnames.sort()
@@ -200,12 +213,19 @@ def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
                 by_kind["takes"] += size
             elif parts[0] == "versions" or full in final_outputs:
                 by_kind["versions"] += size
+                if (
+                    parts[0] == "versions"
+                    and name.endswith(".json")
+                    and not any(part.startswith(".") for part in parts[1:])
+                ):
+                    version_json_paths.append(rel)
             elif full in path_to_stage:
                 candidates.append((full, rel, size, path_to_stage[full]))
             elif parts[0] in {"pilot", "stills"} or parts[:2] == (".yap", "work"):
                 candidates.append((full, rel, size, None))
             else:
                 by_kind["decisions"] += size
+                decision_paths.append(rel)
 
     direct_reasons: dict[str, str] = {}
     stage_reasons: dict[str, str] = {}
@@ -235,7 +255,7 @@ def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
             rebuildable.append({"path": rel, "bytes": size})
 
     by_kind["total"] = sum(by_kind.values())
-    return {
+    report = {
         "dir": str(root),
         "name": project.name,
         "bytes": by_kind,
@@ -243,6 +263,12 @@ def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
         "kept": kept,
         "removed_bytes": 0,
     }
+    return report, decision_paths, version_json_paths
+
+
+def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
+    """Classify regular files in a project by kind and apply review protection."""
+    return _classify_project(root, protected_digests)[0]
 
 
 def _clean_project(root: Path, report: dict[str, Any]) -> int:
@@ -335,4 +361,357 @@ def disk(
         "caches": caches,
         "freed_bytes": freed_bytes,
         "next": next_command,
+    }
+
+
+def _include_decision_in_archive(rel: str) -> bool:
+    if rel == "archive.json":
+        return False
+    parts = PurePosixPath(rel).parts
+    return parts[0] != ".yap" or parts[:3] == (".yap", "cache", "music")
+
+
+def archive(
+    project: str,
+    to: str | None = None,
+    with_final: bool = False,
+) -> dict:
+    """Pack a project's decisions and take manifest into a zip file.
+
+    Args:
+        project: Project folder to archive.
+        to: Directory where the archive zip is written; defaults to the project's parent folder.
+        with_final: Include the approved version's rendered final video in the archive.
+    """
+    root = _resolve_project_dir(project)
+    proj = load_project(root / "project.json")
+
+    if to is not None:
+        dest_dir = Path(to).expanduser().resolve()
+        if dest_dir.exists() and not dest_dir.is_dir():
+            err = OutputPathError(f"Archive destination is not a directory: {dest_dir}")
+            err.suggested_action = "Choose a directory path for --to."
+            raise err
+    else:
+        dest_dir = root.parent
+
+    archive_path = dest_dir / f"{proj.name}-archive.zip"
+    if archive_path.exists() or archive_path.is_symlink():
+        err = OutputPathError(f"Archive already exists: {archive_path}", code="archive_exists")
+        err.suggested_action = "Choose another --to directory or remove the existing archive."
+        raise err
+
+    final_entry: dict[str, Any] | None = None
+    final_rel: str | None = None
+    if with_final:
+        approved = release.approved_version(root)
+        if approved is None:
+            raise YapError(
+                "No approved version to include in the archive.",
+                error_type="project_refusal",
+                code="no_approved_final",
+                suggested_action=(
+                    "Approve a version with yap-studio versions approve, or drop --with-final."
+                ),
+            )
+        final_rel = f"versions/{approved.id}/{approved.media['file']}"
+        if _safe_regular_size(root, root / final_rel) is None:
+            raise InputError(str(root / final_rel), "approved final media is missing or unsafe")
+        final_entry = {
+            "version": approved.id,
+            "path": final_rel,
+            "sha256": approved.media["sha256"],
+        }
+
+    identity = IdentityCache(root)
+    takes_manifest: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    for take in proj.takes:
+        take_path = (root / take.path).resolve()
+        if not take_path.is_file():
+            raise InputError(str(take_path), f"take {take.id} is missing")
+        size = take_path.stat().st_size
+        digest = identity.sha256(take_path)
+        takes_manifest.append({
+            "id": take.id,
+            "path": str(take_path),
+            "bytes": size,
+            "sha256": digest,
+        })
+        if take_path.is_relative_to(root):
+            warnings.append(
+                f"take {take.id} is inside the project folder; "
+                f"keep {take_path} if you delete the project"
+            )
+
+    _, decision_paths, version_json_paths = _classify_project(root, set())
+    member_set = {rel for rel in decision_paths if _include_decision_in_archive(rel)}
+    member_set.update(version_json_paths)
+    if final_rel is not None:
+        member_set.add(final_rel)
+    members = sorted(member_set)
+
+    manifest = {
+        "schema": _ARCHIVE_SCHEMA,
+        "project": proj.name,
+        "created": timestamp(),
+        "takes": takes_manifest,
+        "final": final_entry,
+    }
+    manifest_text = (
+        json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    )
+
+    with paths.operation(), paths.atomic_output(
+        archive_path, allowed_existing_suffixes=frozenset(),
+    ) as temporary:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel in members:
+                zf.write(root / rel, rel)
+            zf.writestr("archive.json", manifest_text)
+
+    archive_bytes = archive_path.stat().st_size
+    return {
+        "schema": _ARCHIVE_RESULT_SCHEMA,
+        "archive": str(archive_path),
+        "bytes": archive_bytes,
+        "files": len(members) + 1,
+        "takes": takes_manifest,
+        "final": final_entry,
+        "warnings": warnings,
+        "next": f"yap-studio restore {shlex.quote(str(archive_path))} DIR",
+    }
+
+
+def _read_archive_manifest(zf: zipfile.ZipFile, archive_path: Path) -> dict[str, Any]:
+    """Read and validate archive.json from an open zip archive."""
+    try:
+        info = zf.getinfo("archive.json")
+    except KeyError as exc:
+        raise InputError(str(archive_path), "archive.json is missing") from exc
+    mode = info.external_attr >> 16
+    if info.is_dir() or stat.S_ISLNK(mode):
+        raise InputError(str(archive_path), "archive.json is not a regular file")
+    try:
+        data = json.loads(zf.read(info))
+    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile) as exc:
+        raise InputError(str(archive_path), f"archive.json is not valid JSON: {exc}") from exc
+    if not isinstance(data, dict) or data.get("schema") != _ARCHIVE_SCHEMA:
+        raise InputError(
+            str(archive_path), "archive.json does not have schema yap-studio/archive@1",
+        )
+    if not isinstance(data.get("project"), str) or not data["project"]:
+        raise InputError(str(archive_path), "archive.json has an invalid project name")
+    if not isinstance(data.get("created"), str) or not data["created"]:
+        raise InputError(str(archive_path), "archive.json has an invalid created timestamp")
+    takes = data.get("takes")
+    if not isinstance(takes, list):
+        raise InputError(str(archive_path), "archive.json takes must be a list")
+    validated_takes: list[dict[str, Any]] = []
+    for index, item in enumerate(takes):
+        if not isinstance(item, dict):
+            raise InputError(str(archive_path), f"archive.json takes[{index}] must be an object")
+        take_id = item.get("id")
+        take_path = item.get("path")
+        take_bytes = item.get("bytes")
+        take_sha = item.get("sha256")
+        if not isinstance(take_id, str) or not take_id:
+            raise InputError(str(archive_path), f"archive.json takes[{index}].id is invalid")
+        if not isinstance(take_path, str) or not take_path or not Path(take_path).is_absolute():
+            raise InputError(
+                str(archive_path), f"archive.json takes[{index}].path must be an absolute path",
+            )
+        if type(take_bytes) is not int or take_bytes < 0:
+            raise InputError(str(archive_path), f"archive.json takes[{index}].bytes is invalid")
+        if not isinstance(take_sha, str) or _HEX64.fullmatch(take_sha) is None:
+            raise InputError(str(archive_path), f"archive.json takes[{index}].sha256 is invalid")
+        validated_takes.append({
+            "id": take_id,
+            "path": take_path,
+            "bytes": take_bytes,
+            "sha256": take_sha,
+        })
+    final = data.get("final")
+    validated_final: dict[str, Any] | None = None
+    if final is not None:
+        if not isinstance(final, dict):
+            raise InputError(str(archive_path), "archive.json final must be null or an object")
+        version = final.get("version")
+        rel_path = final.get("path")
+        final_sha = final.get("sha256")
+        if (
+            not isinstance(version, str)
+            or not version
+            or not isinstance(rel_path, str)
+            or not rel_path
+            or not isinstance(final_sha, str)
+            or _HEX64.fullmatch(final_sha) is None
+        ):
+            raise InputError(str(archive_path), "archive.json final entry is invalid")
+        validated_final = {"version": version, "path": rel_path, "sha256": final_sha}
+    return {
+        "schema": _ARCHIVE_SCHEMA,
+        "project": data["project"],
+        "created": data["created"],
+        "takes": validated_takes,
+        "final": validated_final,
+    }
+
+
+def _verify_archive_takes(takes: list[dict[str, Any]]) -> None:
+    """Ensure every recorded take still exists with matching size and SHA-256."""
+    failures: list[str] = []
+    for entry in takes:
+        take_id = entry["id"]
+        take_path_str = entry["path"]
+        take_path = Path(take_path_str)
+        if not take_path.is_file():
+            failures.append(f"{take_id} ({take_path_str}): missing")
+            continue
+        try:
+            actual_size = take_path.stat().st_size
+            if actual_size != entry["bytes"] or receipt.sha256_file(take_path) != entry["sha256"]:
+                failures.append(f"{take_id} ({take_path_str}): changed")
+        except FileNotFoundError:
+            failures.append(f"{take_id} ({take_path_str}): missing")
+        except OSError:
+            failures.append(f"{take_id} ({take_path_str}): changed")
+    if failures:
+        raise YapError(
+            "Cannot restore because original takes are missing or changed: "
+            + "; ".join(failures),
+            error_type="input_error",
+            code="takes_changed",
+            suggested_action="Put the original take back at that path, then restore again.",
+        )
+
+
+def _validate_restore_dir(directory: str) -> Path:
+    """Validate that the restore target is safe and either absent or empty."""
+    raw_dest = Path(directory).expanduser()
+    if raw_dest.is_symlink():
+        err = OutputPathError(f"Restore directory is a symlink: {raw_dest}", code="unsafe_path")
+        err.suggested_action = "Choose a real directory path that does not exist or is empty."
+        raise err
+    dest = raw_dest.resolve()
+    paths._guard_write(dest)
+    if dest.exists():
+        if not dest.is_dir():
+            err = OutputPathError(f"Restore target exists and is not a directory: {dest}")
+            err.suggested_action = "Choose a new or empty directory."
+            raise err
+        if any(dest.iterdir()):
+            err = OutputPathError(f"Restore directory is not empty: {dest}")
+            err.suggested_action = "Choose a new or empty directory."
+            raise err
+    return dest
+
+
+def _validate_zip_members(
+    zf: zipfile.ZipFile,
+    archive_path: Path,
+    dest: Path,
+    final_entry: dict[str, Any] | None,
+) -> list[zipfile.ZipInfo]:
+    """Refuse unsafe, symlink, or escaping archive entries before writing anything."""
+    extractable: list[zipfile.ZipInfo] = []
+    seen_files: set[str] = set()
+    for info in zf.infolist():
+        name = info.filename
+        if "\x00" in name:
+            raise InputError(str(archive_path), "archive entry name contains a NUL byte")
+        mode = info.external_attr >> 16
+        file_type = stat.S_IFMT(mode)
+        if file_type == stat.S_IFLNK:
+            raise InputError(str(archive_path), f"archive entry is a symlink: {name}")
+        if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise InputError(str(archive_path), f"archive entry is not a regular file: {name}")
+        if file_type == stat.S_IFDIR and not info.is_dir():
+            raise InputError(str(archive_path), f"archive entry is a directory: {name}")
+        if (
+            name.startswith(("/", "\\"))
+            or "\\" in name
+            or PurePosixPath(name).is_absolute()
+            or PureWindowsPath(name).is_absolute()
+            or bool(PureWindowsPath(name).drive)
+        ):
+            raise InputError(str(archive_path), f"archive entry has an absolute path: {name}")
+        if ".." in PurePosixPath(name).parts:
+            raise InputError(str(archive_path), f"archive entry uses '..': {name}")
+        if name == "archive.json":
+            continue
+        if info.is_dir():
+            continue
+        if not name or name in seen_files:
+            raise InputError(str(archive_path), f"invalid or duplicate archive entry: {name}")
+        target = (dest / PurePosixPath(name)).resolve()
+        if not target.is_relative_to(dest) or target == dest:
+            raise InputError(str(archive_path), f"archive entry escapes target directory: {name}")
+        seen_files.add(name)
+        extractable.append(info)
+    if "project.json" not in seen_files:
+        raise InputError(str(archive_path), "archive is missing project.json")
+    if final_entry is not None and final_entry["path"] not in seen_files:
+        raise InputError(
+            str(archive_path), f"archive is missing final media: {final_entry['path']}",
+        )
+    return extractable
+
+
+def restore(archive: str, directory: str) -> dict:
+    """Restore an archived project into a new or empty directory after verifying raw takes.
+
+    Args:
+        archive: Path to the archive zip created by yap-studio archive.
+        directory: Target directory to extract into; must not exist or must be empty.
+    """
+    archive_path = paths.validate_input(Path(archive).expanduser())
+    try:
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            manifest = _read_archive_manifest(zf, archive_path)
+            _verify_archive_takes(manifest["takes"])
+            dest = _validate_restore_dir(directory)
+            members = _validate_zip_members(zf, archive_path, dest, manifest["final"])
+
+            dest.mkdir(parents=True, exist_ok=True)
+            for info in members:
+                target = dest / PurePosixPath(info.filename)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as source_stream, target.open("wb") as target_stream:
+                    shutil.copyfileobj(source_stream, target_stream)
+    except zipfile.BadZipFile as exc:
+        raise InputError(str(archive_path), "not a valid zip archive") from exc
+
+    project_file = dest / "project.json"
+    try:
+        project_data = json.loads(project_file.read_bytes())
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise InputError(str(project_file), f"cannot read restored project.json: {exc}") from exc
+    parse_document("project", project_data)
+
+    recorded_by_id = {entry["id"]: entry["path"] for entry in manifest["takes"]}
+    changed = False
+    for take_entry in project_data["takes"]:
+        recorded = recorded_by_id.get(take_entry["id"])
+        if recorded is None:
+            continue
+        if (dest / take_entry["path"]).resolve() != Path(recorded).resolve():
+            take_entry["path"] = recorded
+            changed = True
+
+    if changed:
+        parse_document("project", project_data)
+        with paths.operation(), project_lock(dest):
+            write_json_cas(
+                project_file,
+                project_data,
+                base_sha256=receipt.sha256_file(project_file),
+            )
+
+    return {
+        "schema": _RESTORE_SCHEMA,
+        "dir": str(dest),
+        "takes": manifest["takes"],
+        "final": manifest["final"],
+        "next": f"yap-studio run {shlex.quote(str(dest))}",
     }

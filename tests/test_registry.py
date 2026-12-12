@@ -8,7 +8,7 @@ import inspect
 import pytest
 
 from yap_studio.cli import _parser
-from yap_studio.disk import disk
+from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
@@ -122,6 +122,45 @@ def test_disk_registry_schema_matches_signature() -> None:
     assert all(param.description for param in op.params())
 
 
+def test_archive_and_restore_registry_schemas_match_signatures() -> None:
+    archive_op = REGISTRY["archive"]
+    archive_expected = {
+        "project": {"type": "string"},
+        "to": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "with_final": {"type": "boolean", "default": False},
+    }
+    assert archive_op.fn is archive
+    assert list(inspect.signature(archive).parameters) == list(archive_expected)
+    archive_schema = archive_op.input_schema()
+    assert archive_schema["type"] == "object"
+    assert archive_schema["required"] == ["project"]
+    assert archive_schema["additionalProperties"] is False
+    assert list(archive_schema["properties"]) == list(archive_expected)
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in archive_schema["properties"].items()
+    } == archive_expected
+    assert all(param.description for param in archive_op.params())
+
+    restore_op = REGISTRY["restore"]
+    restore_expected = {
+        "archive": {"type": "string"},
+        "directory": {"type": "string"},
+    }
+    assert restore_op.fn is restore
+    assert list(inspect.signature(restore).parameters) == list(restore_expected)
+    restore_schema = restore_op.input_schema()
+    assert restore_schema["type"] == "object"
+    assert restore_schema["required"] == ["archive", "directory"]
+    assert restore_schema["additionalProperties"] is False
+    assert list(restore_schema["properties"]) == list(restore_expected)
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in restore_schema["properties"].items()
+    } == restore_expected
+    assert all(param.description for param in restore_op.params())
+
+
 def test_cli_covers_every_registry_parameter() -> None:
     parser = _parser()
     subparsers = next(
@@ -148,3 +187,18 @@ def test_cli_covers_every_registry_parameter() -> None:
             assert disk_actions[param.name].option_strings == []
         else:
             assert f"--{param.name.replace('_', '-')}" in disk_actions[param.name].option_strings
+
+    archive_parser = subparsers.choices["archive"]
+    archive_actions = {action.dest: action for action in archive_parser._actions}
+    for param in REGISTRY["archive"].params():
+        assert param.name in archive_actions
+        if param.name == "project":
+            assert archive_actions[param.name].option_strings == []
+        else:
+            assert f"--{param.name.replace('_', '-')}" in archive_actions[param.name].option_strings
+
+    restore_parser = subparsers.choices["restore"]
+    restore_actions = {action.dest: action for action in restore_parser._actions}
+    for param in REGISTRY["restore"].params():
+        assert param.name in restore_actions
+        assert restore_actions[param.name].option_strings == []
