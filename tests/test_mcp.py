@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
+from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
@@ -101,6 +102,7 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
         "archive",
         "restore",
         "version_changes",
+        "discover",
     ]
     assert [tool.name for tool in listed.tools] == expected_tools
     assert REGISTRY["verify"].fn is verify
@@ -134,6 +136,17 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     ]
     assert changes_schema["properties"]["to_version"]["anyOf"] == [
         {"type": "string"}, {"type": "null"},
+    ]
+    discover_schema = tools["discover"].inputSchema
+    assert set(discover_schema["properties"]) == {
+        param.name for param in REGISTRY["discover"].params()
+    } == set(inspect.signature(discover).parameters)
+    assert discover_schema["required"] == ["action"]
+    assert discover_schema["additionalProperties"] is False
+    assert discover_schema["properties"]["action"]["enum"] == ["add", "list", "remove"]
+    assert discover_schema["properties"]["paths"]["anyOf"] == [
+        {"type": "array", "items": {"type": "string"}},
+        {"type": "null"},
     ]
 
 
@@ -178,6 +191,26 @@ def test_mcp_version_changes_returns_structured_report_and_error(
     )
     assert missing.structuredContent["success"] is False
     assert missing.structuredContent["error"]["code"] == "invalid_input"
+
+
+def test_mcp_discover_list_returns_structured_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+
+    async def call_discover(arguments: dict):
+        async with create_connected_server_and_client_session(build_server()) as client:
+            return await client.call_tool("discover", arguments)
+
+    listed = asyncio.run(call_discover({"action": "list"}))
+    assert listed.structuredContent == {
+        "success": True,
+        "library": str(tmp_path / "config" / "discover"),
+        "images": [],
+    }
+    bad = asyncio.run(call_discover({"action": "remove", "name": "../escape.png"}))
+    assert bad.structuredContent["success"] is False
+    assert bad.structuredContent["error"]["type"] == "validation_error"
 
 
 @pytest.mark.parametrize("loudness", ["check", "note"])
@@ -363,6 +396,7 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
             "archive",
             "restore",
             "version_changes",
+            "discover",
         ]
 
         process.stdin.close()

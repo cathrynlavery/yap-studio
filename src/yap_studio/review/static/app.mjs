@@ -1,6 +1,6 @@
 import {renderTextHook} from './text-hook.mjs';
 import {renderBrief} from './brief.mjs';
-import {mountCoverParts} from './cover-parts.mjs';
+import {mountCoverParts, tilePercent} from './cover-parts.mjs';
 import {
   decisionBody, metaText, pendingCount, sentenceText, sourceRows, splitProposals,
   stateText, tasteActions,
@@ -303,6 +303,8 @@ function setOffline(value) {
     if (review.cover?.parts) {
       if (coverMixer) coverMixer.freeze(offline || decisionBusy);
       else if (!offline) renderCover();
+    } else if (review.cover?.feed?.length && !offline) {
+      renderCover();
     }
     renderVersions();
     renderThreads();
@@ -3402,7 +3404,8 @@ function renderCover() {
     coverMixer.freeze(decisionBusy);
   }
   const mockups = coverMixer ? [] : review.cover.mockups;
-  el.coverFeed.hidden = mockups.length === 0;
+  const feed = coverMixer || mockups.length > 0 || offline ? [] : (review.cover.feed ?? []);
+  el.coverFeed.hidden = mockups.length === 0 && feed.length === 0;
   el.coverMockups.replaceChildren();
   for (const mockup of mockups) {
     const link = document.createElement('a');
@@ -3418,6 +3421,28 @@ function renderCover() {
     label.textContent = mockup.label;
     link.append(image, label);
     el.coverMockups.append(link);
+  }
+  for (const [index, item] of feed.entries()) {
+    const figure = document.createElement('figure');
+    const frame = document.createElement('div');
+    frame.className = 'cover-parts-feed';
+    const background = document.createElement('img');
+    background.src = versionUrl(item.url, selectedVersion, token);
+    background.alt = `Discover ${index + 1} feed`;
+    background.loading = 'lazy';
+    background.width = item.width;
+    background.height = item.height;
+    const overlay = document.createElement('img');
+    overlay.className = 'cover-parts-tile';
+    overlay.src = el.coverImage.src;
+    overlay.alt = 'Cover in feed';
+    overlay.loading = 'lazy';
+    Object.assign(overlay.style, tilePercent(item));
+    const caption = document.createElement('figcaption');
+    caption.textContent = `Discover ${index + 1}`;
+    frame.append(background, overlay);
+    figure.append(frame, caption);
+    el.coverMockups.append(figure);
   }
 }
 

@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
 import * as timeline from '../../src/yap_studio/review/static/timeline.mjs';
+import {tilePercent} from '../../src/yap_studio/review/static/cover-parts.mjs';
 
 test('renderReview leaves cover mode when selecting the video version, and can return', () => {
   class Element {
@@ -602,4 +603,137 @@ test('pinned cover note returns with the same pin and ignores saved range', asyn
     start_frame: 0,
     pin: {x: 0.4, y: 0.3, frame: 0},
   });
+});
+
+test('renderCover shows library Discover strip with cover overlay when no mixer or mockups', () => {
+  const staticRoot = new URL('../../src/yap_studio/review/static/', import.meta.url);
+  const css = readFileSync(new URL('app.css', staticRoot), 'utf8');
+  class Element {
+    constructor(tag = 'div') {
+      this.tagName = tag.toUpperCase();
+      this.value = '';
+      this.textContent = '';
+      this.children = [];
+      this.style = {};
+      const classes = new Set();
+      this.classList = {
+        add: (name) => classes.add(name),
+        remove: (name) => classes.delete(name),
+        contains: (name) => classes.has(name),
+      };
+    }
+    setAttribute(name, value) { this[name] = value; }
+    removeAttribute(name) { delete this[name]; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = [...nodes]; }
+  }
+  const nodes = new Map();
+  const get = (id) => {
+    if (!nodes.has(id)) nodes.set(id, new Element());
+    return nodes.get(id);
+  };
+  let mixerMounts = 0;
+  const source = readFileSync(new URL('app.mjs', staticRoot), 'utf8')
+    .replace(/^import \{[\s\S]*?\} from '.\/timeline.mjs';/u, '')
+    .replace(/start\(\);\s*$/u, 'globalThis.page = {renderReview, setOffline};');
+  const context = vm.createContext({
+    ...timeline, tilePercent, URLSearchParams,
+    location: new URL('http://review.test/?t=cover-token&version=2'),
+    document: {getElementById: get, createElement: (tag) => new Element(tag), body: new Element('body')},
+    window: {addEventListener() {}}, setInterval() {},
+    mountCoverParts: () => {
+      mixerMounts += 1;
+      return {freeze() {}, dispose() {}};
+    },
+  });
+  vm.runInContext(source, context);
+  vm.runInContext(`
+    closeCaptionFix = clearPlayerDeadlines = beginPlayerLoad = showStatus = renderHeader =
+      renderPrevious = renderMarkers = renderComments = renderVersions = renderThreads =
+      renderSendBar = renderRemoved = renderTaste = renderVoiceFixes = renderFindings =
+      loadPendingNotes = schedulePoll = updateTimeline = renderPin = renderPlayerRecovery =
+      updateComposeSubmit = updateTasteControls = updateVoiceFixControls = updateAskControls =
+      renderDecision = () => {};
+    notesLocked = () => false;
+  `, context);
+
+  const feed = [
+    {url: 'api/cover-feed?i=0', tile: [103, 209, 203, 343], width: 306, height: 640},
+    {url: 'api/cover-feed?i=1', tile: [103, 209, 203, 343], width: 306, height: 640},
+    {url: 'api/cover-feed?i=2', tile: [103, 209, 203, 343], width: 306, height: 640},
+  ];
+  const flatLibraryCover = {
+    media: {name: 'option.png', sha256: 'cover-1', cfr: false},
+    series: {current: 2},
+    cover: {mockups: [], feed},
+  };
+  context.page.renderReview(flatLibraryCover);
+  assert.equal(get('cover-feed').hidden, false);
+  const items = get('cover-mockups').children;
+  assert.equal(items.length, 3);
+  for (const [index, figure] of items.entries()) {
+    assert.equal(figure.tagName, 'FIGURE');
+    const [frame, caption] = figure.children;
+    assert.equal(frame.tagName, 'DIV');
+    assert.equal(frame.className, 'cover-parts-feed');
+    const [background, overlay] = frame.children;
+    assert.equal(background.tagName, 'IMG');
+    assert.equal(background.src, `api/cover-feed?i=${index}&version=2&t=cover-token`);
+    assert.equal(background.alt, `Discover ${index + 1} feed`);
+    assert.equal(background.loading, 'lazy');
+    assert.equal(background.width, 306);
+    assert.equal(background.height, 640);
+    assert.equal(overlay.tagName, 'IMG');
+    assert.equal(overlay.className, 'cover-parts-tile');
+    assert.equal(overlay.src, 'media?version=2&t=cover-token');
+    assert.deepEqual(overlay.style, tilePercent(feed[index]));
+    assert.equal(caption.tagName, 'FIGCAPTION');
+    assert.equal(caption.textContent, `Discover ${index + 1}`);
+  }
+
+  // Own mockups win over library feed if both were ever present.
+  context.page.renderReview({
+    ...flatLibraryCover,
+    media: {name: 'option.png', sha256: 'cover-2', cfr: false},
+    cover: {mockups: [{label: 'Feed 1', url: 'api/cover-mockup?view=feed-1'}], feed},
+  });
+  assert.equal(get('cover-feed').hidden, false);
+  assert.equal(get('cover-mockups').children.length, 1);
+  assert.equal(get('cover-mockups').children[0].tagName, 'A');
+
+  // Mixer hides the flat "In your feed" strip.
+  context.page.renderReview({
+    ...flatLibraryCover,
+    media: {name: 'option.png', sha256: 'cover-3', cfr: false},
+    cover: {mockups: [], parts: {looks: [], words: [], feed}, feed},
+  });
+  assert.equal(mixerMounts, 1);
+  assert.equal(get('cover-feed').hidden, true);
+  assert.equal(get('cover-mockups').children.length, 0);
+
+  // Offline flat cover hides uncached library feed until reconnected.
+  context.page.setOffline(true);
+  context.page.renderReview({
+    ...flatLibraryCover,
+    media: {name: 'option.png', sha256: 'cover-4', cfr: false},
+  });
+  assert.equal(get('cover-feed').hidden, true);
+  assert.equal(get('cover-mockups').children.length, 0);
+  context.page.setOffline(false);
+  assert.equal(get('cover-feed').hidden, false);
+  assert.equal(get('cover-mockups').children.length, 3);
+
+  // Leaving cover mode clears the strip.
+  context.page.renderReview({
+    media: {name: 'edit.mp4', sha256: 'video', cfr: true, fps: '30/1'},
+    series: {current: 1},
+    cover: null,
+  });
+  assert.equal(get('cover-feed').hidden, true);
+  assert.equal(get('cover-mockups').children.length, 0);
+
+  // Mockup 96px thumbnail style is scoped to mockup links so it does not leak onto feed tiles.
+  assert.match(css, /\.cover-mockups\s+a\s+img\b/u);
+  assert.doesNotMatch(css, /\.cover-mockups\s+img\b/u);
+  assert.match(css, /\.cover-mockups\s+figure\s*\{[^}]*flex:\s*0\s+0\s+/u);
 });
