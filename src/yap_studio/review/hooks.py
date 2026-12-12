@@ -233,6 +233,8 @@ class _Watcher:
                     "media": "cover" if name and is_cover(name) else "video",
                     "fixes": sum(ref["kind"] == "fix" for ref in decision["comments"])
                     if kind == "notes" else None,
+                    **({"cover_choice": decision["cover_choice"]}
+                       if kind == "approved" and "cover_choice" in decision else {}),
                 })
         events.sort(key=lambda event: (event["at"], event["decision"] == "approved"))
         for event in events:

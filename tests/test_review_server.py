@@ -6,6 +6,7 @@ import http.client
 import io
 import json
 import os
+import re
 import socket
 import sys
 import threading
@@ -3665,3 +3666,162 @@ def test_series_review_includes_version_changes_with_linked_notes_and_none_for_f
     degraded = json.loads(body)["series"]["versions"]
     assert degraded[0]["changes"] == []
     assert degraded[1]["changes"] is None
+
+
+@pytest.fixture
+def parts_cover_server(cover_server, monkeypatch):
+    from test_covers_parts import fake_chrome, sidecar
+
+    sidecar(cover_server.media.path)
+    monkeypatch.setenv("YAP_STUDIO_CHROME", str(fake_chrome(cover_server.media.path.parent)))
+    return cover_server
+
+
+def test_review_parts_and_feed(parts_cover_server):
+    server = parts_cover_server
+    status, _, payload = _in_process_request(server, "GET", "/api/review")
+    assert status == 200
+    parts = json.loads(payload)["cover"]["parts"]
+    assert parts["selected"] == {"look": "a", "words": "w2"}
+    assert parts["chosen"] is None
+    assert parts["looks"][0] == {"id": "a", "label": "Bold boxes", "words": "w2"}
+    assert parts["words"][0] == {"id": "w1", "lines": ["First headline"]}
+    assert parts["feed"] == [{"url": "api/cover-feed?i=0", "tile": [40, 90, 240, 490],
+                              "width": 400, "height": 600}]
+    status, headers, image = _in_process_request(server, "GET", "/" + parts["feed"][0]["url"])
+    assert status == 200
+    assert headers["Content-Type"] == "image/png"
+    assert image == (server.media.path.parent / "feed.png").read_bytes()
+    for index in ("1", "-1", "bad", "", "0&i=0"):
+        assert _in_process_request(server, "GET", f"/api/cover-feed?i={index}")[0] == 404
+    for route in ("/api/cover-feed?i=0", "/api/cover-compose?look=a&words=w1"):
+        assert _in_process_request(server, "GET", route, token="wrong")[0] == 403
+        assert _in_process_request(server, "POST", route, {})[0] == 405
+
+
+def test_parts_invalid_warns_once_and_missing_unchanged(parts_cover_server, capsys):
+    server = parts_cover_server
+    target = server.media.path.with_suffix(".parts.json")
+    target.write_text('{"schema": "invalid"}')
+    for _ in range(2):
+        status, _, payload = _in_process_request(server, "GET", "/api/review")
+        assert status == 200
+        assert "parts" not in json.loads(payload)["cover"]
+    assert capsys.readouterr().err.count("Cover parts ignored:") == 1
+    for route in ("/api/cover-compose?look=a&words=w1", "/api/cover-feed?i=0"):
+        assert _in_process_request(server, "GET", route)[0] == 404
+    target.unlink()
+    assert "parts" not in json.loads(_in_process_request(server, "GET", "/api/review")[2])["cover"]
+    assert _in_process_request(server, "GET", "/api/cover-compose?look=a&words=w1")[0] == 404
+    assert _in_process_request(server, "POST", "/api/approve", {})[0] == 200
+    assert "cover_choice" not in server.store.decision(server.sha256)["approved"]
+
+
+def test_compose_success_cache_and_custom_lines(parts_cover_server):
+    from urllib.parse import urlencode
+
+    from yap_studio.covers.parts import png_size
+
+    server = parts_cover_server
+    for choice in ({"look": "b", "words": "w1"},
+                   {"look": "a", "lines": json.dumps(["Typed", "headline"])}):
+        route = "/api/cover-compose?" + urlencode(choice)
+        status, headers, image = _in_process_request(server, "GET", route)
+        assert status == 200
+        assert headers["Content-Type"] == "image/png"
+        assert headers["Cache-Control"] == "private, max-age=3600"
+        cached = list((server.store.root / "cover-parts").glob("*.png"))
+        assert all(png_size(path) == (1080, 1920) for path in cached)
+        assert image == cached[-1].read_bytes()
+        assert _in_process_request(server, "GET", route)[2] == image
+
+
+@pytest.mark.parametrize("query", [
+    "look=absent&words=w1", "look=a&words=absent", "look=a", "look=a&lines=bad",
+    "look=a&lines=null", "look=a&lines=[]", "look=a&lines=%5B1%5D",
+    "look=a&words=w1&lines=[]", "look=a&look=b&words=w1", "look=a&words=w1&extra=1",
+])
+def test_compose_invalid_choice(parts_cover_server, query):
+    status, _, payload = _in_process_request(
+        parts_cover_server, "GET", "/api/cover-compose?" + query)
+    assert status == 400
+    assert json.loads(payload)["error"]["message"]
+
+
+def test_compose_unavailable_and_failed_approval(parts_cover_server, monkeypatch):
+    from yap_studio.covers import parts
+
+    server = parts_cover_server
+    monkeypatch.setenv("YAP_STUDIO_CHROME", str(server.media.path.parent / "missing-chrome"))
+    original = Path.is_file
+    monkeypatch.setattr(
+        Path, "is_file", lambda p: False if str(p).startswith("/Applications/") else original(p))
+    monkeypatch.setattr(parts.shutil, "which", lambda _: None)
+    for method, route, body in (
+        ("GET", "/api/cover-compose?look=a&words=w1", None),
+        ("POST", "/api/approve", {"cover_choice": {"look": "a", "words": "w1"}}),
+    ):
+        status, _, payload = _in_process_request(server, method, route, body)
+        assert status == 503
+        assert "Mix and match needs Chrome or Chromium; set YAP_STUDIO_CHROME" in json.loads(
+            payload)["error"]["message"]
+    assert server.store.decision(server.sha256)["approved"] is None
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_approve_parts_writes_exact_picks(parts_cover_server, custom):
+    from yap_studio.covers.parts import png_size
+    from yap_studio.review.store import ReviewStore
+
+    server = parts_cover_server
+    choice = {"look": "b", **({"lines": ["Typed", "headline"]} if custom else {"words": "w2"})}
+    status, _, payload = _in_process_request(
+        server, "POST", "/api/approve", {"cover_choice": choice})
+    assert status == 200, payload
+    record = json.loads(payload)["decision"]["approved"]["cover_choice"]
+    assert record["look"] == "b"
+    assert record["look_label"] == "Plain"
+    assert record["words"] == (None if custom else "w2")
+    assert record["lines"] == (["Typed", "headline"] if custom else ["Another", "headline"])
+    png, square = Path(record["png"]), Path(record["square"])
+    assert png.is_absolute() and square.is_absolute()
+    assert png.parent == server.media.path.with_suffix(".picks")
+    assert re.fullmatch(r"b--[0-9a-f]{16}\.png", png.name)
+    assert square.stem == png.stem + "-square"
+    assert png_size(png) == (1080, 1920)
+    assert png_size(square) == (1080, 1080)
+    saved = ReviewStore(server.store.root).decision(server.sha256)["approved"]
+    assert saved["cover_choice"] == record
+    review = json.loads(_in_process_request(server, "GET", "/api/review")[2])
+    assert review["cover"]["parts"]["chosen"] == record
+    assert _in_process_request(server, "POST", "/api/approve", {})[0] == 200
+    assert "cover_choice" not in server.store.decision(server.sha256)["approved"]
+
+
+@pytest.mark.parametrize("body", [
+    {"cover_choice": None}, {"cover_choice": {"look": "a", "words": "bad"}},
+    {"cover_choice": {"look": "missing", "words": "w1"}},
+    {"cover_choice": {"look": "a", "lines": ["x" * 81]}},
+    {"cover_choice": {"look": "a", "lines": ["has\ncontrol"]}},
+    {"cover_choice": {"look": "a", "lines": []}},
+    {"cover_choice": {"look": "a", "words": "w1", "lines": ["x"]}},
+    {"cover_choice": {"look": "a", "words": "w1"}, "other": 1}, {"other": 1},
+])
+def test_approve_parts_invalid(parts_cover_server, body):
+    status, _, payload = _in_process_request(parts_cover_server, "POST", "/api/approve", body)
+    assert status == 400, payload
+    assert parts_cover_server.store.decision(parts_cover_server.sha256)["approved"] is None
+
+
+def test_parts_routes_on_multi_review(parts_cover_server):
+    server = parts_cover_server
+    video = server.videos[0]
+    server.videos = (video, replace(video, sha256="b" * 64, token="second-token"))
+    status, _, payload = _in_process_request(
+        server, "GET", "/v/2/api/review", token="second-token")
+    assert status == 200
+    assert json.loads(payload)["cover"]["parts"]["feed"][0]["url"] == "api/cover-feed?i=0"
+    assert _in_process_request(
+        server, "GET", "/v/2/api/cover-feed?i=0", token="second-token")[0] == 200
+    assert _in_process_request(server, "GET", "/v/2/api/cover-compose?look=b&words=w1",
+                               token="second-token")[0] == 200

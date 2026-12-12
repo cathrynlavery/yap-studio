@@ -36,7 +36,7 @@ def cover_rules(taste=None, proposals=None) -> dict:
 
 
 def decision_proposals(
-    *, media_path, media_sha256, decision, comments, video=None,
+    *, media_path, media_sha256, decision, comments, video=None, cover_choice=None,
 ) -> list[dict]:
     """Build taste bodies from cover decisions, retaining the creator's words."""
     if decision not in ("approved", "scrapped", "notes"):
@@ -56,6 +56,22 @@ def decision_proposals(
         }
         if video_name:
             video_suffix = f" for {video_name}"
+    if decision == "approved" and cover_choice is not None:
+        source = {"type": "decision", "media_sha256": media_sha256, "media_name": path.name,
+                  "decision": decision, **video_source}
+        label, look_id = cover_choice["look_label"], cover_choice["look"]
+        lines = cover_choice["lines"]
+        words = " / ".join(lines)
+        sentences = (
+            f"Approved cover look: {label} ({look_id}) on {name}. "
+            "Use this visual style as a reference.",
+            f'Approved cover words: "{words}" on {name}. Use this wording as a reference.',
+        )
+        return [{**body, "sentence": sentence[:280].rstrip(), "sources": [{
+            **source, "cover_part": part,
+            **({"look_id": look_id} if part == "look" else {"lines": list(lines)}),
+        }], "context": (f"Approved in review. File: {path}" + video_suffix)[:500]}
+            for part, sentence in zip(("look", "words"), sentences, strict=True)]
     if decision != "notes":
         sentence = (f"Approved cover: {name} ({media_sha256[:12]}). "
                     "Use it as a reference for new covers."
@@ -81,13 +97,14 @@ def decision_proposals(
 
 
 def record_cover_decision(
-    *, media_path, media_sha256, decision, comments=(), video=None,
+    *, media_path, media_sha256, decision, comments=(), video=None, cover_choice=None,
 ) -> list[dict]:
     """Queue cover taste proposals without approving any rule."""
     if not is_cover(media_path):
         return []
     bodies = decision_proposals(media_path=media_path, media_sha256=media_sha256,
-                                decision=decision, comments=comments, video=video)
+                                decision=decision, comments=comments, video=video,
+                                cover_choice=cover_choice)
     if not bodies:
         return []
     return [{"id": item.id, "status": item.status} for item in store.add_proposals({
