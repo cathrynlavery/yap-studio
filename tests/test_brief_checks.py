@@ -319,7 +319,19 @@ def test_platform_none_runs_presets_for_brief_platforms_and_returns_findings() -
         "unknown": [],
     }
     assert {item.check for item in findings} == {"platform.shape", "platform.fps"}
+    assert all(item.severity != "fail" for item in findings)
     assert section["missing"] == ["platform"]
+
+
+def test_platform_none_downgrades_preset_fail_to_warn() -> None:
+    brief = Brief(revision=1, approved_at=None, platforms=("YouTube Shorts",))
+    info = _info(width=1920, height=1080, duration_s=30.0)
+    findings, section = check_brief(brief, None, duration_s=30.0, info=info, platform="none")
+    shape_findings = [item for item in findings if item.check == "platform.shape"]
+    assert len(shape_findings) == 1
+    assert shape_findings[0].severity == "warn"
+    assert all(item.severity != "fail" for item in findings)
+    assert section["checks"]["brief.platform"]["met"] is False
 
 
 def test_platform_given_in_brief_decides_met_without_duplicating_findings() -> None:

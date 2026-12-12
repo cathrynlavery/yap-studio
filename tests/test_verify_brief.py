@@ -73,6 +73,16 @@ def short_vertical_render(tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
 
 
+@pytest.fixture(scope="module")
+def short_horizontal_render(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Create a fast 4 s horizontal synthetic render that fails YouTube Shorts shape."""
+    return synth.calib_source(
+        tmp_path_factory.mktemp("verify-brief-horizontal") / "horizontal.mp4",
+        seconds=4,
+        size="320x180",
+    )
+
+
 def test_verify_runs_brief_checks_reports_missing_must_say_and_roundtrips(
     short_vertical_render: Path, tmp_path: Path
 ) -> None:
@@ -212,6 +222,33 @@ def test_verify_explicit_platform_does_not_duplicate_platform_findings(
     assert len(info_findings) == 1
     assert info_findings[0]["severity"] == "info"
     assert "YouTube Shorts" in info_findings[0]["message"]
+
+
+def test_verify_brief_platform_mismatch_warns_without_platform_and_fails_with_explicit_platform(
+    short_horizontal_render: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "project"
+    cut_media = _make_project(root, short_horizontal_render, words=[])
+    update_brief(
+        root,
+        {
+            "platforms": ["YouTube Shorts"],
+            "length_s": 5,
+        },
+    )
+
+    unpinned = verify(str(cut_media), asr="none", loudness="note")
+    assert unpinned["status"] != "fail"
+    shape_findings = [row for row in unpinned["findings"] if row["check"] == "platform.shape"]
+    assert len(shape_findings) == 1
+    assert shape_findings[0]["severity"] == "warn"
+    assert unpinned["brief"]["checks"]["brief.platform"]["met"] is False
+
+    explicit = verify(str(cut_media), asr="none", loudness="note", platform="shorts")
+    assert explicit["status"] == "fail"
+    explicit_shape = [row for row in explicit["findings"] if row["check"] == "platform.shape"]
+    assert len(explicit_shape) == 1
+    assert explicit_shape[0]["severity"] == "fail"
 
 
 def test_verify_render_outside_project_skips_brief_silently(synth_media) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import json
 import math
@@ -191,6 +192,13 @@ def _check_platform(
         plat_findings: list[Finding] = []
         for pid in known:
             plat_findings.extend(check_platform(info, presets[pid], name=pid))
+        # Brief-selected presets are advice; an explicit --platform is the gate.
+        plat_findings = [
+            dataclasses.replace(finding, severity="warn")
+            if finding.severity == "fail"
+            else finding
+            for finding in plat_findings
+        ]
         met = not any(item.severity in {"warn", "fail"} for item in plat_findings)
         return plat_findings, {
             "ran": True,
