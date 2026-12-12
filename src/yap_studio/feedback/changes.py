@@ -945,6 +945,18 @@ def _change_words(change: dict) -> list[tuple[str, str | None]]:
     return pairs
 
 
+_ChangeKey = tuple[object, object, object, frozenset[tuple[str, str | None]]]
+
+
+def _change_key(change: dict) -> _ChangeKey:
+    return (
+        change.get("kind"),
+        change.get("element"),
+        change.get("section"),
+        frozenset(_change_words(change)),
+    )
+
+
 def _change_matches_note(change: dict, note: _CandidateNote) -> bool:
     kind = change.get("kind")
     if kind in _UNLINKED_KINDS:
@@ -969,10 +981,49 @@ def _change_matches_note(change: dict, note: _CandidateNote) -> bool:
     return False
 
 
-def _link_changes(raw_changes: list[dict], notes: list[_CandidateNote]) -> list[dict]:
+def _link_changes(
+    raw_changes: list[dict],
+    notes: list[_CandidateNote],
+    *,
+    from_manifest: VersionManifest | None = None,
+    to_manifest: VersionManifest | None = None,
+    by_id: dict[str, VersionManifest] | None = None,
+) -> list[dict]:
+    allowed_by_version: dict[str, frozenset[_ChangeKey]] = {}
+
+    def note_allows_change(note: _CandidateNote, change: dict) -> bool:
+        if (
+            from_manifest is None
+            or to_manifest is None
+            or by_id is None
+            or from_manifest.id == to_manifest.parent
+            or note.version is None
+        ):
+            return True
+        note_manifest = by_id.get(note.version)
+        if note_manifest is None or note_manifest.number <= from_manifest.number:
+            return True
+        allowed = allowed_by_version.get(note.version)
+        if allowed is None:
+            if note_manifest.number >= to_manifest.number:
+                allowed = frozenset()
+            else:
+                since_note = (
+                    to_manifest.changes
+                    if note_manifest.id == to_manifest.parent and to_manifest.changes is not None
+                    else diff_versions(note_manifest, to_manifest)
+                )
+                allowed = frozenset(_change_key(item) for item in since_note)
+            allowed_by_version[note.version] = allowed
+        return _change_key(change) in allowed
+
     linked: list[dict] = []
     for change in raw_changes:
-        matched = [note.to_ref() for note in notes if _change_matches_note(change, note)]
+        matched = [
+            note.to_ref()
+            for note in notes
+            if _change_matches_note(change, note) and note_allows_change(note, change)
+        ]
         linked.append({**copy.deepcopy(change), "notes": matched})
     return linked
 
@@ -1048,7 +1099,13 @@ def version_changes(
         "project": to_manifest.project,
         "from": from_manifest.id,
         "to": to_manifest.id,
-        "changes": _link_changes(raw_changes, notes),
+        "changes": _link_changes(
+            raw_changes,
+            notes,
+            from_manifest=from_manifest,
+            to_manifest=to_manifest,
+            by_id=by_id,
+        ),
     }
 
 

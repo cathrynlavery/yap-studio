@@ -957,3 +957,122 @@ def test_restore_range_prefix_and_render_and_taste_linking(
     assert [n["id"] for n in by_kind["taste"]] == ["c2"]
     # Keep comment c3 overlaps t1:0 in s1, but keep comments never link; c1 matches via segment s1.
     assert [n["id"] for n in by_kind["cut"]] == ["c1"]
+
+
+def test_range_does_not_link_later_note_to_earlier_version_change(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    root = feedback_project
+    _json(root / "edit.json", {
+        "schema": "yap-studio/edit@1",
+        "words_sha256": {},
+        "segments": [
+            {"id": "s1", "take": "t1", "from": {"time": 0}, "to": {"time": 1}},
+            {"id": "s2", "take": "t1", "from": {"time": 1}, "to": {"time": 3}},
+            {"id": "s3", "take": "t1", "from": {"time": 3}, "to": {"time": 4}},
+        ],
+        "end_hold_s": 0,
+    })
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "So", 0.1, 0.2),
+        CutWord("t1:1", "s1", "this", 0.2, 0.3),
+        CutWord("t1:2", "s1", "is", 0.3, 0.4),
+        CutWord("t1:3", "s1", "my", 0.4, 0.5),
+        CutWord("t1:4", "s1", "old", 0.5, 0.6),
+        CutWord("t1:5", "s1", "intro", 0.6, 0.7),
+        CutWord("t1:6", "s2", "um", 0.8, 0.9),
+        CutWord("t1:7", "s2", "I", 1.0, 1.1),
+        CutWord("t1:8", "s2", "built", 1.1, 1.3),
+        CutWord("t1:9", "s2", "a", 1.3, 1.4),
+        CutWord("t1:10", "s2", "cold", 1.4, 1.6),
+        CutWord("t1:11", "s2", "plunge", 1.6, 1.8),
+        CutWord("t1:12", "s3", "Here", 2.0, 2.2),
+        CutWord("t1:13", "s3", "is", 2.2, 2.4),
+        CutWord("t1:14", "s3", "the", 2.4, 2.6),
+        CutWord("t1:15", "s3", "hook", 2.6, 2.8),
+    ))
+    _cut(root, words=v1_words, label="v1 render", segments=("s1", "s2"))
+    save_version(root, now=lambda: NOW)
+
+    # v2 cuts the intro, moves "Here is the hook" to the start, and removes "um".
+    _json(root / "removals.json", {
+        "schema": "yap-studio/removals@1",
+        "removals": [{
+            "id": "r1",
+            "take": "t1",
+            "start": 0.8,
+            "end": 0.9,
+            "kind": "filler",
+            "words": ["t1:6"],
+            "status": "applied",
+        }],
+    })
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:12", "s3", "Here", 0.1, 0.3),
+        CutWord("t1:13", "s3", "is", 0.3, 0.5),
+        CutWord("t1:14", "s3", "the", 0.5, 0.7),
+        CutWord("t1:15", "s3", "hook", 0.7, 0.9),
+        CutWord("t1:7", "s2", "I", 1.1, 1.2),
+        CutWord("t1:8", "s2", "built", 1.2, 1.4),
+        CutWord("t1:9", "s2", "a", 1.4, 1.5),
+        CutWord("t1:10", "s2", "cold", 1.5, 1.7),
+        CutWord("t1:11", "s2", "plunge", 1.7, 1.9),
+    ))
+    _cut(root, words=v2_words, label="v2 render", segments=("s3", "s2"))
+    v2 = save_version(root, now=lambda: NOW + timedelta(minutes=5))
+
+    # Leave a v2 note on the hook words ("Here is the hook" at 0.1s..0.9s = frames 3..27).
+    store = ReviewStore(tmp_path / "data", now=lambda: NOW + timedelta(minutes=6))
+    video = version_video([str(root)], store, lambda _: [])
+    comment = store.add_comment(v2.media["sha256"], video.media.facts(v2.media["sha256"]), {
+        "kind": "fix",
+        "target": "element",
+        "text": "Put a title on the hook",
+        "start_frame": 3,
+        "end_frame": 27,
+    })
+    round_ = store.start_round(video.series.id, 2, [comment])
+    send_round(store, video.series, video.series.versions[1], round_.id,
+               now=NOW + timedelta(minutes=6))
+
+    # v3 adds a title anchored on the hook words.
+    _json(root / "timeline" / "agent.json", {
+        "schema": "yap-studio/timeline@1",
+        "elements": [{
+            "id": "title1",
+            "kind": "title",
+            "start": {"word": "t1:12", "segment": "s3"},
+            "lines": ["Cold plunge"],
+        }],
+    })
+    _cut(root, words=v2_words, label="v3 render", segments=("s3", "s2"))
+    v3 = save_version(root, now=lambda: NOW + timedelta(minutes=10))
+
+    expected_note = [{"version": "v2", "id": "c1", "text": "Put a title on the hook"}]
+
+    # Range v1 -> v3: v2 note links ONLY to the v3 title, NOT to the v2 move.
+    ranged = version_changes(root, to_version="v3", from_version="v1", store=store)
+    by_text = {item["text"]: item for item in ranged["changes"]}
+    assert by_text['Cut "So this is my old intro"']["notes"] == []
+    assert by_text['Moved "Here is the hook" to the start']["notes"] == []
+    assert by_text['Removed 1 filler: "um"']["notes"] == []
+    assert by_text['Added title "Cold plunge"']["notes"] == expected_note
+
+    # Adjacent v2 -> v3: still links the v2 note to the title.
+    adjacent = version_changes(root, to_version="v3", store=store)
+    assert adjacent["from"] == "v2" and adjacent["to"] == "v3"
+    assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
+        ('Added title "Cold plunge"', expected_note),
+    ]
+
+    # Stripping stored changes from v3 exercises the diff_versions(v2, v3) fallback too.
+    manifest_path = v3.path / "manifest.json"
+    legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del legacy["changes"]
+    _json(manifest_path, legacy)
+    assert version_changes(root, to_version="v3", from_version="v1", store=store) == ranged
+    assert version_changes(root, to_version="v3", store=store) == adjacent
