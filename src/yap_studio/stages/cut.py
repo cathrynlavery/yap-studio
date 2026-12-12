@@ -1414,6 +1414,17 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                 ]
                 staged_spans = work / "spans.json"
                 staged_words = work / "cut-words.json"
+                staged_brief = work / "brief.json"
+                brief_warning: str | None = None
+                try:
+                    brief = load_brief(root)
+                except ProjectFileError:
+                    brief = None
+                    brief_warning = "plans/brief.json is not valid, so this cut records no brief"
+                if brief is not None:
+                    _write_json(staged_brief, brief.to_dict())
+                else:
+                    staged_brief.write_text(json.dumps(None) + "\n", encoding="utf-8")
                 spans = _spans(plan, root / "cut", voice_fixes)
                 if voice_patches:
                     from yap_studio.voice.splice import write_wav
@@ -1436,6 +1447,7 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                     ("voice.wav", voice_path),
                     ("spans.json", staged_spans),
                     ("cut-words.json", staged_words),
+                    ("brief.json", staged_brief),
                 ):
                     run.replace_output(root / "cut" / name, staged)
                 run.progress("verifying cut", 0.9)
@@ -1463,16 +1475,6 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                 staged_report = work / "verify.json"
                 _write_json(staged_report, _portable_report(report, root))
                 run.replace_output(root / "cut/verify.json", staged_report)
-                brief_warning: str | None = None
-                try:
-                    brief = load_brief(root)
-                except ProjectFileError:
-                    brief = None
-                    brief_warning = "plans/brief.json is not valid, so this cut records no brief"
-                if brief is not None:
-                    staged_brief = work / "brief.json"
-                    _write_json(staged_brief, brief.to_dict())
-                    run.replace_output(root / "cut/brief.json", staged_brief)
                 verified = str(report["status"]).lower() != "fail" and all(
                     assertion["pass"] for assertion in assertions
                 )

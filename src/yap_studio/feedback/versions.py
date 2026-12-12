@@ -659,13 +659,14 @@ def save_version(
             if (root / "cut" / "verify.json").is_file():
                 snapshots["verify"] = snapshot(root / "cut" / "verify.json", "verify.json")
             if "cut/brief.json" in verified:
-                snapshots["brief"] = snapshot(root / "cut" / "brief.json", "brief.json")
                 try:
-                    parse_document(
-                        "brief",
-                        cast(dict, _read_json(temporary / "brief.json")),
-                        filename="cut/brief.json",
-                    )
+                    brief_data = _read_json(root / "cut" / "brief.json")
+                    if brief_data is not None:
+                        parse_document(
+                            "brief",
+                            cast(dict, brief_data),
+                            filename="cut/brief.json",
+                        )
                 except YapError as exc:
                     detail = (
                         f"cut/brief.json: {exc.reason}"
@@ -676,6 +677,8 @@ def save_version(
                         f"Cannot save brief snapshot: {detail}.",
                         suggested_action="Run yap-studio cut again, then save the version.",
                     ) from exc
+                if brief_data is not None:
+                    snapshots["brief"] = snapshot(root / "cut" / "brief.json", "brief.json")
             layout_path = source.with_suffix(".layout.json")
             if not is_cut and layout_path.is_file():
                 layout = _read_json(layout_path)

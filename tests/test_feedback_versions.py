@@ -1110,6 +1110,15 @@ def test_save_without_brief_omits_snapshot_key(project: Path) -> None:
     assert version_brief(load_version(project, "v1")) is None
 
 
+def test_save_null_cut_brief_omits_snapshot_key(project: Path) -> None:
+    _record_cut_brief(project, json.dumps(None) + "\n")
+    manifest = save_version(project, now=lambda: NOW)
+    assert "brief" not in manifest.snapshots
+    assert not (manifest.path / "brief.json").exists()
+    assert version_brief(manifest) is None
+    assert version_brief(load_version(project, "v1")) is None
+
+
 def test_save_uses_cut_brief_not_later_live_edit(project: Path) -> None:
     update_brief(project, {"point": "Ship small changes", "hook": "Hook v1"})
     _record_cut_brief(project)
