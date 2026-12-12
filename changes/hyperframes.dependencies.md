@@ -1,1 +1,1 @@
-- Pin the renderer to HyperFrames 0.10.34.
+- Pin the renderer to HyperFrames 0.10.38.
