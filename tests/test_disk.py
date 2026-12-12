@@ -260,6 +260,19 @@ def test_clean_refuses_busy_project(
     assert err["code"] == "project_busy"
 
 
+def test_clean_refuses_active_pilot_render(reel: Path) -> None:
+    _add_scratch(reel)
+    write_json(reel / "pilot/progress.json", {"pid": os.getpid()})
+
+    with pytest.raises(YapError) as exc_info:
+        disk([str(reel)], clean=True, yes=True)
+    assert exc_info.value.code == "project_busy"
+    assert exc_info.value.error_type == "project_conflict"
+    assert "pilot" in exc_info.value.message
+    assert (reel / "pilot/x.mp4").is_file()
+    assert (reel / "pilot/progress.json").is_file()
+
+
 def test_caches_only_and_validation_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

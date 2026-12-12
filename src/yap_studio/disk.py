@@ -18,7 +18,6 @@ from yap_studio.feedback import release
 from yap_studio.project.lock import pid_alive, project_lock, timestamp, write_json_cas
 from yap_studio.project.model import load_project, parse_document
 from yap_studio.project.receipts import IdentityCache, read_receipt
-from yap_studio.project.status import STAGES
 from yap_studio.review.store import data_dir
 from yap_studio.stages import run_detach
 
@@ -98,15 +97,25 @@ def _measure_caches() -> list[dict[str, Any]]:
 
 def _check_busy(root: Path) -> None:
     """Refuse cleaning while any stage or background run is live."""
-    for spec in STAGES:
-        progress = background.read_record(root / spec.folder / "progress.json")
+    try:
+        with os.scandir(root) as it:
+            entries = sorted(it, key=lambda item: item.name)
+    except OSError:
+        entries = []
+    for entry in entries:
+        if not entry.is_dir(follow_symlinks=False):
+            continue
+        progress_path = Path(entry.path) / "progress.json"
+        if progress_path.is_symlink():
+            continue
+        progress = background.read_record(progress_path)
         if progress and pid_alive(progress.get("pid")):
             raise YapError(
-                f"{spec.name} is running (pid {progress['pid']}); "
+                f"{entry.name} is running (pid {progress['pid']}); "
                 "wait for it to finish before cleaning.",
                 error_type="project_conflict",
                 code="project_busy",
-                suggested_action=f"Wait for {spec.name} to finish or stop it, then retry.",
+                suggested_action=f"Wait for {entry.name} to finish or stop it, then retry.",
             )
     state = background.read_record(run_detach.state_path(root))
     if run_detach.live(state, allow_unchecked=True):
