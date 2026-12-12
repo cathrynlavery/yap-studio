@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
+from yap_studio.disk import disk
 from yap_studio.errors import ValidationError
 from yap_studio.verify import verify
 
@@ -187,6 +188,7 @@ def parse_args_block(docstring: str | None) -> dict[str, str]:
 
 
 _VERIFY_DOC = inspect.getdoc(verify) or ""
+_DISK_DOC = inspect.getdoc(disk) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -196,7 +198,16 @@ REGISTRY: dict[str, Op] = {
             "Reads the video, edit list and sources. Writes only the report and artifacts paths "
             "when given."
         ),
-    )
+    ),
+    "disk": Op(
+        "disk",
+        disk,
+        summary=_DISK_DOC.splitlines()[0],
+        side_effects=(
+            "Reads project folders and the shared cache. Removes rebuildable outputs only "
+            "with clean and yes."
+        ),
+    ),
 }
 
 # Validate registered signatures at import time so unsupported future parameters fail loudly.

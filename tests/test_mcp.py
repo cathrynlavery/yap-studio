@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
+from yap_studio.disk import disk
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
 from yap_studio.verify import verify
@@ -91,7 +92,7 @@ async def _call_tool(arguments: dict):
 
 def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     listed = asyncio.run(_list_tools())
-    assert [tool.name for tool in listed.tools] == ["verify"]
+    assert [tool.name for tool in listed.tools] == ["verify", "disk"]
     mcp_names = set(listed.tools[0].inputSchema["properties"])
     registry_names = {param.name for param in REGISTRY["verify"].params()}
     signature_names = set(inspect.signature(verify).parameters) - REGISTRY["verify"].excluded_params
@@ -101,6 +102,12 @@ def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     assert loudness["enum"] == ["check", "note"]
     assert loudness["default"] == "check"
     assert "intermediate render" in loudness["description"]
+    disk_mcp_names = set(listed.tools[1].inputSchema["properties"])
+    disk_registry_names = {param.name for param in REGISTRY["disk"].params()}
+    disk_signature_names = (
+        set(inspect.signature(disk).parameters) - REGISTRY["disk"].excluded_params
+    )
+    assert disk_mcp_names == disk_registry_names == disk_signature_names
 
 
 @pytest.mark.parametrize("loudness", ["check", "note"])
@@ -278,7 +285,8 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
         send(tools_request)
         tools_reply = read_until_reply(2)
         assert [tool["name"] for tool in tools_reply["result"]["tools"]] == [
-            "verify"
+            "verify",
+            "disk",
         ]
 
         process.stdin.close()

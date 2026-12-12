@@ -8,6 +8,7 @@ import inspect
 import pytest
 
 from yap_studio.cli import _parser
+from yap_studio.disk import disk
 from yap_studio.errors import ValidationError
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
@@ -99,6 +100,28 @@ def test_call_rejects_unknown_argument() -> None:
         REGISTRY["verify"].call({"media": "video.mp4", "surprise": True})
 
 
+def test_disk_registry_schema_matches_signature() -> None:
+    op = REGISTRY["disk"]
+    expected = {
+        "projects": {"anyOf": [{"type": "array", "items": {"type": "string"}},
+                               {"type": "null"}], "default": None},
+        "clean": {"type": "boolean", "default": False},
+        "yes": {"type": "boolean", "default": False},
+    }
+    assert op.fn is disk
+    assert list(inspect.signature(disk).parameters) == list(expected)
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == []
+    assert schema["additionalProperties"] is False
+    assert list(schema["properties"]) == list(expected)
+    assert {
+        name: {key: value for key, value in property_schema.items() if key != "description"}
+        for name, property_schema in schema["properties"].items()
+    } == expected
+    assert all(param.description for param in op.params())
+
+
 def test_cli_covers_every_registry_parameter() -> None:
     parser = _parser()
     subparsers = next(
@@ -116,3 +139,12 @@ def test_cli_covers_every_registry_parameter() -> None:
             assert actions[param.name].option_strings == []
         else:
             assert f"--{param.name.replace('_', '-')}" in actions[param.name].option_strings
+
+    disk_parser = subparsers.choices["disk"]
+    disk_actions = {action.dest: action for action in disk_parser._actions}
+    for param in REGISTRY["disk"].params():
+        assert param.name in disk_actions
+        if param.name == "projects":
+            assert disk_actions[param.name].option_strings == []
+        else:
+            assert f"--{param.name.replace('_', '-')}" in disk_actions[param.name].option_strings

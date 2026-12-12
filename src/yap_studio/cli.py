@@ -2152,6 +2152,9 @@ def _parser() -> argparse.ArgumentParser:
     from yap_studio.shorts_command import add_parser as add_shorts_parser
 
     add_shorts_parser(subparsers)
+    from yap_studio.disk_command import add_parser as add_disk_parser
+
+    add_disk_parser(subparsers)
     release_notice.add_parser(subparsers)
     from yap_studio.covers.options import add_parser as add_auto_covers_parser
 
