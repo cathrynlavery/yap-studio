@@ -1779,14 +1779,14 @@ def test_brief_refresh_does_not_overwrite_newer_refresh(
     assert saved["brief_inputs"] == expected_live_hashes
 
 
-def test_brief_refresh_skips_quietly_when_race_repeats(
+def test_brief_refresh_skips_when_cut_publishes_mid_check(
     project: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Repeated concurrent brief edits skip receipt writes quietly after one retry."""
+    """A cut publishing mid-check must skip the receipt write without retrying on newer words."""
     update_brief(
         project,
         {
-            "point": "Show repeated race skips quietly",
+            "point": "Show cut publishing mid-check skips quietly",
             "audience": "Solo creators",
             "hook": "First words",
             "ask": "First words",
@@ -1815,19 +1815,83 @@ def test_brief_refresh_skips_quietly_when_race_repeats(
     original_brief_report = stage.brief_report
     calls = 0
 
-    def bumping_brief_report(*args: Any, **kwargs: Any) -> Any:
+    def cut_publishes_mid_check(*args: Any, **kwargs: Any) -> Any:
         nonlocal calls
         calls += 1
         result = original_brief_report(*args, **kwargs)
-        update_brief(project, {"must_say": ["First words", f"Revision bump {calls}"]})
-        approve_brief(project)
+        if calls == 1:
+            live_words = json.loads((project / "cut/cut-words.json").read_bytes())
+            for word, replacement in zip(live_words["words"], ("Other", "talk"), strict=True):
+                word["text"] = replacement
+            write_json(project / "cut/cut-words.json", live_words)
         return result
 
-    monkeypatch.setattr(stage, "brief_report", bumping_brief_report)
+    monkeypatch.setattr(stage, "brief_report", cut_publishes_mid_check)
 
     second = stage.assemble(project)
     assert second["noop"] is True
-    assert 1 <= calls <= 2
+    assert calls == 1
+    assert receipt_path.read_bytes() == before
+
+
+def test_brief_refresh_skips_when_final_words_are_stale(
+    project: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Changed cut words mean the final is stale, so brief refresh must not run at all."""
+    update_brief(
+        project,
+        {
+            "point": "Show stale final words skip brief refresh",
+            "audience": "Solo creators",
+            "hook": "First words",
+            "ask": "First words",
+            "platforms": ["YouTube Shorts"],
+            "length_s": 4,
+            "must_say": ["First words"],
+        },
+    )
+    approve_brief(project)
+
+    first = stage.assemble(project)
+    assert first["noop"] is False
+
+    live_words = json.loads((project / "cut/cut-words.json").read_bytes())
+    for word, replacement in zip(live_words["words"], ("Other", "talk"), strict=True):
+        word["text"] = replacement
+    staged_words = project / "staged-stale-words.json"
+    write_json(staged_words, live_words)
+    cut_receipt = read_receipt(project / "cut")
+    assert cut_receipt is not None
+    with StageRun(project, "cut") as cut_run:
+        for name, digest in cut_receipt["inputs"].items():
+            cut_run.record_inputs(name, digest)
+        cut_run.outputs.update({item["path"]: item for item in cut_receipt["outputs"]})
+        cut_run.replace_output(project / "cut/cut-words.json", staged_words)
+        cut_run.finish(extra={"plan": cut_receipt["plan"]})
+
+    update_brief(project, {"must_say": ["First words", "Tickets are on sale"]})
+    approve_brief(project)
+
+    receipt_path = project / "final/receipt.json"
+    before = receipt_path.read_bytes()
+
+    def unexpected(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("Stale final words must skip brief refresh without rendering or checking")
+
+    original_up_to_date = stage.StageRun.up_to_date
+
+    def force_final_up_to_date(self: StageRun, inputs: dict[str, str]) -> bool:
+        if self.stage_dir.name == "final":
+            return True
+        return original_up_to_date(self, inputs)
+
+    monkeypatch.setattr(stage.StageRun, "up_to_date", force_final_up_to_date)
+    monkeypatch.setattr(stage, "render_audio", unexpected)
+    monkeypatch.setattr(stage, "verify", unexpected)
+    monkeypatch.setattr(stage, "brief_report", unexpected)
+
+    second = stage.assemble(project)
+    assert second["noop"] is True
     assert receipt_path.read_bytes() == before
 
 

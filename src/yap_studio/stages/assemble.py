@@ -181,52 +181,46 @@ def _refresh_final_brief(
     """Refresh the saved brief report on noop without overwriting a newer refresh."""
     expected = previous.get("brief_inputs")
     files: dict[str, bytes] = getattr(snapshot, "brief_files", {}) or {}
-    for attempt in range(2):
-        checked = _brief_hashes(files)
-        if expected == checked:
+    checked = _brief_hashes(files)
+    # Only refresh against the words the final was rendered from; newer words mean a stale final.
+    if (
+        not isinstance(expected, dict)
+        or checked["cut/cut-words.json"] != expected.get("cut/cut-words.json", object())
+        or expected == checked
+    ):
+        return
+    try:
+        info = ffmpeg.probe(final)
+        with tempfile.TemporaryDirectory(
+            prefix="brief-",
+            dir=paths.validate_output_dir(root / ".yap/work"),
+        ) as folder:
+            _write_brief_root(Path(folder), snapshot, files)
+            refreshed_brief = brief_report(
+                final,
+                info,
+                platform=platform,
+                project_dir=folder,
+            )
+    except (OSError, YapError):
+        return
+    with project_lock(root):
+        data = read_receipt(run.stage_dir)
+        verify_data = _same_verified_receipt(data, previous)
+        if data is None or verify_data is None:
             return
-        try:
-            info = ffmpeg.probe(final)
-            with tempfile.TemporaryDirectory(
-                prefix="brief-",
-                dir=paths.validate_output_dir(root / ".yap/work"),
-            ) as folder:
-                _write_brief_root(Path(folder), snapshot, files)
-                refreshed_brief = brief_report(
-                    final,
-                    info,
-                    platform=platform,
-                    project_dir=folder,
-                )
-        except (OSError, YapError):
-            return
-        with project_lock(root):
-            data = read_receipt(run.stage_dir)
-            verify_data = _same_verified_receipt(data, previous)
-            if verify_data is None:
-                return
-            assert data is not None
-            if (
-                data.get("brief_inputs") == expected
-                and _brief_hashes(_read_live_brief_files(root)) == checked
-            ):
-                findings, section = refreshed_brief
-                updated = refresh_brief(verify_data, findings, section)
-                data["verify"] = updated
-                for item in data.get("asserts", []):
-                    if item.get("id") == "verify.status":
-                        item["actual"] = updated["status"]
-                data["brief_inputs"] = checked
-                _write_json(run.receipt_path, data)
-                return
-        if attempt > 0:
-            return
-        current = read_receipt(run.stage_dir)
-        if _same_verified_receipt(current, previous) is None:
-            return
-        assert current is not None
-        expected = current.get("brief_inputs")
-        files = _read_live_brief_files(root)
+        if (
+            data.get("brief_inputs") == expected
+            and _brief_hashes(_read_live_brief_files(root)) == checked
+        ):
+            findings, section = refreshed_brief
+            updated = refresh_brief(verify_data, findings, section)
+            data["verify"] = updated
+            for item in data.get("asserts", []):
+                if item.get("id") == "verify.status":
+                    item["actual"] = updated["status"]
+            data["brief_inputs"] = checked
+            _write_json(run.receipt_path, data)
 
 
 def require_voiceover_picture(total_frames: int, elements: list[dict[str, Any]],
