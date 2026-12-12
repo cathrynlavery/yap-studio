@@ -269,6 +269,28 @@ not a B-roll source. When the style allows them, the agent first asks
 "Do you want me to create imagery for this video?", once per video (Generated pictures in the edit
 skill).
 
+## The brief
+
+Each video gets a short brief before anything is cut: the point in one sentence, who it is
+for, the hook, the ask, the platform or platforms, and the target length, plus any lines the
+creator must say and notes. It takes about two minutes. Ask the questions one at a time, with your
+app's question tool if it has one, otherwise in chat, and skip any the creator already answered.
+If they would rather talk, they can record a voice memo: run
+`yap-studio brief set DIR --from-audio MEMO`, read the transcript it prints, and fill the fields
+from it in their words. Never invent a point, hook or ask.
+
+Save the answers with `yap-studio brief set DIR --point TEXT --audience TEXT --hook TEXT
+--ask TEXT --platform NAME --length 45` (the target length in seconds), adding
+`--must-say LINE` once per line and `--notes TEXT` when they gave any. Show it with
+`yap-studio brief show DIR` and ask the creator to approve or change it. Only after they agree, run `yap-studio brief approve DIR`. Any later change
+makes a new revision that needs their approval again.
+
+Use the brief when you choose the story, the hook and the length. It sits at the top of the
+review page, so the creator judges each version against what it was meant to do. `cut` and `run`
+stop while a brief exists that is not approved. Pass `--allow-unapproved-brief` only when the
+creator asks to go on without approving it. Videos started before briefs existed keep working
+without one.
+
 ## Make a voiceover video
 
 A voiceover video is told in the creator's recorded voice over their own photos and clips, with
@@ -335,3 +357,14 @@ at `{"time": 0}` and ending at the full cut duration, including the end hold. Ad
 documented `yap-studio timeline add FRAGMENT DIR --lane agent` command (see
 [Timeline elements](https://github.com/cathrynlavery/yap-studio/blob/main/docs/editing.md#timeline-elements)). This hides captions for the whole video without changing
 the style format.
+
+## When the disk is full
+
+Run `yap-studio disk projects/*/` first and show the creator the sizes. To free space in a
+project, run `yap-studio disk DIR --clean` to preview the rebuildable files it would remove.
+Ask the creator before running `yap-studio disk DIR --clean --yes`. Cleaned stages rebuild
+automatically on the next `yap-studio run DIR`. For a finished project with an approved
+version, offer `yap-studio archive DIR --with-final` to save its decisions and final video
+into a zip file. The zip lists the raw takes by path and hash but does not hold them, so keep
+the takes in `inbox/`. `yap-studio restore ARCHIVE DIR` brings the project back and refuses if
+a take changed. Never delete raw takes, saved versions or shared caches by hand.

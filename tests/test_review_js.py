@@ -101,7 +101,7 @@ def test_static_page_obeys_csp_and_escapes_user_content(page: str) -> None:
             assert attrs.get("src", "").startswith("static/")
         if tag == "link":
             assert attrs.get("href", "").startswith("static/")
-    for name in ("app.mjs", "timeline.mjs", "taste.mjs", "voice-fixes.mjs"):
+    for name in ("app.mjs", "brief.mjs", "timeline.mjs", "taste.mjs", "voice-fixes.mjs"):
         source = (STATIC / name).read_text()
         for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "eval(", "new Function"):
             assert forbidden not in source
@@ -119,7 +119,7 @@ def test_series_controls_are_accessible_and_modules_parse() -> None:
     assert tags["compare-version"][1]["aria-label"] == "Compare version"
     assert tags["map-status"][1]["aria-live"] == "polite"
     assert "hidden" in tags["earlier-threads"][1]
-    for name in ("app.mjs", "timeline.mjs", "taste.mjs", "voice-fixes.mjs"):
+    for name in ("app.mjs", "brief.mjs", "timeline.mjs", "taste.mjs", "voice-fixes.mjs"):
         result = run_node("--check", str(STATIC / name))
         assert result.returncode == 0, result.stderr
 

@@ -40,6 +40,8 @@ has one, otherwise in chat.
 - Stop for the creator's review of the cut and of the final. A passing check is not approval.
 - Never run `assemble --allow-violations` or pass `--allow-violations` to `run`. Move or drop
   what covers the face instead.
+- Get the brief approved before the cut (The brief in `AGENTS.md`). Never pass
+  `--allow-unapproved-brief` unless the creator asks to go on without approving it.
 
 ## Text at the top
 
@@ -239,6 +241,10 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    chosen yet, ask only `broll_sources` and record it with
    `yap-studio video-type set DIR --broll SOURCE ...`. For `green_screen` and
    `screen_recording`, follow that type's note there.
+   Brief. Follow The brief in `AGENTS.md`: ask the 2-minute questions, or take a voice memo
+   with `yap-studio brief set DIR --from-audio MEMO`, save the answers with
+   `yap-studio brief set DIR`, show it, and run `yap-studio brief approve DIR` once the
+   creator agrees. Choose the story, hook and length to fit it, and keep every must-say line.
 3. Story. Run `yap-studio taste show` for the creator's approved rules. Style rules apply at
    render on their own; follow pacing, filler, and placement rules yourself. Choose the story
    order; if `style/answers.json` has `about`, use it for titles, card moments and what to keep.

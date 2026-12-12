@@ -22,7 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 from yap_studio.checks.structure import check_structure
 from yap_studio.cli import main
-from yap_studio.feedback.changes import changes_report
+from yap_studio.disk import archive, disk, restore
 from yap_studio.mcp_server import build_server
 from yap_studio.registry import REGISTRY
 from yap_studio.verify import verify
@@ -92,19 +92,42 @@ async def _call_tool(arguments: dict, name: str = "verify"):
 
 def test_mcp_schema_registry_and_signature_do_not_drift() -> None:
     listed = asyncio.run(_list_tools())
-    assert [tool.name for tool in listed.tools] == ["verify", "version_changes"]
-    by_name = {tool.name: tool for tool in listed.tools}
-    for name, fn in (("verify", verify), ("version_changes", changes_report)):
-        mcp_names = set(by_name[name].inputSchema["properties"])
-        registry_names = {param.name for param in REGISTRY[name].params()}
-        signature_names = set(inspect.signature(fn).parameters) - REGISTRY[name].excluded_params
+    expected_tools = [
+        "verify",
+        "brief_show",
+        "brief_set",
+        "brief_approve",
+        "disk",
+        "archive",
+        "restore",
+        "version_changes",
+    ]
+    assert [tool.name for tool in listed.tools] == expected_tools
+    assert REGISTRY["verify"].fn is verify
+    tools = {tool.name: tool for tool in listed.tools}
+    for name in expected_tools:
+        op = REGISTRY[name]
+        mcp_names = set(tools[name].inputSchema["properties"])
+        registry_names = {param.name for param in op.params()}
+        signature_names = set(inspect.signature(op.fn).parameters) - op.excluded_params
         assert mcp_names == registry_names == signature_names
-    loudness = by_name["verify"].inputSchema["properties"]["loudness"]
+    loudness = tools["verify"].inputSchema["properties"]["loudness"]
     assert loudness["type"] == "string"
     assert loudness["enum"] == ["check", "note"]
     assert loudness["default"] == "check"
     assert "intermediate render" in loudness["description"]
-    changes_schema = by_name["version_changes"].inputSchema
+    for tool, name, fn in (
+        (tools["disk"], "disk", disk),
+        (tools["archive"], "archive", archive),
+        (tools["restore"], "restore", restore),
+    ):
+        tool_mcp_names = set(tool.inputSchema["properties"])
+        tool_registry_names = {param.name for param in REGISTRY[name].params()}
+        tool_signature_names = (
+            set(inspect.signature(fn).parameters) - REGISTRY[name].excluded_params
+        )
+        assert tool_mcp_names == tool_registry_names == tool_signature_names
+    changes_schema = tools["version_changes"].inputSchema
     assert changes_schema["required"] == ["project"]
     assert changes_schema["properties"]["from_version"]["anyOf"] == [
         {"type": "string"}, {"type": "null"},
@@ -333,6 +356,12 @@ def test_mcp_stdio_emits_only_json_rpc_on_stdout() -> None:
         tools_reply = read_until_reply(2)
         assert [tool["name"] for tool in tools_reply["result"]["tools"]] == [
             "verify",
+            "brief_show",
+            "brief_set",
+            "brief_approve",
+            "disk",
+            "archive",
+            "restore",
             "version_changes",
         ]
 

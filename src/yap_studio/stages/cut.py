@@ -17,6 +17,7 @@ from typing import Any, cast
 import numpy as np
 
 from yap_studio import audio, ffmpeg, paths, receipt
+from yap_studio.brief import load_brief
 from yap_studio.canvas import canvas, require_supported, unsupported
 from yap_studio.checks.platform import load_presets
 from yap_studio.edl.model import EditList, Source
@@ -1228,6 +1229,17 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
             with run:
                 for name, digest in inputs.items():
                     run.record_inputs(name, digest)
+                staged_brief = work / "brief.json"
+                brief_warning: str | None = None
+                try:
+                    brief = load_brief(root)
+                except ProjectFileError:
+                    brief = None
+                    brief_warning = "plans/brief.json is not valid, so this cut records no brief"
+                if brief is not None:
+                    _write_json(staged_brief, brief.to_dict())
+                else:
+                    staged_brief.write_text(json.dumps(None) + "\n", encoding="utf-8")
                 pictures: list[Path] = []
                 sounds: list[np.ndarray] = []
                 for index, piece in enumerate(plan.pieces):
@@ -1435,6 +1447,7 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                     ("voice.wav", voice_path),
                     ("spans.json", staged_spans),
                     ("cut-words.json", staged_words),
+                    ("brief.json", staged_brief),
                 ):
                     run.replace_output(root / "cut" / name, staged)
                 run.progress("verifying cut", 0.9)
@@ -1498,6 +1511,8 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                     for item in report.get("findings", [])
                     if item.get("severity") == "warn"
                 )
+                if brief_warning is not None:
+                    warnings.append(brief_warning)
                 return {
                     **plan.to_dict(),
                     "status": outcome,

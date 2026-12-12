@@ -23,6 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from yap_studio import ffmpeg, paths, receipt, voice
+from yap_studio.brief import load_brief
 from yap_studio.captions import _stripped
 from yap_studio.checks.model import format_time
 from yap_studio.covers.parts import CoverParts, RenderError, load_parts, render_parts, save_choice
@@ -43,6 +44,7 @@ from yap_studio.feedback.versions import (
     current_version,
     find_version_by_media,
     load_version,
+    version_brief,
     version_layers,
     version_report,
 )
@@ -763,6 +765,7 @@ class ReviewServer:
                            else {}),
                     } if is_cover(self._selected.media.path) else None,
                     "text_hook": self._text_hook(),
+                    "brief": self._brief_json(),
                     "phone": phone,
                     "home": for_path(self._video.series.project_dir
                                      if self._video.series is not None else None),
@@ -934,6 +937,31 @@ class ReviewServer:
                 if not target.is_file():
                     return None
                 return parse_document("text-hook", json.loads(target.read_bytes())).to_dict()
+
+            def _brief_json(self) -> dict | None:
+                series = self._video.series
+                if series is None or series.project_dir is None:
+                    return None
+                try:
+                    brief = load_brief(series.project_dir)
+                except YapError:
+                    return None
+                if brief is None:
+                    return None
+                made_under = None
+                if self._selected.version_id is not None:
+                    try:
+                        saved = version_brief(
+                            load_version(series.project_dir, self._selected.version_id),
+                        )
+                    except YapError:
+                        saved = None
+                    if saved is not None:
+                        made_under = saved.revision
+                data = brief.to_dict()
+                data.pop("transcript", None)
+                data.pop("schema", None)
+                return {**data, "approved": brief.approved, "made_under": made_under}
 
             def _choose_text_hook(self, body: dict):
                 series = self._video.series

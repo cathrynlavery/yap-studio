@@ -20,6 +20,7 @@ from test_stage_graphics import graphic
 from test_taste_render import _body
 
 from yap_studio import cli
+from yap_studio.brief import approve_brief, update_brief
 from yap_studio.captions import CaptionWord, build_phrases
 from yap_studio.errors import InputError, ValidationError
 from yap_studio.feedback import versions as versions_module
@@ -33,6 +34,7 @@ from yap_studio.feedback.versions import (
     load_versions,
     parse_layers,
     save_version,
+    version_brief,
     version_cut_words,
     version_layers,
     version_pieces,
@@ -1049,3 +1051,119 @@ def test_versions_cli_reports_saved_taste(
         assert json.loads(output)["snapshots"]["taste"]["revision"] == 7
     else:
         assert output.endswith(" in versions/v1 with taste revision 7\n")
+
+
+def _record_cut_brief(root: Path, content: str | None = None) -> Path:
+    path = root / "cut" / "brief.json"
+    if content is None:
+        shutil.copyfile(root / "plans" / "brief.json", path)
+    else:
+        path.write_text(content, encoding="utf-8")
+    receipt_path = root / "cut" / "receipt.json"
+    receipt = json.loads(receipt_path.read_text())
+    outputs = [item for item in receipt["outputs"] if item["path"] != "cut/brief.json"]
+    outputs.append({"path": "cut/brief.json", "sha256": sha256_file(path)})
+    receipt["outputs"] = outputs
+    _json(receipt_path, receipt)
+    return path
+
+
+def test_save_brief_snapshot_immutability_and_legacy_manifest(project: Path) -> None:
+    update_brief(project, {
+        "point": "Ship small changes",
+        "audience": "Solo creators",
+        "hook": "Original hook",
+        "ask": "Try it today",
+        "platforms": ["youtube"],
+        "length_s": 45,
+    })
+    update_brief(project, {"hook": "Revised hook"})
+    approved, _ = approve_brief(project, now=lambda: NOW)
+    assert approved.revision == 2 and approved.approved
+    cut_brief = _record_cut_brief(project)
+
+    manifest = save_version(project, now=lambda: NOW)
+    assert manifest.snapshots["brief"] == {
+        "file": "brief.json",
+        "sha256": sha256_file(cut_brief),
+    }
+    saved = version_brief(manifest)
+    assert saved is not None
+    assert saved.revision == 2 and saved.approved and saved.hook == "Revised hook"
+
+    later, _ = update_brief(project, {"hook": "Later hook"})
+    assert later.revision == 3 and not later.approved
+    assert version_brief(load_version(project, "v1")) == saved
+
+    document = manifest.to_dict()
+    del document["snapshots"]["brief"]
+    _json(manifest.path / "manifest.json", document)
+    legacy = load_version(project, "v1")
+    assert "brief" not in legacy.snapshots
+    assert version_brief(legacy) is None
+
+
+def test_save_without_brief_omits_snapshot_key(project: Path) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    assert "brief" not in manifest.snapshots
+    assert version_brief(manifest) is None
+    assert version_brief(load_version(project, "v1")) is None
+
+
+def test_save_null_cut_brief_omits_snapshot_key(project: Path) -> None:
+    _record_cut_brief(project, json.dumps(None) + "\n")
+    manifest = save_version(project, now=lambda: NOW)
+    assert "brief" not in manifest.snapshots
+    assert not (manifest.path / "brief.json").exists()
+    assert version_brief(manifest) is None
+    assert version_brief(load_version(project, "v1")) is None
+
+
+def test_save_uses_cut_brief_not_later_live_edit(project: Path) -> None:
+    update_brief(project, {"point": "Ship small changes", "hook": "Hook v1"})
+    _record_cut_brief(project)
+    later, _ = update_brief(project, {"hook": "Hook v2"})
+    assert later.revision == 2
+
+    manifest = save_version(project, now=lambda: NOW)
+    saved = version_brief(manifest)
+    assert saved is not None
+    assert saved.revision == 1 and saved.hook == "Hook v1"
+
+
+def test_save_omits_brief_when_old_receipt_has_no_cut_brief(project: Path) -> None:
+    update_brief(project, {"point": "Live brief without cut/brief.json"})
+    manifest = save_version(project, now=lambda: NOW)
+    assert "brief" not in manifest.snapshots
+    assert version_brief(manifest) is None
+
+
+def test_save_refuses_cut_brief_changed_after_cut(project: Path) -> None:
+    update_brief(project, {"point": "Original"})
+    cut_brief = _record_cut_brief(project)
+    cut_brief.write_text(cut_brief.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    with pytest.raises(VersionError, match="cut/brief.json changed after the verified cut"):
+        save_version(project, now=lambda: NOW)
+    assert not (project / "versions").exists()
+
+
+def test_load_version_rejects_brief_snapshot_wrong_filename(project: Path) -> None:
+    update_brief(project, {"point": "Ship small changes"})
+    _record_cut_brief(project)
+    manifest = save_version(project, now=lambda: NOW)
+    document = manifest.to_dict()
+    document["snapshots"]["brief"]["file"] = "other.json"
+    _json(manifest.path / "manifest.json", document)
+    with pytest.raises(InputError):
+        load_version(project, "v1")
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    json.dumps({"schema": "yap-studio/brief@1", "revision": 0}),
+])
+def test_save_refuses_broken_brief_before_publication(project: Path, content: str) -> None:
+    _record_cut_brief(project, content)
+    with pytest.raises(VersionError, match="Cannot save brief snapshot"):
+        save_version(project, now=lambda: NOW)
+    assert list((project / "versions").iterdir()) == []
