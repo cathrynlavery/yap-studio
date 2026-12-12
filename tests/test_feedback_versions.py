@@ -1454,3 +1454,73 @@ def test_load_refuses_malformed_grade_snapshot(project: Path, bad: object) -> No
     _json(manifest.path / "manifest.json", data)
     with pytest.raises(InputError):
         load_versions(project)
+
+
+def test_save_records_mixed_unlinks_mix_json_and_legacy_loads(project: Path) -> None:
+    mix_path = project / "versions" / "mix.json"
+    _json(mix_path, {
+        "schema": "yap-studio/mix@1",
+        "parts": {"captions": "v4", "cut": "v2"},
+    })
+
+    first = save_version(project, now=lambda: NOW)
+    expected = {"cut": "v2", "captions": "v4"}
+    assert first.mixed == expected
+    assert list(first.mixed) == ["cut", "captions"]
+    doc = json.loads((first.path / "manifest.json").read_text(encoding="utf-8"))
+    assert doc["mixed"] == expected
+    assert load_version(project, "v1").mixed == expected
+    assert not mix_path.exists()
+
+    _update_cut(project)
+    second = save_version(project, now=lambda: NOW + timedelta(minutes=1))
+    assert second.mixed is None
+    second_doc = json.loads((second.path / "manifest.json").read_text(encoding="utf-8"))
+    assert "mixed" not in second_doc
+    assert load_version(project, "v2").mixed is None
+
+    # A manifest written without "mixed" still loads cleanly.
+    del doc["mixed"]
+    _json(first.path / "manifest.json", doc)
+    assert load_version(project, "v1").mixed is None
+
+
+@pytest.mark.parametrize("content", [
+    "{not json",
+    json.dumps({"schema": "yap-studio/mix@2", "parts": {"cut": "v1"}}),
+    json.dumps({"schema": "yap-studio/mix@1", "parts": {}}),
+    json.dumps({"schema": "yap-studio/mix@1", "parts": {"bogus": "v1"}}),
+    json.dumps({"schema": "yap-studio/mix@1", "parts": {"cut": "v0"}}),
+    json.dumps({"schema": "yap-studio/mix@1", "parts": {"cut": "v1"}, "extra": True}),
+])
+def test_save_refuses_invalid_mix_json_before_publication(project: Path, content: str) -> None:
+    mix_path = project / "versions" / "mix.json"
+    mix_path.parent.mkdir(parents=True, exist_ok=True)
+    mix_path.write_text(content, encoding="utf-8")
+    with pytest.raises(VersionError, match="versions/mix.json") as error:
+        save_version(project, now=lambda: NOW)
+    assert "versions/mix.json" in error.value.suggested_action
+    assert load_versions(project) == ()
+    assert not (project / "versions" / "v1").exists()
+    assert mix_path.exists()
+
+
+@pytest.mark.parametrize("bad", [
+    None,
+    [],
+    {},
+    "v1",
+    {"bogus": "v1"},
+    {"cut": "v0"},
+    {"cut": "1"},
+    {"cut": ""},
+    {"cut": 1},
+    {"cut": None},
+])
+def test_load_refuses_malformed_mixed_field(project: Path, bad: object) -> None:
+    manifest = save_version(project, now=lambda: NOW)
+    data = manifest.to_dict()
+    data["mixed"] = bad
+    _json(manifest.path / "manifest.json", data)
+    with pytest.raises(InputError):
+        load_versions(project)

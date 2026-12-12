@@ -477,7 +477,43 @@ def test_versions_rollback_approve_and_current(project: Path, capsys) -> None:
     assert main(["versions", "current", str(project), "--json"]) == 0
     assert json.loads(capsys.readouterr().out) == {"current": "v1", "approved": "v2"}
     assert main(["versions", "rollback", str(project), "v2"]) == 0
-    assert "Current version: v2" in capsys.readouterr().out
+    assert (
+        "Current version: v2. Restored its cut, graphics, style and settings. "
+        "Run cut again before saving."
+    ) in capsys.readouterr().out.splitlines()
+
+
+def test_versions_mix_text_json_and_errors(project: Path, capsys) -> None:
+    import shlex
+
+    first = save_version(project)
+    _json(project / "edit.json", {
+        "schema": "yap-studio/edit@1",
+        "words_sha256": {},
+        "segments": [],
+        "end_hold_s": 0.5,
+    })
+    _update_cut(project)
+    save_version(project)
+
+    assert main(["versions", "mix", str(project), "--cut", "v1"]) == 0
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert captured.out == (
+        "Mixed: cut from v1.\n"
+        f"Next: yap-studio run {shlex.quote(str(project))}\n"
+    )
+    assert json.loads((project / "edit.json").read_text(encoding="utf-8")) == json.loads(
+        (first.path / first.snapshots["edit"]["file"]).read_text(encoding="utf-8")
+    )
+
+    assert main(["versions", "mix", str(project), "--cut", "v2", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["parts"] == {"cut": "v2"}
+
+    assert main(["versions", "mix", str(project)]) == 2
+    err_captured = capsys.readouterr()
+    assert err_captured.out == "" and "error:" in err_captured.err
 
 
 @pytest.mark.parametrize("command", ["rollback", "approve"])

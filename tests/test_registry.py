@@ -15,6 +15,7 @@ from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
+from yap_studio.feedback.release import version_mix, version_rollback
 from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
@@ -322,6 +323,51 @@ def test_discover_registry_schema_and_cli_subcommands() -> None:
         for name, prop in schema["properties"].items()
     } == expected
 
+
+def test_version_rollback_and_mix_registry_schemas_and_cli_drift() -> None:
+    rollback_op = REGISTRY["version_rollback"]
+    assert rollback_op.fn is version_rollback
+    rollback_expected = {
+        "project": {"type": "string"},
+        "version": {"type": "string"},
+    }
+    assert list(inspect.signature(version_rollback).parameters) == list(rollback_expected)
+    rollback_schema = rollback_op.input_schema()
+    assert rollback_schema["type"] == "object"
+    assert rollback_schema["required"] == ["project", "version"]
+    assert rollback_schema["additionalProperties"] is False
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in rollback_schema["properties"].items()
+    } == rollback_expected
+    assert all(param.description for param in rollback_op.params())
+
+    mix_op = REGISTRY["version_mix"]
+    assert mix_op.fn is version_mix
+    nullable_string = {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None}
+    mix_expected = {
+        "project": {"type": "string"},
+        "cut": nullable_string,
+        "captions": nullable_string,
+        "graphics": nullable_string,
+        "style": nullable_string,
+        "text_hook": nullable_string,
+        "music": nullable_string,
+        "grade": nullable_string,
+        "allow_dropped": {"type": "boolean", "default": False},
+    }
+    assert list(inspect.signature(version_mix).parameters) == list(mix_expected)
+    mix_schema = mix_op.input_schema()
+    assert mix_schema["type"] == "object"
+    assert mix_schema["required"] == ["project"]
+    assert mix_schema["additionalProperties"] is False
+    assert list(mix_schema["properties"]) == list(mix_expected)
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in mix_schema["properties"].items()
+    } == mix_expected
+    assert all(param.description for param in mix_op.params())
+
     parser = _parser()
     subparsers = next(
         action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
@@ -333,3 +379,18 @@ def test_discover_registry_schema_and_cli_subcommands() -> None:
         if isinstance(action, argparse._SubParsersAction)
     )
     assert set(discover_subs.choices) == {"add", "list", "remove"}
+
+
+    versions_parser = subparsers.choices["versions"]
+    versions_subparsers = next(
+        action for action in versions_parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    mix_parser = versions_subparsers.choices["mix"]
+    mix_actions = {action.dest: action for action in mix_parser._actions}
+    for param in mix_op.params():
+        assert param.name in mix_actions
+        if param.name == "project":
+            assert mix_actions[param.name].option_strings == []
+        else:
+            assert f"--{param.name.replace('_', '-')}" in mix_actions[param.name].option_strings
