@@ -969,16 +969,11 @@ def _change_words(change: dict) -> list[tuple[str, str | None]]:
     return pairs
 
 
-_ChangeKey = tuple[object, object, object, frozenset[tuple[str, str | None]]]
+_ChangeScope = tuple[object, object, object]
 
 
-def _change_key(change: dict) -> _ChangeKey:
-    return (
-        change.get("kind"),
-        change.get("element"),
-        change.get("section"),
-        frozenset(_change_words(change)),
-    )
+def _change_scope(change: dict) -> _ChangeScope:
+    return (change.get("kind"), change.get("element"), change.get("section"))
 
 
 def _change_matches_note(change: dict, note: _CandidateNote) -> bool:
@@ -1013,7 +1008,7 @@ def _link_changes(
     to_manifest: VersionManifest | None = None,
     by_id: dict[str, VersionManifest] | None = None,
 ) -> list[dict]:
-    allowed_by_version: dict[str, frozenset[_ChangeKey]] = {}
+    since_by_version: dict[str, dict[_ChangeScope, set[tuple[str, str | None]]]] = {}
 
     def note_allows_change(note: _CandidateNote, change: dict) -> bool:
         if (
@@ -1027,19 +1022,28 @@ def _link_changes(
         note_manifest = by_id.get(note.version)
         if note_manifest is None or note_manifest.number <= from_manifest.number:
             return True
-        allowed = allowed_by_version.get(note.version)
-        if allowed is None:
-            if note_manifest.number >= to_manifest.number:
-                allowed = frozenset()
-            else:
+        by_scope = since_by_version.get(note.version)
+        if by_scope is None:
+            by_scope = {}
+            if note_manifest.number < to_manifest.number:
                 since_note = (
                     to_manifest.changes
                     if note_manifest.id == to_manifest.parent and to_manifest.changes is not None
                     else diff_versions(note_manifest, to_manifest)
                 )
-                allowed = frozenset(_change_key(item) for item in since_note)
-            allowed_by_version[note.version] = allowed
-        return _change_key(change) in allowed
+                for item in since_note:
+                    by_scope.setdefault(_change_scope(item), set()).update(_change_words(item))
+            since_by_version[note.version] = by_scope
+        since_words = by_scope.get(_change_scope(change))
+        if since_words is None:
+            return False
+        words = _change_words(change)
+        if not words:
+            return True
+        shared = [[word_id, seg] for word_id, seg in words if (word_id, seg) in since_words]
+        if not shared:
+            return False
+        return _change_matches_note({**change, "words": shared}, note)
 
     linked: list[dict] = []
     for change in raw_changes:

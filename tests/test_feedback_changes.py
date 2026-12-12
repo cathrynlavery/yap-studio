@@ -1213,3 +1213,133 @@ def test_latest_reply_status_precedence_across_versions(
     by_version = series_changes(root, store=store)
     assert style_note_ids(by_version["v2"]) == ["c2"]
     assert style_note_ids(by_version["v3"]) == ["c1"]
+
+
+def _v2_cut_note_round(
+    root: Path,
+    data: Path,
+    *,
+    v1_words: CutWords,
+    v2_words: CutWords,
+    v3_words: CutWords,
+    note_start_frame: int,
+    note_end_frame: int,
+    note_text: str = "Cut beta",
+    operations: list[dict] | None = None,
+) -> tuple[ReviewStore, VersionManifest]:
+    from yap_studio.review.launch import version_video
+    from yap_studio.review.send import send_round
+
+    _cut(root, words=v1_words, label="v1 render", segments=("s1",))
+    save_version(root, now=lambda: NOW)
+
+    _cut(root, words=v2_words, label="v2 render", segments=("s1",))
+    v2 = save_version(root, now=lambda: NOW + timedelta(minutes=5))
+
+    store = ReviewStore(data, now=lambda: NOW + timedelta(minutes=6))
+    video = version_video([str(root)], store, lambda _: [])
+    comment = store.add_comment(v2.media["sha256"], video.media.facts(v2.media["sha256"]), {
+        "kind": "fix",
+        "target": "story",
+        "text": note_text,
+        "start_frame": note_start_frame,
+        "end_frame": note_end_frame,
+    })
+    round_ = store.start_round(video.series.id, 2, [comment])
+    send_round(store, video.series, video.series.versions[1], round_.id,
+               now=NOW + timedelta(minutes=6))
+    if operations is not None:
+        set_disposition(root, "b1", "v2", "c1", "applied", operations=operations)
+
+    _cut(root, words=v3_words, label="v3 render", segments=("s1",))
+    v3 = save_version(root, now=lambda: NOW + timedelta(minutes=10))
+    return store, v3
+
+
+def test_range_links_later_note_when_adjacent_cuts_group_together(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    root = feedback_project
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.3),
+        CutWord("t1:1", "s1", "alpha", 0.4, 0.6),
+        CutWord("t1:2", "s1", "beta", 0.7, 0.9),
+        CutWord("t1:3", "s1", "end", 1.0, 1.2),
+    ))
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.3),
+        CutWord("t1:2", "s1", "beta", 0.4, 0.6),
+        CutWord("t1:3", "s1", "end", 0.7, 0.9),
+    ))
+    v3_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.3),
+        CutWord("t1:3", "s1", "end", 0.4, 0.6),
+    ))
+    store, v3 = _v2_cut_note_round(
+        root, tmp_path / "data",
+        v1_words=v1_words, v2_words=v2_words, v3_words=v3_words,
+        note_start_frame=12, note_end_frame=18,
+    )
+    expected_note = [{"version": "v2", "id": "c1", "text": "Cut beta"}]
+
+    ranged = version_changes(root, to_version="v3", from_version="v1", store=store)
+    assert [(item["text"], item["notes"]) for item in ranged["changes"]] == [
+        ('Cut "alpha beta"', expected_note),
+    ]
+
+    adjacent = version_changes(root, to_version="v3", store=store)
+    assert adjacent["from"] == "v2" and adjacent["to"] == "v3"
+    assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
+        ('Cut "beta"', expected_note),
+    ]
+
+    manifest_path = v3.path / "manifest.json"
+    legacy = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del legacy["changes"]
+    _json(manifest_path, legacy)
+    assert version_changes(root, to_version="v3", from_version="v1", store=store) == ranged
+    assert version_changes(root, to_version="v3", store=store) == adjacent
+
+
+def test_range_links_later_note_only_to_later_nonadjacent_cut_despite_shared_segment(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    root = feedback_project
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.3),
+        CutWord("t1:1", "s1", "alpha", 0.4, 0.6),
+        CutWord("t1:2", "s1", "middle", 0.7, 0.9),
+        CutWord("t1:3", "s1", "beta", 1.0, 1.2),
+        CutWord("t1:4", "s1", "end", 1.3, 1.5),
+    ))
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.3),
+        CutWord("t1:2", "s1", "middle", 0.4, 0.6),
+        CutWord("t1:3", "s1", "beta", 0.7, 0.9),
+        CutWord("t1:4", "s1", "end", 1.0, 1.2),
+    ))
+    v3_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Keep", 0.1, 0.3),
+        CutWord("t1:2", "s1", "middle", 0.4, 0.6),
+        CutWord("t1:4", "s1", "end", 0.7, 0.9),
+    ))
+    store, _ = _v2_cut_note_round(
+        root, tmp_path / "data",
+        v1_words=v1_words, v2_words=v2_words, v3_words=v3_words,
+        note_start_frame=21, note_end_frame=27,
+        operations=[{"id": "op-trim-s1", "kind": "trim", "segment": "s1"}],
+    )
+    expected_note = [{"version": "v2", "id": "c1", "text": "Cut beta"}]
+
+    ranged = version_changes(root, to_version="v3", from_version="v1", store=store)
+    assert [(item["text"], item["notes"]) for item in ranged["changes"]] == [
+        ('Cut "alpha"', []),
+        ('Cut "beta"', expected_note),
+    ]
+
+    adjacent = version_changes(root, to_version="v3", store=store)
+    assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
+        ('Cut "beta"', expected_note),
+    ]
