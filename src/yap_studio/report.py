@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import textwrap
 from pathlib import Path
 from typing import Any, Literal
 
 from yap_studio import __version__
-from yap_studio.checks.model import CHECK_IDS, Finding, format_time
+from yap_studio.checks.brief_checks import brief_line
+from yap_studio.checks.model import BRIEF_CHECK_IDS, CHECK_IDS, Finding, format_time
 
 REPORT_SCHEMA = "yap-studio/verify-report@1"
 TOP_LEVEL_KEYS = [
@@ -19,6 +21,7 @@ TOP_LEVEL_KEYS = [
     "edit_list",
     "sources",
     "platform",
+    "brief",
     "summary",
     "findings",
     "cuts",
@@ -27,6 +30,17 @@ TOP_LEVEL_KEYS = [
     "checks",
     "receipt",
 ]
+
+_SILENT_BRIEF_SKIP_REASONS = frozenset({
+    "no project next to this render",
+    "no brief",
+})
+_BRIEF_PLATFORM_CHECKS = (
+    "platform.shape",
+    "platform.duration",
+    "platform.resolution",
+    "platform.fps",
+)
 
 _SEVERITY_ORDER = {"fail": 0, "warn": 1, "info": 2}
 _WHOLE_FILE_CHECKS = {
@@ -106,6 +120,24 @@ def _finding_dict(finding: Finding | dict[str, Any]) -> dict[str, Any]:
     return finding.to_dict() if isinstance(finding, Finding) else dict(finding)
 
 
+def _finding_sort_key(row: dict[str, Any]) -> tuple[int, float, int]:
+    return (
+        _SEVERITY_ORDER[row["severity"]],
+        float("inf") if row.get("time_s") is None else row["time_s"],
+        row.get("cut") or 0,
+    )
+
+
+def _status_and_counts(finding_rows: list[dict[str, Any]]) -> tuple[str, dict[str, int]]:
+    severities = {row["severity"] for row in finding_rows}
+    status = "fail" if "fail" in severities else "warn" if "warn" in severities else "pass"
+    counts = {
+        severity: sum(row["severity"] == severity for row in finding_rows)
+        for severity in ("fail", "warn", "info")
+    }
+    return status, counts
+
+
 def _check_status(
     check: str,
     findings: list[dict[str, Any]],
@@ -177,6 +209,7 @@ def build_report(
     receipt: dict[str, Any],
     target_lufs: float,
     platform: dict[str, Any] | None = None,
+    brief: dict[str, Any] | None = None,
     detail: Literal["summary", "full"] = "summary",
     joins: Any | None = None,
     sync: Any | None = None,
@@ -211,13 +244,7 @@ def build_report(
         if row["severity"] != "info"
         or coverage.get(row["check"], {"ran": True}).get("ran", True)
     ]
-    finding_rows.sort(
-        key=lambda row: (
-            _SEVERITY_ORDER[row["severity"]],
-            float("inf") if row.get("time_s") is None else row["time_s"],
-            row.get("cut") or 0,
-        )
-    )
+    finding_rows.sort(key=_finding_sort_key)
     check_rows = {
         check: _check_status(check, finding_rows, coverage)
         for check in CHECK_IDS
@@ -274,12 +301,7 @@ def build_report(
         "black": len(structure.black),
         "freeze": len(structure.freeze),
     }
-    severities = {row["severity"] for row in finding_rows}
-    status = "fail" if "fail" in severities else "warn" if "warn" in severities else "pass"
-    counts = {
-        severity: sum(row["severity"] == severity for row in finding_rows)
-        for severity in ("fail", "warn", "info")
-    }
+    status, counts = _status_and_counts(finding_rows)
     result = {
         "schema": REPORT_SCHEMA,
         "tool": {"name": "yap-studio", "version": __version__},
@@ -288,6 +310,7 @@ def build_report(
         "edit_list": edit_row,
         "sources": sources,
         "platform": platform,
+        "brief": brief,
         "summary": {
             "mode": mode,
             "status": status,
@@ -306,6 +329,59 @@ def build_report(
         "checks": check_rows,
         "receipt": receipt,
     }
+    result["summary"]["text"] = summarize(result)
+    return result
+
+
+def refresh_brief(
+    report: dict[str, Any],
+    findings: list[Finding],
+    section: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a copy of a saved report with only the brief section and findings replaced."""
+    result = copy.deepcopy(report)
+    result["brief"] = copy.deepcopy(section)
+    explicit_platform = result.get("platform") is not None
+    drop_checks = set(BRIEF_CHECK_IDS)
+    if not explicit_platform:
+        drop_checks.update(_BRIEF_PLATFORM_CHECKS)
+    kept_rows = [
+        row for row in result.get("findings", []) if row["check"] not in drop_checks
+    ]
+    new_rows = [
+        row
+        for row in (_finding_dict(finding) for finding in findings)
+        if not (explicit_platform and row["check"].startswith("platform."))
+    ]
+    finding_rows = [*kept_rows, *new_rows]
+    finding_rows.sort(key=_finding_sort_key)
+    if not explicit_platform:
+        platform_row = (
+            section.get("checks", {}).get("brief.platform", {})
+            if isinstance(section, dict)
+            else {}
+        )
+        ran_presets = bool(
+            isinstance(platform_row, dict)
+            and platform_row.get("ran")
+            and platform_row.get("platforms")
+        )
+        preset_coverage = {
+            check: (
+                {"ran": True, "reason": None}
+                if ran_presets
+                else {"ran": False, "reason": "no platform chosen"}
+            )
+            for check in _BRIEF_PLATFORM_CHECKS
+        }
+        checks = result.setdefault("checks", {})
+        for check in _BRIEF_PLATFORM_CHECKS:
+            checks[check] = _check_status(check, finding_rows, preset_coverage)
+    status, counts = _status_and_counts(finding_rows)
+    result["status"] = status
+    result["findings"] = finding_rows
+    result["summary"]["status"] = status
+    result["summary"].update(counts)
     result["summary"]["text"] = summarize(result)
     return result
 
@@ -517,7 +593,26 @@ def _not_checked(report: dict[str, Any]) -> list[str]:
                 skipped.pop(key)
     for check, reason in skipped.items():
         lines.append(f"  {_CHECK_LABELS[check]}: {reason}")
+    brief = report.get("brief")
+    if isinstance(brief, dict) and not brief.get("ran"):
+        reason = brief.get("reason")
+        if reason and reason not in _SILENT_BRIEF_SKIP_REASONS:
+            lines.append(f"  Brief: {reason}")
     return lines
+
+
+def _brief_summary_line(report: dict[str, Any]) -> str | None:
+    brief = report.get("brief")
+    if not isinstance(brief, dict) or not brief.get("ran"):
+        return None
+    line = brief_line(brief)
+    if not line:
+        return None
+    approval = "approved" if brief.get("approved") else "not approved"
+    revision = brief.get("revision")
+    if revision is not None:
+        return f"  Brief (revision {revision}, {approval}): {line}"
+    return f"  Brief ({approval}): {line}"
 
 
 def summarize(report: dict[str, Any]) -> str:
@@ -587,6 +682,9 @@ def summarize(report: dict[str, Any]) -> str:
         extras.append("  No black or frozen picture")
     else:
         extras.append(f"  Picture: {black} black, {freeze} frozen intervals")
+    brief_summary = _brief_summary_line(report)
+    if brief_summary:
+        extras.append(brief_summary)
     if extras:
         lines.extend(["", *extras])
     skipped = _not_checked(report)

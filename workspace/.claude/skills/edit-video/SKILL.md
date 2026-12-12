@@ -268,7 +268,9 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    Run `yap-studio edit check DIR`. Settle every `Repeated` and `Same point twice` warning:
    leave one telling out, or keep both on purpose and say why in the version note. Check again
    after any change, then run `yap-studio cut DIR`.
-4. Review the cut. Run `yap-studio versions save DIR --note "Story cut. ..."`; when you left
+4. Review the cut. Read the `brief` section of `DIR/cut/verify.json` and fix a missed must-say
+   line or ask first (then cut again), or name it and why in the version note. Run
+   `yap-studio versions save DIR --note "Story cut. ..."`; when you left
    repeats out, name those lines in the note so they can ask for any back. Then run
    `yap-studio review --versions DIR --phone --json --detach`. Stop for the creator's review.
    Their notes arrive as `DIR/feedback/bN.json`. Write the edits as
@@ -305,7 +307,10 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    `needs_clarification`).
    If a note is completed in a later saved version, pass that version with `--version`;
    the reply measures that version without changing the batch's first resulting version.
-   Then run `yap-studio review --versions DIR --phone --json --detach` again. Repeat until
+   Run `yap-studio versions changes DIR` and read it before asking for review. Every line should
+   be a change you meant, and every note you replied `changed` to should appear under a change.
+   Undo or explain anything else in the version note, and fix any `changed` reply whose note is
+   missing. Then run `yap-studio review --versions DIR --phone --json --detach` again. Repeat until
    the creator is happy with the story. They say so with Make the final
    video on the review page or Yap Studio home, which arrives as a `final` request (see Yap
    Studio home in `AGENTS.md`), or in chat.
@@ -561,8 +566,9 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    Wait with `yap-studio status DIR --json --wait 540` as in step 6.
    Read its new version vM from `run.result`. Run
    `yap-studio feedback check DIR --version vM` so card and caption keeps are measured on
-   that final, and reply with
-   `--version vM` before the next `yap-studio review --versions DIR --phone --json --detach`.
+   that final, and reply with `--version vM`. Run `yap-studio versions changes DIR` on the new
+   final and check the list as in step 4 before the next
+   `yap-studio review --versions DIR --phone --json --detach`.
    After notes on the final, the next review is the new final (the whole video), with no
    separate cut review unless the creator asks to see the story again.
    `feedback apply` takes story and B-roll edits only; change cards, titles, and captions

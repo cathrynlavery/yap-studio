@@ -11,8 +11,10 @@ import pytest
 
 from yap_studio.brief import brief_approve, brief_set, brief_show
 from yap_studio.cli import _parser
+from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
+from yap_studio.feedback.changes import changes_report
 from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY, Op
@@ -269,6 +271,69 @@ def test_brief_operations_schema_call_and_cli_drift(tmp_path: Path) -> None:
             continue
         assert param.name in actions
         assert actions[param.name].option_strings
+
+
+def test_version_changes_registry_schema_and_signature() -> None:
+    op = REGISTRY["version_changes"]
+    assert op.fn is changes_report
+    assert op.side_effects == (
+        "Reads the project's saved versions, feedback batches and review replies. Writes nothing."
+    )
+    expected_params = list(inspect.signature(changes_report).parameters)
+    assert expected_params == ["project", "from_version", "to_version"]
+    assert [param.name for param in op.params()] == expected_params
+    assert all(param.description for param in op.params())
+
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["project"]
+    assert schema["additionalProperties"] is False
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in schema["properties"].items()
+    } == {
+        "project": {"type": "string"},
+        "from_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "to_version": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+    }
+
+
+def test_discover_registry_schema_and_cli_subcommands() -> None:
+    op = REGISTRY["discover"]
+    assert op.fn is discover
+    expected = {
+        "action": {"type": "string", "enum": ["add", "list", "remove"]},
+        "paths": {
+            "anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "null"}],
+            "default": None,
+        },
+        "person": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "name": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "tile": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+    }
+    assert list(inspect.signature(discover).parameters) == list(expected)
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == ["action"]
+    assert schema["additionalProperties"] is False
+    assert list(schema["properties"]) == list(expected)
+    assert all(prop["description"] for prop in schema["properties"].values())
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in schema["properties"].items()
+    } == expected
+
+    parser = _parser()
+    subparsers = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    discover_parser = subparsers.choices["discover"]
+    discover_subs = next(
+        action
+        for action in discover_parser._actions
+        if isinstance(action, argparse._SubParsersAction)
+    )
+    assert set(discover_subs.choices) == {"add", "list", "remove"}
 
 
 def test_media_usage_operations_schema_and_cli_drift() -> None:

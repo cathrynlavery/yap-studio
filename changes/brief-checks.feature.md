@@ -1,0 +1,1 @@
+- Every version is checked against its brief: length, platform, must-say lines, the ask and the hook. `verify` reports a `brief` section and the review page shows how many were met and what is missing.

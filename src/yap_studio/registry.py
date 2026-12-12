@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from typing import Any, Literal, Union, get_args, get_origin, get_type_hints
 
 from yap_studio.brief import brief_approve, brief_set, brief_show
+from yap_studio.covers.feed_library import discover
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
+from yap_studio.feedback.changes import changes_report
 from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
 from yap_studio.verify import verify
 
@@ -193,6 +195,8 @@ _VERIFY_DOC = inspect.getdoc(verify) or ""
 _DISK_DOC = inspect.getdoc(disk) or ""
 _ARCHIVE_DOC = inspect.getdoc(archive) or ""
 _RESTORE_DOC = inspect.getdoc(restore) or ""
+_CHANGES_DOC = inspect.getdoc(changes_report) or ""
+_DISCOVER_DOC = inspect.getdoc(discover) or ""
 _MEDIA_USED_DOC = inspect.getdoc(media_used) or ""
 _MEDIA_UNUSED_DOC = inspect.getdoc(media_unused) or ""
 _MEDIA_WHERE_DOC = inspect.getdoc(media_where) or ""
@@ -254,6 +258,24 @@ REGISTRY: dict[str, Op] = {
         side_effects=(
             "Reads the archive and hashes referenced takes. Extracts into a new or empty "
             "directory and updates project.json take paths when needed."
+        ),
+    ),
+    "version_changes": Op(
+        "version_changes",
+        changes_report,
+        summary=_CHANGES_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the project's saved versions, feedback batches and review replies. "
+            "Writes nothing."
+        ),
+    ),
+    "discover": Op(
+        "discover",
+        discover,
+        summary=_DISCOVER_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the Discover library and writes tile sidecars for new images. "
+            "Copies or deletes library files for add and remove."
         ),
     ),
     "media_used": Op(

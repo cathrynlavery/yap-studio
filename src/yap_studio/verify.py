@@ -16,6 +16,7 @@ from typing import Any, Literal
 import numpy as np
 
 from yap_studio import audio, ffmpeg, paths, receipt
+from yap_studio.checks.brief_checks import brief_report
 from yap_studio.checks.caption_contrast import (
     CONTRAST_SUFFIX,
     check_caption_contrast,
@@ -615,6 +616,7 @@ def _verify(
     transitions: Sequence[TransitionWindow | Mapping[str, Any]] | None = None,
     click_audio: str | Path | None = None,
     words_audio: str | Path | None = None,
+    project_dir: str | Path | None = None,
 ) -> dict:
     """Verify internal transition windows while retaining every audio join check."""
     del strict  # Exit policy belongs to report.exit_code; keep this public parameter.
@@ -865,6 +867,20 @@ def _verify(
                     if check.startswith("platform."):
                         coverage[check] = {"ran": True, "reason": None}
 
+            brief_findings, brief_section = brief_report(
+                media_path, info, platform=platform, project_dir=project_dir
+            )
+            findings.extend(brief_findings)
+            platform_row = brief_section["checks"]["brief.platform"]
+            if platform == "none" and platform_row.get("ran") and platform_row.get("platforms"):
+                for check in (
+                    "platform.shape",
+                    "platform.duration",
+                    "platform.resolution",
+                    "platform.fps",
+                ):
+                    coverage[check] = {"ran": True, "reason": None}
+
             caption_checks = ("captions.timing", "captions.cards")
             placed_checks = ("platform.safe_area", "layers.hyperframes")
             layout_checks = (*caption_checks, "captions.words", "faces.clearance", *placed_checks)
@@ -1074,6 +1090,7 @@ def _verify(
                 receipt=run_receipt,
                 target_lufs=effective_loudness_target,
                 platform=platform_report,
+                brief=brief_section,
                 detail=detail,
                 joins=joins,
                 sync=sync,

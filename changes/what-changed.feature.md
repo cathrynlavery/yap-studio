@@ -1,0 +1,1 @@
+- Each saved version lists what changed since the last one in plain words, with the review note each change answers, on the review page and with `yap-studio versions changes`.

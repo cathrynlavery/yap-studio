@@ -26,8 +26,17 @@ from yap_studio import ffmpeg, paths, receipt, voice
 from yap_studio.brief import load_brief
 from yap_studio.captions import _stripped
 from yap_studio.checks.model import format_time
-from yap_studio.covers.parts import CoverParts, RenderError, load_parts, render_parts, save_choice
+from yap_studio.covers import feed_library
+from yap_studio.covers.parts import (
+    CoverFeed,
+    CoverParts,
+    RenderError,
+    load_parts,
+    render_parts,
+    save_choice,
+)
 from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.feedback.changes import series_changes
 from yap_studio.feedback.clarify import (
     CarriedQuestionError,
     UnknownQuestionError,
@@ -44,6 +53,7 @@ from yap_studio.feedback.versions import (
     find_version_by_media,
     load_version,
     version_brief,
+    version_brief_checks,
     version_layers,
     version_report,
 )
@@ -595,6 +605,14 @@ class ReviewServer:
                     series.project_dir
                 ) else None
                 numbers = {item.version_id: item.number for item in series.versions}
+                changes_by_version: dict[str, list | None] | None = None
+                if series.project_dir is not None:
+                    try:
+                        changes_by_version = series_changes(
+                            series.project_dir, store=review.store,
+                        )
+                    except YapError:
+                        changes_by_version = None
                 for item in series.versions:
                     manifest = load_version(series.project_dir, item.version_id) if (
                         series.project_dir is not None) else None
@@ -607,6 +625,27 @@ class ReviewServer:
                              "report_status": report["status"] if report else None}
                     value["youtube_chapters"] = (((report or {}).get("qa") or {}).get(
                         "youtube_chapters") if value["final"] else None)
+                    raw_changes = (
+                        changes_by_version.get(item.version_id)
+                        if changes_by_version is not None and item.version_id is not None
+                        else None
+                    )
+                    if raw_changes is None:
+                        value["changes"] = None
+                    else:
+                        value["changes"] = [
+                            {
+                                **change,
+                                "notes": [
+                                    {**note, "version": numbers[note["version"]], "id": note["id"]}
+                                    for note in change.get("notes") or ()
+                                    if isinstance(note.get("version"), str)
+                                    and note["version"] in numbers
+                                    and isinstance(note.get("id"), str)
+                                ],
+                            }
+                            for change in raw_changes
+                        ]
                     value.update(duration_s=item.media.duration_s, fps=None,
                                  cfr=item.media.cfr, word_map=item.words is not None,
                                  comment_count=len(review.store.comments(item.sha256)))
@@ -795,19 +834,47 @@ class ReviewServer:
                                   file=sys.stderr)
                 return None
 
+            def _feed_mode(self, parts: CoverParts | None) -> tuple[bool, tuple[CoverFeed, ...]]:
+                cover = self._selected.media.path
+                if not is_cover(cover):
+                    return False, ()
+                if parts is not None and parts.feed:
+                    return False, parts.feed
+                if cover_mockups(cover):
+                    return False, ()
+                return True, ()
+
             def _cover_parts_json(self) -> dict:
                 parts = self._parts()
+                uses_library, own_feed = self._feed_mode(parts)
+                if uses_library:
+                    feed = []
+                    for item in feed_library.pick(self._selected.sha256):
+                        try:
+                            ref = feed_library.feed_ref(item)
+                        except OSError:
+                            continue
+                        feed.append({
+                            "url": f"api/cover-feed?k={ref}",
+                            "tile": list(item.tile),
+                            "width": item.width,
+                            "height": item.height,
+                        })
+                else:
+                    feed = [
+                        {"url": f"api/cover-feed?i={i}", "tile": list(item.tile),
+                         "width": item.width, "height": item.height}
+                        for i, item in enumerate(own_feed)
+                    ]
                 if parts is None:
-                    return {}
+                    return {"feed": feed} if feed else {}
                 approved = review.store.decision(self._selected.sha256)["approved"]
                 return {"parts": {
                     "looks": [{"id": look.id, "label": look.label, "words": look.words}
                               for look in parts.looks],
                     "words": [{"id": words.id, "lines": list(words.lines)}
                               for words in parts.words],
-                    "feed": [{"url": f"api/cover-feed?i={i}", "tile": list(feed.tile),
-                              "width": feed.width, "height": feed.height}
-                             for i, feed in enumerate(parts.feed)],
+                    "feed": feed,
                     "selected": {"look": parts.selected[0], "words": parts.selected[1]},
                     "chosen": approved.get("cover_choice") if approved else None,
                 }}
@@ -833,13 +900,23 @@ class ReviewServer:
                             {"Cache-Control": "private, max-age=3600"})
 
             def _cover_feed(self, query: dict[str, list[str]]) -> None:
-                parts = self._parts()
+                uses_library, own_feed = self._feed_mode(self._parts())
+                keys = query.get("k", [])
                 indices = query.get("i", [])
-                if (parts is None or len(indices) != 1 or not re.fullmatch(r"[0-9]+", indices[0])
-                        or len(indices[0]) > 2 or int(indices[0]) >= len(parts.feed)):
+                image: Path | None = None
+                if keys and not indices:
+                    if (uses_library and len(keys) == 1
+                            and re.fullmatch(r"[0-9a-f]{16}", keys[0])):
+                        found = feed_library.find(keys[0])
+                        if found is not None:
+                            image = found.image
+                elif indices and not keys:
+                    if (len(indices) == 1 and re.fullmatch(r"[0-9]+", indices[0])
+                            and len(indices[0]) <= 2 and int(indices[0]) < len(own_feed)):
+                        image = own_feed[int(indices[0])].image
+                if image is None:
                     self._error(404, "not_found", "cover feed not found")
                     return
-                image = parts.feed[int(indices[0])].image
                 try:
                     self._bytes(200, image.read_bytes(), _MEDIA_TYPES[image.suffix.lower()])
                 except OSError:
@@ -919,19 +996,40 @@ class ReviewServer:
                 if brief is None:
                     return None
                 made_under = None
+                checks = None
                 if self._selected.version_id is not None:
                     try:
-                        saved = version_brief(
-                            load_version(series.project_dir, self._selected.version_id),
-                        )
+                        manifest = load_version(series.project_dir, self._selected.version_id)
                     except YapError:
-                        saved = None
-                    if saved is not None:
-                        made_under = saved.revision
+                        manifest = None
+                    if manifest is not None:
+                        try:
+                            saved = version_brief(manifest)
+                        except YapError:
+                            saved = None
+                        if saved is not None:
+                            made_under = saved.revision
+                        try:
+                            raw_checks = version_brief_checks(manifest)
+                        except YapError:
+                            raw_checks = None
+                        if raw_checks is not None and raw_checks.get("ran") is True:
+                            missing = raw_checks.get("missing")
+                            checks = {
+                                "revision": raw_checks.get("revision"),
+                                "met": raw_checks.get("met"),
+                                "total": raw_checks.get("total"),
+                                "missing": list(missing) if isinstance(missing, list) else [],
+                            }
                 data = brief.to_dict()
                 data.pop("transcript", None)
                 data.pop("schema", None)
-                return {**data, "approved": brief.approved, "made_under": made_under}
+                return {
+                    **data,
+                    "approved": brief.approved,
+                    "made_under": made_under,
+                    "checks": checks,
+                }
 
             def _choose_text_hook(self, body: dict):
                 series = self._video.series

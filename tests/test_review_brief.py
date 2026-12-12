@@ -21,7 +21,7 @@ from test_review_server import removed_server as removed_server
 
 from yap_studio import receipt
 from yap_studio.brief import approve_brief, update_brief
-from yap_studio.feedback.versions import save_version
+from yap_studio.feedback.versions import load_version, save_version, version_brief_checks
 
 
 def _build_brief_server(
@@ -104,6 +104,15 @@ def test_review_brief_tracks_revisions_and_strips_transcript(
     assert brief_v2["must_say"] == ["Keep the first take", "Review on your phone"]
     assert "transcript" not in brief_v2
     assert "schema" not in brief_v2
+    expected_v2 = version_brief_checks(load_version(feedback_project, "v2"))
+    assert expected_v2 is not None and expected_v2["ran"] is True
+    assert brief_v2["checks"] == {
+        "revision": 2,
+        "met": expected_v2["met"],
+        "total": expected_v2["total"],
+        "missing": expected_v2["missing"],
+    }
+    assert brief_v2["checks"]["total"] > 0
 
     code, _, body = _in_process_request(server, "GET", "/api/review?version=1")
     assert code == 200
@@ -111,6 +120,24 @@ def test_review_brief_tracks_revisions_and_strips_transcript(
     assert brief_v1["revision"] == 2
     assert brief_v1["made_under"] == 1
     assert brief_v1["approved"] is False
+    expected_v1 = version_brief_checks(load_version(feedback_project, "v1"))
+    assert expected_v1 is not None and expected_v1["ran"] is True
+    assert brief_v1["checks"] == {
+        "revision": 1,
+        "met": expected_v1["met"],
+        "total": expected_v1["total"],
+        "missing": expected_v1["missing"],
+    }
+
+    # A corrupted brief-checks snapshot degrades checks to null without hiding the brief.
+    (feedback_project / "versions" / "v2" / "brief-checks.json").write_text(
+        "{corrupt", encoding="utf-8",
+    )
+    code, _, body = _in_process_request(server, "GET", "/api/review?version=2")
+    assert code == 200
+    corrupt_v2 = json.loads(body)["brief"]
+    assert corrupt_v2["made_under"] == 2
+    assert corrupt_v2["checks"] is None
 
 
 def test_review_brief_missing_invalid_and_pre_brief_version(
@@ -136,3 +163,41 @@ def test_review_brief_missing_invalid_and_pre_brief_version(
     brief = json.loads(body)["brief"]
     assert brief["revision"] == 1
     assert brief["made_under"] is None
+    assert brief["checks"] is None
+
+
+def test_review_brief_checks_null_when_checks_did_not_run(
+    feedback_project: Path, tmp_path: Path, monkeypatch,
+) -> None:
+    root = feedback_project
+    update_brief(root, {"point": "Point only without checkable targets"})
+    cut_brief = root / "cut" / "brief.json"
+    shutil.copyfile(root / "plans" / "brief.json", cut_brief)
+    receipt_path = root / "cut" / "receipt.json"
+    data = json.loads(receipt_path.read_text())
+    data["outputs"] = [
+        item for item in data["outputs"] if item["path"] != "cut/brief.json"
+    ] + [{"path": "cut/brief.json", "sha256": receipt.sha256_file(cut_brief)}]
+    _json(receipt_path, data)
+    save_version(root)
+
+    saved_checks = version_brief_checks(load_version(root, "v1"))
+    assert saved_checks is not None and saved_checks["ran"] is False
+
+    monkeypatch.setattr(
+        server_module,
+        "_QuietThreadingHTTPServer",
+        lambda *_args: SimpleNamespace(server_port=0, server_close=lambda: None),
+    )
+    store = ReviewStore(tmp_path / "data")
+    video = version_video([str(root)], store, lambda _: [])
+    server = ReviewServer(
+        video.media, video.sha256, None, store, token="test-token",
+        series=video.series, send_runner=lambda work: work(),
+    )
+
+    code, _, body = _in_process_request(server, "GET", "/api/review?version=1")
+    assert code == 200
+    brief = json.loads(body)["brief"]
+    assert brief["made_under"] == 1
+    assert brief["checks"] is None

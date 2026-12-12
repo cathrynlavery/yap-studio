@@ -63,6 +63,14 @@ SPLICE_CHECK_IDS = (
     "splice.click", "splice.level", "splice.room_tone", "splice.pace", "splice.heard",
 )
 
+BRIEF_CHECK_IDS: tuple[str, ...] = (
+    "brief.length",
+    "brief.platform",
+    "brief.must_say",
+    "brief.ask",
+    "brief.hook",
+)
+
 
 @dataclass(frozen=True)
 class TransitionWindow:
@@ -97,7 +105,7 @@ class Finding:
     evidence: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.check not in CHECK_IDS + PILOT_CHECK_IDS + SPLICE_CHECK_IDS:
+        if self.check not in CHECK_IDS + PILOT_CHECK_IDS + SPLICE_CHECK_IDS + BRIEF_CHECK_IDS:
             raise ValueError(f"unknown check id: {self.check}")
         if self.severity not in {"fail", "warn", "info"}:
             raise ValueError(f"unknown severity: {self.severity}")
