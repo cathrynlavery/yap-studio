@@ -66,7 +66,8 @@ def test_ingest_words_and_status_json(
     assert result["time_base"] == "source"
     assert main(["status", str(root), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
-    assert result["next"] == "write edit.json segments (read `yap-studio words DIR`)"
+    assert result["next"].startswith("write the brief:")
+    assert "write edit.json segments (read `yap-studio words DIR`)" in result["needs"]
 
 
 def test_status_has_empty_warnings_after_clean_ingest(
