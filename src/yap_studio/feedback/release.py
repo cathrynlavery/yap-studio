@@ -119,6 +119,13 @@ def _snapshot_bytes(manifest: VersionManifest, entry: dict) -> bytes:
     return data
 
 
+def _caption_brand(doc: dict) -> tuple[str | None, str | None]:
+    brand = doc.get("brand")
+    if not isinstance(brand, dict):
+        return None, None
+    return brand.get("captions_font") or None, brand.get("accent_color") or None
+
+
 def _style_target(ref: str, source_label: str) -> str:
     if "\\" in ref:
         raise VersionError(f"Invalid style path in {source_label}: {ref}.")
@@ -353,6 +360,20 @@ def _plan_restore(
             raise InputError(
                 str(captions_source.path / cap_entry["file"]),
                 "style snapshot must be a JSON object",
+            )
+        cap_brand = _caption_brand(cap_doc)
+        target_brand = _caption_brand(target_doc)
+        if cap_brand != target_brand:
+            cap_font, cap_accent = (value or "none" for value in cap_brand)
+            target_font, target_accent = (value or "none" for value in target_brand)
+            raise VersionError(
+                f"Captions from {captions_source.id} use brand caption font {cap_font} "
+                f"and accent {cap_accent}, but the style they would go into uses "
+                f"{target_font} and {target_accent}; the brand would change them.",
+                suggested_action=(
+                    f"Mix the whole style from {captions_source.id} with "
+                    f"--style {captions_source.id}, or match the brand first."
+                ),
             )
         merged_style = copy.deepcopy(target_doc)
         if "captions" in cap_doc:

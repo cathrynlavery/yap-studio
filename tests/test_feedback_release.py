@@ -1003,6 +1003,153 @@ def test_mix_captions_keeps_other_style_keys_and_refuses_preset(
         assert not (root / "versions" / "mix.json").exists()
 
 
+def test_mix_captions_refuses_mismatched_brand_and_allows_matching_brand(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    final = root / "final" / "sample-video.mp4"
+    final.parent.mkdir(exist_ok=True)
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+
+    def _save_style_version(
+        style_rel: str, style_doc: dict, *, minutes: int, label: str,
+    ):
+        _json(root / style_rel, style_doc)
+        project_data["style"] = style_rel
+        _json(root / "project.json", project_data)
+        _render_media(final, 120, label=label)
+        return save_version(root, media=final, now=lambda: NOW + timedelta(minutes=minutes))
+
+    # v1: brand caption font Geist + accent #FF5500
+    _save_style_version(
+        "styles/v1.json",
+        {
+            "schema": "yap-studio/style@1",
+            "theme": "warm",
+            "brand": {
+                "captions_font": "Geist",
+                "accent_color": "#FF5500",
+                "titles_font": "Gelasio",
+            },
+            "captions": {"font": "Geist", "size_px": 64},
+        },
+        minutes=0,
+        label="brand v1",
+    )
+    # v2: different brand.captions_font (Inter), same accent
+    _save_style_version(
+        "styles/v2.json",
+        {
+            "schema": "yap-studio/style@1",
+            "theme": "cool",
+            "brand": {"captions_font": "Inter", "accent_color": "#FF5500"},
+            "captions": {"font": "Inter", "size_px": 72},
+        },
+        minutes=5,
+        label="brand v2",
+    )
+    # v3: same brand.captions_font (Geist), different brand.accent_color (#00AAFF)
+    _save_style_version(
+        "styles/v3.json",
+        {
+            "schema": "yap-studio/style@1",
+            "theme": "dark",
+            "brand": {"captions_font": "Geist", "accent_color": "#00AAFF"},
+            "captions": {"font": "Geist", "size_px": 80},
+        },
+        minutes=10,
+        label="brand v3",
+    )
+    # v4: no brand set (unset prints as "none")
+    _save_style_version(
+        "styles/v4.json",
+        {
+            "schema": "yap-studio/style@1",
+            "theme": "plain",
+            "captions": {"font": "Inter", "size_px": 70},
+        },
+        minutes=15,
+        label="brand v4",
+    )
+    # v5: matching caption brand (Geist + #FF5500), different titles_font
+    _save_style_version(
+        "styles/v5.json",
+        {
+            "schema": "yap-studio/style@1",
+            "theme": "editorial",
+            "brand": {
+                "captions_font": "Geist",
+                "accent_color": "#FF5500",
+                "titles_font": "Playfair Display",
+            },
+            "captions": {"font": "Geist", "size_px": 90},
+        },
+        minutes=20,
+        label="brand v5",
+    )
+
+    watched = [
+        root / "project.json",
+        root / "styles" / "v1.json",
+        root / "styles" / "v2.json",
+        root / "styles" / "v3.json",
+        root / "styles" / "v4.json",
+        root / "styles" / "v5.json",
+    ]
+    before = {path: path.read_bytes() for path in watched}
+
+    # Refused when brand.captions_font differs (explicit style + captions).
+    with pytest.raises(VersionError) as font_exc:
+        mix(root, {"style": "v2", "captions": "v1"})
+    font_msg = str(font_exc.value)
+    assert "v1" in font_msg
+    assert "Geist" in font_msg and "Inter" in font_msg
+    assert "#FF5500" in font_msg
+    assert font_exc.value.suggested_action == (
+        "Mix the whole style from v1 with --style v1, or match the brand first."
+    )
+    assert {path: path.read_bytes() for path in watched} == before
+    assert not (root / "versions" / "mix.json").exists()
+
+    # Refused when brand.accent_color differs (explicit style + captions).
+    with pytest.raises(VersionError) as accent_exc:
+        mix(root, {"style": "v3", "captions": "v1"})
+    accent_msg = str(accent_exc.value)
+    assert "v1" in accent_msg
+    assert "#FF5500" in accent_msg and "#00AAFF" in accent_msg
+    assert accent_exc.value.suggested_action == (
+        "Mix the whole style from v1 with --style v1, or match the brand first."
+    )
+    assert {path: path.read_bytes() for path in watched} == before
+    assert not (root / "versions" / "mix.json").exists()
+
+    # Refused when mixing captions into current style whose brand differs (unset prints as "none").
+    with pytest.raises(VersionError) as unset_exc:
+        mix(root, {"captions": "v4"})
+    unset_msg = str(unset_exc.value)
+    assert "v4" in unset_msg
+    assert "none" in unset_msg and "Geist" in unset_msg and "#FF5500" in unset_msg
+    assert unset_exc.value.suggested_action == (
+        "Mix the whole style from v4 with --style v4, or match the brand first."
+    )
+    assert {path: path.read_bytes() for path in watched} == before
+    assert not (root / "versions" / "mix.json").exists()
+
+    # Allowed when brand.captions_font and brand.accent_color match (titles_font may differ).
+    res = mix(root, {"captions": "v1"})
+    assert res["parts"] == {"captions": "v1"}
+    assert json.loads((root / "styles" / "v5.json").read_text(encoding="utf-8")) == {
+        "schema": "yap-studio/style@1",
+        "theme": "editorial",
+        "brand": {
+            "captions_font": "Geist",
+            "accent_color": "#FF5500",
+            "titles_font": "Playfair Display",
+        },
+        "captions": {"font": "Geist", "size_px": 64},
+    }
+
+
 def _anchored_versions(root: Path) -> tuple:
     from yap_studio.project.model import CutWord, CutWords
     from yap_studio.receipt import sha256_file
