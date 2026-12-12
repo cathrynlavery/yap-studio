@@ -414,6 +414,31 @@ def test_archive_restore_round_trip_with_final(reel: Path, tmp_path: Path) -> No
     assert rebuilt["final"] and (restored_dir / rebuilt["final"]).is_file()
 
 
+def test_archive_restore_keeps_pending_and_paid_voice_files(
+    reel: Path, tmp_path: Path,
+) -> None:
+    expected = {
+        ".yap/music/pending.json": b'{"request_id":"m1","status":"pending"}\n',
+        ".yap/voice/pending.json": b'{"request_id":"v1","status":"pending"}\n',
+        ".yap/cache/voice/x.mp3": b"\x00\xffvoice-audio-bytes",
+    }
+    for rel, payload in expected.items():
+        target = reel / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(payload)
+
+    archived = archive(str(reel), to=str(tmp_path / "archives"))
+    with zipfile.ZipFile(archived["archive"], "r") as zf:
+        names = set(zf.namelist())
+        assert set(expected) <= names
+        assert ".yap/identity.json" not in names
+
+    restored_dir = tmp_path / "restored"
+    restore(archived["archive"], str(restored_dir))
+    for rel, payload in expected.items():
+        assert (restored_dir / rel).read_bytes() == payload
+
+
 def test_restore_refuses_changed_or_missing_take(reel: Path, tmp_path: Path) -> None:
     _finish_reel(reel)
     archived = archive(str(reel), to=str(tmp_path / "archives"))

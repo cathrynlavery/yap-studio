@@ -432,7 +432,11 @@ def _include_decision_in_archive(rel: str) -> bool:
     if rel == "archive.json":
         return False
     parts = PurePosixPath(rel).parts
-    return parts[0] != ".yap" or parts[:3] == (".yap", "cache", "music")
+    return (
+        parts[0] != ".yap"
+        or parts[:2] in {(".yap", "music"), (".yap", "voice")}
+        or parts[:3] in {(".yap", "cache", "music"), (".yap", "cache", "voice")}
+    )
 
 
 def archive(
