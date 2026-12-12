@@ -16,6 +16,7 @@ from test_stage_captions import set_elements
 from test_stage_graphics import graphic
 
 from yap_studio import cache, cli, receipt
+from yap_studio import disk as disk_module
 from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import InputError, OutputPathError, ValidationError, YapError
 from yap_studio.feedback import release
@@ -234,6 +235,88 @@ def test_review_protection_keeps_entire_stage(
     assert cut_outputs <= set(kept_by_path)
     for rel in cut_outputs:
         assert kept_by_path[rel]["reason"] == "a review points at cut/cut.mp4"
+    sizes = proj["bytes"]
+    assert (
+        sizes["decisions"] + sizes["rebuildable"] + sizes["versions"] + sizes["takes"]
+        == sizes["total"]
+    )
+
+
+def test_clean_rechecks_reviews_and_changed_files_under_lock(
+    reel: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "data"))
+    _add_scratch(reel)
+    cut_outputs = {
+        path.relative_to(reel.resolve()).as_posix()
+        for path in receipt_output_paths(reel, read_receipt(reel / "cut") or {})
+        if path.is_file()
+    }
+    assert cut_outputs and "cut/cut.mp4" in cut_outputs
+
+    sha = receipt.sha256_file(reel / "cut/cut.mp4")
+    pilot_file = reel / "pilot/x.mp4"
+    work_file = reel / ".yap/work/tmp/a.bin"
+    orig_work_size = work_file.stat().st_size
+
+    before = disk([str(reel)], clean=True)
+    originally_rebuildable = {
+        item["path"]: item["bytes"] for item in before["projects"][0]["rebuildable"]
+    }
+    assert cut_outputs <= set(originally_rebuildable)
+    assert {"pilot/x.mp4", "stills/sheet.png", ".yap/work/tmp/a.bin"} <= set(originally_rebuildable)
+
+    real_check_busy = disk_module._check_busy
+    calls = 0
+
+    def race_under_lock(root: Path) -> None:
+        nonlocal calls
+        real_check_busy(root)
+        calls += 1
+        if calls == 2:
+            review_file = data_dir() / "reviews" / f"{sha}.json"
+            review_file.parent.mkdir(parents=True, exist_ok=True)
+            review_file.write_text("{}\n", encoding="utf-8")
+            pilot_file.write_bytes(b"updated-pilot")
+            orig_stat = work_file.stat()
+            work_file.write_bytes(b"X" * orig_work_size)
+            os.utime(
+                work_file,
+                ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000),
+            )
+
+    monkeypatch.setattr(disk_module, "_check_busy", race_under_lock)
+
+    cleaned = disk([str(reel)], clean=True, yes=True)
+    assert calls == 2
+
+    proj = cleaned["projects"][0]
+    for rel in sorted(cut_outputs):
+        assert (reel / rel).is_file(), f"review-protected cut output was deleted: {rel}"
+    assert pilot_file.is_file()
+    assert pilot_file.read_bytes() == b"updated-pilot"
+    assert work_file.is_file()
+    assert work_file.read_bytes() == b"X" * orig_work_size
+    assert not (reel / "stills/sheet.png").exists()
+
+    kept_by_path = {item["path"]: item for item in proj["kept"]}
+    for rel in cut_outputs:
+        assert kept_by_path[rel]["reason"] == "a review points at cut/cut.mp4"
+    assert kept_by_path["pilot/x.mp4"]["reason"] == "changed since it was listed"
+    assert kept_by_path[".yap/work/tmp/a.bin"]["reason"] == "changed since it was listed"
+
+    skipped = cut_outputs | {"pilot/x.mp4", ".yap/work/tmp/a.bin"}
+    expected_removed = sum(
+        size for rel, size in originally_rebuildable.items() if rel not in skipped
+    )
+    assert proj["removed_bytes"] == expected_removed
+    assert cleaned["freed_bytes"] == expected_removed
+    assert {item["path"] for item in proj["rebuildable"]}.isdisjoint(skipped)
+    for item in proj["rebuildable"]:
+        assert set(item) == {"path", "bytes"}
+    for item in proj["kept"]:
+        assert set(item) == {"path", "bytes", "reason"}
+
     sizes = proj["bytes"]
     assert (
         sizes["decisions"] + sizes["rebuildable"] + sizes["versions"] + sizes["takes"]

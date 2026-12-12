@@ -122,8 +122,8 @@ def _check_busy(root: Path) -> None:
         raise run_detach.running_error(root, state)
 
 
-def _safe_regular_size(root: Path, target: Path) -> int | None:
-    """Return lstat size if target is a regular non-symlink file strictly inside root."""
+def _safe_regular_stat(root: Path, target: Path) -> os.stat_result | None:
+    """Return lstat result if target is a regular non-symlink file strictly inside root."""
     try:
         rel = target.relative_to(root)
     except ValueError:
@@ -144,7 +144,13 @@ def _safe_regular_size(root: Path, target: Path) -> int | None:
         return None
     if not target.resolve().is_relative_to(root):
         return None
-    return st.st_size
+    return st
+
+
+def _safe_regular_size(root: Path, target: Path) -> int | None:
+    """Return lstat size if target is a regular non-symlink file strictly inside root."""
+    st = _safe_regular_stat(root, target)
+    return None if st is None else st.st_size
 
 
 def _prune_empty_dirs(root: Path, relative: tuple[str, ...]) -> None:
@@ -229,7 +235,7 @@ def _is_rebuildable_stage_output(parts: tuple[str, ...], stage: str) -> bool:
 
 def _classify_project(
     root: Path, protected_digests: set[str],
-) -> tuple[dict[str, Any], list[str], list[str]]:
+) -> tuple[dict[str, Any], list[str], list[str], dict[str, int]]:
     """Classify regular files in a project and collect decision and version JSON paths."""
     project = load_project(root / "project.json")
     take_paths = {(root / take.path).resolve() for take in project.takes}
@@ -249,7 +255,7 @@ def _classify_project(
                 path_to_stage.setdefault(target, folder)
 
     by_kind = {"decisions": 0, "rebuildable": 0, "versions": 0, "takes": 0}
-    candidates: list[tuple[Path, str, int, str | None]] = []
+    candidates: list[tuple[Path, str, int, int, str | None]] = []
     decision_paths: list[str] = []
     version_json_paths: list[str] = []
 
@@ -284,9 +290,9 @@ def _classify_project(
                 ):
                     version_json_paths.append(rel)
             elif full in path_to_stage:
-                candidates.append((full, rel, size, path_to_stage[full]))
+                candidates.append((full, rel, size, st.st_mtime_ns, path_to_stage[full]))
             elif parts[0] in {"pilot", "stills"} or parts[:2] == (".yap", "work"):
-                candidates.append((full, rel, size, None))
+                candidates.append((full, rel, size, st.st_mtime_ns, None))
             else:
                 by_kind["decisions"] += size
                 decision_paths.append(rel)
@@ -295,7 +301,7 @@ def _classify_project(
     stage_reasons: dict[str, str] = {}
     if protected_digests and candidates:
         identity = IdentityCache(root)
-        for full, rel, _size, stage in candidates:
+        for full, rel, _size, _mtime_ns, stage in candidates:
             digest = identity.known_sha256(full)
             if digest is None:
                 digest = receipt.sha256_file(full)
@@ -306,8 +312,9 @@ def _classify_project(
                     stage_reasons[stage] = reason
 
     rebuildable: list[dict[str, Any]] = []
+    rebuildable_mtimes: dict[str, int] = {}
     kept: list[dict[str, Any]] = []
-    for _full, rel, size, stage in sorted(candidates, key=lambda item: item[1]):
+    for _full, rel, size, mtime_ns, stage in sorted(candidates, key=lambda item: item[1]):
         reason = direct_reasons.get(rel) or (
             stage_reasons.get(stage) if stage is not None else None
         )
@@ -317,6 +324,7 @@ def _classify_project(
         else:
             by_kind["rebuildable"] += size
             rebuildable.append({"path": rel, "bytes": size})
+            rebuildable_mtimes[rel] = mtime_ns
 
     by_kind["total"] = sum(by_kind.values())
     report = {
@@ -327,36 +335,82 @@ def _classify_project(
         "kept": kept,
         "removed_bytes": 0,
     }
-    return report, decision_paths, version_json_paths
+    return report, decision_paths, version_json_paths, rebuildable_mtimes
 
 
-def _scan_project(root: Path, protected_digests: set[str]) -> dict[str, Any]:
+def _scan_project(
+    root: Path, protected_digests: set[str],
+) -> tuple[dict[str, Any], dict[str, int]]:
     """Classify regular files in a project by kind and apply review protection."""
-    return _classify_project(root, protected_digests)[0]
+    report, _, _, rebuildable_mtimes = _classify_project(root, protected_digests)
+    return report, rebuildable_mtimes
 
 
-def _clean_project(root: Path, report: dict[str, Any]) -> int:
+def _clean_project(
+    root: Path, report: dict[str, Any], original_mtimes: dict[str, int],
+) -> int:
     """Remove rebuildable files for one project under its lock."""
     removed_bytes = 0
+    removed_items: list[dict[str, Any]] = []
+    extra_kept: list[dict[str, Any]] = []
     with paths.operation(), project_lock(root):
         _check_busy(root)
+        rescan_report, _, _, rescan_mtimes = _classify_project(root, _protected_digests())
+        rescan_rebuildable = {item["path"]: item for item in rescan_report["rebuildable"]}
+        rescan_kept = {item["path"]: item for item in rescan_report["kept"]}
         for item in report["rebuildable"]:
-            target = root / item["path"]
-            size = _safe_regular_size(root, target)
-            if size is None:
+            rel = item["path"]
+            orig_size = item["bytes"]
+            orig_mtime = original_mtimes.get(rel)
+            fresh = rescan_rebuildable.get(rel)
+            if fresh is None and rel in rescan_kept:
+                extra_kept.append(rescan_kept[rel])
                 continue
-            target.unlink()
-            removed_bytes += size
+            target = root / rel
+            st = _safe_regular_stat(root, target) if fresh is not None else None
+            if (
+                fresh is not None
+                and st is not None
+                and orig_mtime is not None
+                and fresh["bytes"] == orig_size
+                and rescan_mtimes.get(rel) == orig_mtime
+                and st.st_size == orig_size
+                and st.st_mtime_ns == orig_mtime
+            ):
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    continue
+                removed_bytes += st.st_size
+                removed_items.append(item)
+                continue
+            try:
+                existing = os.lstat(target)
+            except OSError:
+                continue
+            size = existing.st_size if stat.S_ISREG(existing.st_mode) else 0
+            extra_kept.append({
+                "path": rel,
+                "bytes": size,
+                "reason": "changed since it was listed",
+            })
         for scratch in _SCRATCH_DIRS:
             _prune_empty_dirs(root, scratch)
+    report["rebuildable"] = removed_items
+    if extra_kept:
+        report["kept"] = sorted(
+            [*report["kept"], *extra_kept], key=lambda item: item["path"],
+        )
     report["removed_bytes"] = removed_bytes
-    report["bytes"]["rebuildable"] = max(0, report["bytes"]["rebuildable"] - removed_bytes)
-    report["bytes"]["total"] = (
-        report["bytes"]["decisions"]
-        + report["bytes"]["rebuildable"]
-        + report["bytes"]["versions"]
-        + report["bytes"]["takes"]
+    bytes_after = dict(rescan_report["bytes"])
+    bytes_after["rebuildable"] = max(0, bytes_after["rebuildable"] - removed_bytes)
+    bytes_after["total"] = (
+        bytes_after["decisions"]
+        + bytes_after["rebuildable"]
+        + bytes_after["versions"]
+        + bytes_after["takes"]
     )
+    report["bytes"] = bytes_after
     return removed_bytes
 
 
@@ -390,12 +444,13 @@ def disk(
             _check_busy(root)
 
     protected_digests = _protected_digests() if roots else set()
-    project_reports = [_scan_project(root, protected_digests) for root in roots]
+    scans = [_scan_project(root, protected_digests) for root in roots]
+    project_reports = [report for report, _ in scans]
 
     if mode == "cleaned":
         freed_bytes = sum(
-            _clean_project(root, report)
-            for root, report in zip(roots, project_reports, strict=True)
+            _clean_project(root, report, mtimes)
+            for root, (report, mtimes) in zip(roots, scans, strict=True)
         )
     elif mode == "dry_run":
         freed_bytes = sum(report["bytes"]["rebuildable"] for report in project_reports)
@@ -512,7 +567,7 @@ def archive(
                 f"keep {take_path} if you delete the project"
             )
 
-    _, decision_paths, version_json_paths = _classify_project(root, set())
+    _, decision_paths, version_json_paths, _ = _classify_project(root, set())
     member_set = {rel for rel in decision_paths if _include_decision_in_archive(rel)}
     member_set.update(version_json_paths)
     if final_rel is not None:
