@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import decimal
 import json
 import math
 import re
@@ -205,6 +206,10 @@ def approve_brief(
         return validated, True
 
 
+def _format_length(value: float) -> str:
+    return format(decimal.Decimal(repr(float(value))), "f").removesuffix(".0")
+
+
 def format_brief(brief: Brief) -> str:
     """Format the editable brief fields as human-readable text."""
     lines: list[str] = []
@@ -220,7 +225,7 @@ def format_brief(brief: Brief) -> str:
     if brief.platforms:
         lines.append(f"Platforms: {', '.join(brief.platforms)}")
     if brief.length_s is not None:
-        lines.append(f"Length: {brief.length_s:g} s")
+        lines.append(f"Length: {_format_length(brief.length_s)} s")
     if brief.must_say:
         lines.append("Must say:")
         lines.extend(f"- {item}" for item in brief.must_say)

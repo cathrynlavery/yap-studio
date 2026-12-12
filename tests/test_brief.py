@@ -318,6 +318,27 @@ def test_format_and_parse_brief_round_trip(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ("length_s", "expected_line"),
+    [
+        (45, "Length: 45 s"),
+        (45.0, "Length: 45 s"),
+        (45.5, "Length: 45.5 s"),
+        (45.1234567, "Length: 45.1234567 s"),
+        (0.00001, "Length: 0.00001 s"),
+        (7199.999999999, "Length: 7199.999999999 s"),
+    ],
+)
+def test_format_and_parse_brief_preserves_exact_length(
+    length_s: float, expected_line: str,
+) -> None:
+    formatted = brief_mod.format_brief(Brief(revision=1, approved_at=None, length_s=length_s))
+    assert formatted == f"{expected_line}\n"
+    parsed = brief_mod.parse_brief_text(formatted)
+    assert parsed == {"length_s": float(length_s)}
+    assert parsed["length_s"] == length_s
+
+
+@pytest.mark.parametrize(
     ("raw", "expected"),
     [
         ("45", 45.0),
@@ -545,12 +566,23 @@ def test_brief_cli_from_file_and_approve_missing_fields(
 
 
 @pytest.mark.parametrize("with_notes", [False, True])
+@pytest.mark.parametrize(
+    ("length_s", "expected_length"),
+    [
+        (45, "Length: 45 s"),
+        (45.1234567, "Length: 45.1234567 s"),
+    ],
+)
 def test_brief_cli_show_stdout_round_trips_through_from_file(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], with_notes: bool,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    with_notes: bool,
+    length_s: float,
+    expected_length: str,
 ) -> None:
     project_dir = tmp_path / "video"
     _project_file(project_dir)
-    fields = dict(_complete_fields())
+    fields = {**_complete_fields(), "length_s": length_s}
     if with_notes:
         fields["notes"] = "Keep energy conversational.\nShow the timer on screen."
     brief_mod.update_brief(project_dir, fields)
@@ -562,6 +594,7 @@ def test_brief_cli_show_stdout_round_trips_through_from_file(
 
     assert cli.main(["brief", "show", str(project_dir)]) == 0
     show_cap = capsys.readouterr()
+    assert f"{expected_length}\n" in show_cap.out
     assert "Revision 1, approved at " in show_cap.err
     assert "Revision " not in show_cap.out
 
