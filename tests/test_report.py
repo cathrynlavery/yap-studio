@@ -116,6 +116,7 @@ def test_top_level_keys_are_pinned() -> None:
         "edit_list",
         "sources",
         "platform",
+        "brief",
         "summary",
         "findings",
         "cuts",
@@ -377,3 +378,149 @@ def test_exit_codes_allow_warnings_unless_strict() -> None:
     assert exit_code(warning, False) == 0
     assert exit_code(warning, True) == 1
     assert exit_code(failing, False) == 1
+
+
+def test_build_report_places_brief_after_platform_and_defaults_to_none() -> None:
+    brief_section = {
+        "schema": "yap-studio/brief-checks@1",
+        "ran": True,
+        "reason": None,
+        "source": "plans/brief.json",
+        "revision": 2,
+        "approved": True,
+        "met": 4,
+        "total": 5,
+        "missing": ["must-say 'Review on your phone'"],
+        "checks": {},
+    }
+    media_info = SimpleNamespace(
+        path="/tmp/final.mp4",
+        width=1080,
+        height=1920,
+        orientation="vertical",
+        fps=Fraction(30),
+        duration_s=2.0,
+        video_frames=60,
+        sample_rate=48000,
+        has_audio=True,
+    )
+    structure = SimpleNamespace(
+        integrated_lufs=-14.0,
+        lra_lu=1.0,
+        true_peak_dbtp=-2.0,
+        black=[],
+        freeze=[],
+    )
+    common = dict(
+        media_info=media_info,
+        edit_list=None,
+        sources=[],
+        findings=[],
+        structure=structure,
+        checks={},
+        receipt={},
+        target_lufs=-14.0,
+        detected=SimpleNamespace(results=[]),
+    )
+    without_brief = build_report(**common)
+    assert list(without_brief) == TOP_LEVEL_KEYS
+    assert without_brief["brief"] is None
+    assert "Brief" not in without_brief["summary"]["text"]
+
+    with_brief = build_report(**common, brief=brief_section)
+    assert list(with_brief) == TOP_LEVEL_KEYS
+    assert with_brief["brief"] == brief_section
+    assert (
+        "  Brief (revision 2, approved): 4 of 5 met. Missing: must-say 'Review on your phone'"
+        in with_brief["summary"]["text"]
+    )
+
+
+def test_summarize_brief_line_and_skip_reasons() -> None:
+    # Old report without a brief key still summarizes cleanly with no Brief line.
+    legacy = _report(status="pass")
+    assert "brief" not in legacy
+    assert "Brief" not in summarize(legacy)
+
+    # Unapproved brief with all checks met.
+    unapproved = _report(status="pass")
+    unapproved["brief"] = {
+        "schema": "yap-studio/brief-checks@1",
+        "ran": True,
+        "reason": None,
+        "source": "plans/brief.json",
+        "revision": 1,
+        "approved": False,
+        "met": 5,
+        "total": 5,
+        "missing": [],
+        "checks": {},
+    }
+    assert "  Brief (revision 1, not approved): all 5 met" in summarize(unapproved)
+
+    # Silent skip reasons do not clutter Not checked.
+    for silent_reason in ("no project next to this render", "no brief"):
+        report = _report(status="pass")
+        report["brief"] = {"ran": False, "reason": silent_reason}
+        assert "Brief" not in summarize(report)
+
+    # Non-silent skip reasons appear under Not checked.
+    for visible_reason in (
+        "cannot read the brief: invalid JSON",
+        "no brief checks could run",
+    ):
+        report = _report(status="pass")
+        report["brief"] = {"ran": False, "reason": visible_reason}
+        text = summarize(report)
+        assert "Not checked:" in text
+        assert f"  Brief: {visible_reason}" in text
+
+
+def test_summarize_prints_brief_findings_like_other_findings() -> None:
+    report = _report(status="warn")
+    report["summary"]["warn"] = 2
+    report["findings"] = [
+        Finding(
+            "brief.must_say",
+            "warn",
+            "Must-say line from the brief is missing: 'Review on your phone'.",
+            suggested_action=(
+                "Restore the segment with this line, re-record it, or update the brief."
+            ),
+            evidence={"line": "Review on your phone"},
+        ).to_dict(),
+        Finding(
+            "brief.ask",
+            "warn",
+            "The brief's ask ('Try it today') was not heard in the closing window (after 0:33.2).",
+            time_s=33.2,
+            suggested_action=(
+                "Keep the closing call to action near the end of the video, or update the brief."
+            ),
+            evidence={"ask": "Try it today"},
+        ).to_dict(),
+    ]
+    report["brief"] = {
+        "schema": "yap-studio/brief-checks@1",
+        "ran": True,
+        "reason": None,
+        "source": "plans/brief.json",
+        "revision": 2,
+        "approved": True,
+        "met": 3,
+        "total": 5,
+        "missing": ["must-say 'Review on your phone'", "ask"],
+        "checks": {},
+    }
+    text = summarize(report)
+    assert "WARN: 2 things to check" in text
+    assert (
+        "  Whole video       Must-say line from the brief is missing: 'Review on your phone'."
+        in text
+    )
+    assert "  At 0:33.2         The brief's ask ('Try it today')" in text
+    assert (
+        "  Brief (revision 2, approved): 3 of 5 met. "
+        "Missing: must-say 'Review on your phone', ask"
+        in text
+    )

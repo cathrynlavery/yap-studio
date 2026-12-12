@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from yap_studio import __version__
+from yap_studio.checks.brief_checks import brief_line
 from yap_studio.checks.model import CHECK_IDS, Finding, format_time
 
 REPORT_SCHEMA = "yap-studio/verify-report@1"
@@ -19,6 +20,7 @@ TOP_LEVEL_KEYS = [
     "edit_list",
     "sources",
     "platform",
+    "brief",
     "summary",
     "findings",
     "cuts",
@@ -27,6 +29,11 @@ TOP_LEVEL_KEYS = [
     "checks",
     "receipt",
 ]
+
+_SILENT_BRIEF_SKIP_REASONS = frozenset({
+    "no project next to this render",
+    "no brief",
+})
 
 _SEVERITY_ORDER = {"fail": 0, "warn": 1, "info": 2}
 _WHOLE_FILE_CHECKS = {
@@ -177,6 +184,7 @@ def build_report(
     receipt: dict[str, Any],
     target_lufs: float,
     platform: dict[str, Any] | None = None,
+    brief: dict[str, Any] | None = None,
     detail: Literal["summary", "full"] = "summary",
     joins: Any | None = None,
     sync: Any | None = None,
@@ -288,6 +296,7 @@ def build_report(
         "edit_list": edit_row,
         "sources": sources,
         "platform": platform,
+        "brief": brief,
         "summary": {
             "mode": mode,
             "status": status,
@@ -517,7 +526,26 @@ def _not_checked(report: dict[str, Any]) -> list[str]:
                 skipped.pop(key)
     for check, reason in skipped.items():
         lines.append(f"  {_CHECK_LABELS[check]}: {reason}")
+    brief = report.get("brief")
+    if isinstance(brief, dict) and not brief.get("ran"):
+        reason = brief.get("reason")
+        if reason and reason not in _SILENT_BRIEF_SKIP_REASONS:
+            lines.append(f"  Brief: {reason}")
     return lines
+
+
+def _brief_summary_line(report: dict[str, Any]) -> str | None:
+    brief = report.get("brief")
+    if not isinstance(brief, dict) or not brief.get("ran"):
+        return None
+    line = brief_line(brief)
+    if not line:
+        return None
+    approval = "approved" if brief.get("approved") else "not approved"
+    revision = brief.get("revision")
+    if revision is not None:
+        return f"  Brief (revision {revision}, {approval}): {line}"
+    return f"  Brief ({approval}): {line}"
 
 
 def summarize(report: dict[str, Any]) -> str:
@@ -587,6 +615,9 @@ def summarize(report: dict[str, Any]) -> str:
         extras.append("  No black or frozen picture")
     else:
         extras.append(f"  Picture: {black} black, {freeze} frozen intervals")
+    brief_summary = _brief_summary_line(report)
+    if brief_summary:
+        extras.append(brief_summary)
     if extras:
         lines.extend(["", *extras])
     skipped = _not_checked(report)
