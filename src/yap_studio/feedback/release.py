@@ -879,7 +879,10 @@ def mix(
             )
         ordered_parts = {part: sources[part].id for part in PARTS if part in sources}
         restored = list(plan)
-        merged = {**_existing_mix_parts(root), **ordered_parts}
+        existing = _existing_mix_parts(root)
+        if "style" in ordered_parts and "captions" not in ordered_parts:
+            existing.pop("captions", None)
+        merged = {**existing, **ordered_parts}
         mix_doc = {
             "schema": MIX_SCHEMA,
             "parts": {part: merged[part] for part in PARTS if part in merged},

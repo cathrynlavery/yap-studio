@@ -1355,6 +1355,26 @@ def test_mix_provenance_merges_and_rollback_deletes(
     assert not mix_path.exists()
 
 
+def test_mix_style_replaces_existing_captions_provenance(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    _full_final_versions(root)
+    mix_path = root / "versions" / "mix.json"
+
+    mix(root, {"captions": "v1"})
+    assert json.loads(mix_path.read_text(encoding="utf-8"))["parts"] == {"captions": "v1"}
+
+    mix(root, {"style": "v2"})
+    assert json.loads(mix_path.read_text(encoding="utf-8"))["parts"] == {"style": "v2"}
+
+    mix(root, {"captions": "v1", "style": "v2"})
+    assert json.loads(mix_path.read_text(encoding="utf-8"))["parts"] == {
+        "captions": "v1",
+        "style": "v2",
+    }
+
+
 def test_mix_rejects_empty_and_unknown_parts(
     feedback_project: Path,  # noqa: F811
 ) -> None:
