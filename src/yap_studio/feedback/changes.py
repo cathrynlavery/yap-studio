@@ -25,7 +25,7 @@ if TYPE_CHECKING:
     from yap_studio.review.series import Series
     from yap_studio.review.store import ReviewStore
 
-_WORD_CHANGE_KINDS = frozenset({"cut", "moved", "added", "filler", "restored"})
+_WORD_CHANGE_KINDS = frozenset({"cut", "moved", "added", "replaced", "filler", "restored"})
 _FILLER_KINDS = ("filler", "stutter", "restart")
 _FILLER_LABELS = {
     "filler": ("filler", "fillers"),
@@ -254,7 +254,7 @@ def _word_and_removal_changes(old: VersionManifest, new: VersionManifest) -> lis
         and item.kind in _FILLER_KINDS
     ]
 
-    old_keys = {_word_key(word) for word in old_words}
+    old_by_key = {_word_key(word): word for word in old_words}
     new_keys = {_word_key(word) for word in new_words}
 
     cut_indices: list[int] = []
@@ -269,9 +269,13 @@ def _word_and_removal_changes(old: VersionManifest, new: VersionManifest) -> lis
             cut_indices.append(index)
 
     added_indices: list[int] = []
+    replaced_indices: list[int] = []
     restored_by_kind: dict[str, list[CutWord]] = {kind: [] for kind in _FILLER_KINDS}
     for index, word in enumerate(new_words):
-        if _word_key(word) in old_keys:
+        old_word = old_by_key.get(_word_key(word))
+        if old_word is not None:
+            if old_word.text != word.text:
+                replaced_indices.append(index)
             continue
         matched = _removal_kind_for(word, dropped_fillers)
         if matched is not None:
@@ -298,6 +302,15 @@ def _word_and_removal_changes(old: VersionManifest, new: VersionManifest) -> lis
             "added",
             f'Added "{_word_snippet(chunk)}"',
             words=[_word_pair(word) for word in new_words[lo:hi]],
+        ))
+
+    for group in _runs(replaced_indices):
+        new_chunk = [new_words[i] for i in group]
+        old_chunk = [old_by_key[_word_key(word)] for word in new_chunk]
+        changes.append(_change(
+            "replaced",
+            f'Replaced "{_word_snippet(old_chunk)}" with "{_word_snippet(new_chunk)}"',
+            words=[_word_pair(word) for word in new_chunk],
         ))
 
     for kind in _FILLER_KINDS:

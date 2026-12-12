@@ -1343,3 +1343,127 @@ def test_range_links_later_note_only_to_later_nonadjacent_cut_despite_shared_seg
     assert [(item["text"], item["notes"]) for item in adjacent["changes"]] == [
         ('Cut "beta"', expected_note),
     ]
+
+
+def test_replaced_word_reported_and_linked_to_review_note(
+    feedback_project: Path,  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    from test_feedback_replies import _round
+
+    root = feedback_project
+    v1_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Solve", 0.1, 0.3),
+        CutWord("t1:1", "s1", "capture", 0.4, 0.7),
+        CutWord("t1:2", "s1", "now", 0.8, 1.0),
+    ))
+    v2_words = CutWords("output", {}, (
+        CutWord("t1:0", "s1", "Solve", 0.1, 0.3),
+        CutWord("t1:1", "s1", "captcha", 0.4, 0.7),
+        CutWord("t1:2", "s1", "now", 0.8, 1.0),
+    ))
+    comments = [{
+        "kind": "fix",
+        "target": "story",
+        "text": "Say captcha instead of capture",
+        "start_frame": 12,
+        "end_frame": 21,
+    }]
+    store, first, second = _round(
+        root, tmp_path / "data", comments=comments, own_words=v1_words, next_words=v2_words,
+    )
+
+    expected_change = {
+        "kind": "replaced",
+        "text": 'Replaced "capture" with "captcha"',
+        "words": [["t1:1", "s1"]],
+        "element": None,
+        "section": None,
+    }
+    assert second.changes == [expected_change]
+    assert diff_versions(first, second) == [expected_change]
+
+    report = version_changes(root, store=store)
+    assert report["from"] == "v1" and report["to"] == "v2"
+    assert report["changes"] == [{
+        **expected_change,
+        "notes": [{
+            "version": "v1",
+            "id": "c1",
+            "text": "Say captcha instead of capture",
+        }],
+    }]
+
+
+def test_replaced_word_runs_ordering_ellipsis_and_caption_layout_suppression(
+    tmp_path: Path,
+) -> None:
+    v1_words = (
+        CutWord("t1:0", "s1", "Gone", 0.0, 0.1),
+        CutWord("t1:1", "s1", "one", 0.1, 0.2),
+        CutWord("t1:2", "s1", "two", 0.2, 0.3),
+        CutWord("t1:3", "s1", "three", 0.3, 0.4),
+        CutWord("t1:4", "s1", "four", 0.4, 0.5),
+        CutWord("t1:5", "s1", "five", 0.5, 0.6),
+        CutWord("t1:6", "s1", "six", 0.6, 0.7),
+        CutWord("t1:7", "s1", "seven", 0.7, 0.8),
+        CutWord("t1:8", "s1", "keep", 0.8, 0.9),
+        CutWord("t1:9", "s1", "capture", 0.9, 1.0),
+        CutWord("t1:10", "s1", "um", 1.0, 1.1),
+    )
+    v2_words = (
+        CutWord("t1:11", "s1", "Fresh", 0.0, 0.1),
+        CutWord("t1:1", "s1", "1", 0.1, 0.2),
+        CutWord("t1:2", "s1", "2", 0.2, 0.3),
+        CutWord("t1:3", "s1", "3", 0.3, 0.4),
+        CutWord("t1:4", "s1", "4", 0.4, 0.5),
+        CutWord("t1:5", "s1", "5", 0.5, 0.6),
+        CutWord("t1:6", "s1", "6", 0.6, 0.7),
+        CutWord("t1:7", "s1", "7", 0.7, 0.8),
+        CutWord("t1:8", "s1", "keep", 0.8, 0.9),
+        CutWord("t1:9", "s1", "captcha", 0.9, 1.0),
+    )
+    v1 = _synthetic_manifest(
+        tmp_path, "v1",
+        words=v1_words,
+        caption_phrases={"p1": ["one", "two"]},
+    )
+    v2 = _synthetic_manifest(
+        tmp_path, "v2",
+        words=v2_words,
+        removals=[{
+            "id": "r1", "take": "t1", "start": 1.0, "end": 1.1,
+            "kind": "filler", "words": ["t1:10"], "status": "applied",
+        }],
+        caption_phrases={"p1": ["1"], "p2": ["2"]},
+    )
+
+    changes = diff_versions(v1, v2)
+    assert [(item["kind"], item["text"]) for item in changes] == [
+        ("cut", 'Cut "Gone"'),
+        ("added", 'Added "Fresh"'),
+        ("replaced", 'Replaced "one two three four five six…" with "1 2 3 4 5 6…"'),
+        ("replaced", 'Replaced "capture" with "captcha"'),
+        ("filler", 'Removed 1 filler: "um"'),
+    ]
+    assert changes[2]["words"] == [[f"t1:{i}", "s1"] for i in range(1, 8)]
+    assert changes[3]["words"] == [["t1:9", "s1"]]
+
+    # Standalone word replacement also suppresses caption-layout regrouping noise.
+    v3 = _synthetic_manifest(
+        tmp_path, "v3",
+        words=(CutWord("t1:1", "s1", "capture", 0.1, 0.2),),
+        caption_phrases={"p1": ["capture"]},
+    )
+    v4 = _synthetic_manifest(
+        tmp_path, "v4",
+        words=(CutWord("t1:1", "s1", "captcha", 0.1, 0.2),),
+        caption_phrases={"p1": ["captcha"], "p2": []},
+    )
+    assert diff_versions(v3, v4) == [{
+        "kind": "replaced",
+        "text": 'Replaced "capture" with "captcha"',
+        "words": [["t1:1", "s1"]],
+        "element": None,
+        "section": None,
+    }]
