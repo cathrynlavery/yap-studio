@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import cast
 
 from yap_studio import paths
-from yap_studio.errors import InputError
+from yap_studio.errors import InputError, ValidationError
 from yap_studio.feedback.versions import (
     VersionError,
     VersionManifest,
@@ -31,6 +33,16 @@ from yap_studio.receipt import sha256_file
 APPROVAL_SCHEMA = "yap-studio/version-approval@1"
 POINTER_SCHEMA = "yap-studio/version-pointer@1"
 ROLLBACK_SCHEMA = "yap-studio/rollback-journal@1"
+PARTS = ("cut", "captions", "graphics", "style", "text_hook", "music", "grade")
+_LANE_NAME = re.compile(r"[a-zA-Z0-9_-]+\Z")
+_FIXED_TARGETS = frozenset({
+    "edit.json",
+    "removals.json",
+    "project.json",
+    "plans/text-hook.json",
+    "versions/mix.json",
+})
+_POINTER_BACKUP = "versions/.rollback/current.json.backup"
 
 
 def _timestamp(now: Callable[[], datetime] | None) -> str:
@@ -61,9 +73,335 @@ def _json_payload(data: dict) -> bytes:
 
 def _write_rollback_copy(path: Path, payload: bytes) -> None:
     paths._guard_write(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
     with path.open("rb") as stream:
         os.fsync(stream.fileno())
+
+
+def _valid_target(name: object) -> bool:
+    if not isinstance(name, str) or not name or "\x00" in name or "\\" in name:
+        return False
+    if name in _FIXED_TARGETS:
+        return True
+    if name.startswith("/") or Path(name).is_absolute() or not name.endswith(".json"):
+        return False
+    parts = name.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or parts[-1] == ".json":
+        return False
+    if parts[0] == "versions":
+        return False
+    if parts[0] == "timeline":
+        return len(parts) == 2 and _LANE_NAME.fullmatch(parts[1].removesuffix(".json")) is not None
+    return True
+
+
+def _snapshot_bytes(manifest: VersionManifest, entry: dict) -> bytes:
+    path = manifest.path / entry["file"]
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise InputError(str(path), "snapshot changed after it was saved") from exc
+    if hashlib.sha256(data).hexdigest() != entry["sha256"]:
+        raise InputError(str(path), "snapshot changed after it was saved")
+    return data
+
+
+def _style_target(ref: str, source_label: str) -> str:
+    if "\\" in ref:
+        raise VersionError(f"Invalid style path in {source_label}: {ref}.")
+    target = PurePosixPath(ref).as_posix()
+    if not _valid_target(target):
+        raise VersionError(f"Invalid style path in {source_label}: {ref}.")
+    return target
+
+
+def _same_content(before: bytes | None, planned: dict | bytes) -> bool:
+    if before is None:
+        return False
+    if isinstance(planned, bytes):
+        if before == planned:
+            return True
+        try:
+            return json.loads(before) == json.loads(planned)
+        except (ValueError, UnicodeError):
+            return False
+    try:
+        return json.loads(before) == planned
+    except (ValueError, UnicodeError):
+        return False
+
+
+def _ideas_fit_text_hook(ideas: list) -> bool:
+    from yap_studio.text_hook import fit_text_hook
+
+    for text in ideas:
+        if not isinstance(text, str) or not text.strip():
+            return False
+        try:
+            fit_text_hook(text)
+        except ValidationError:
+            return False
+    return True
+
+
+def _apply_hook_flags(doc: dict, kind: str, whole_video: bool) -> None:
+    if kind == "text_hook":
+        doc.pop("kind", None)
+    else:
+        doc["kind"] = kind
+    if whole_video:
+        doc["whole_video"] = True
+    else:
+        doc.pop("whole_video", None)
+
+
+def _plan_text_hook(
+    root: Path, manifest: VersionManifest, notes: list[str],
+) -> tuple[bool, object]:
+    if "text_hook" not in manifest.snapshots:
+        notes.append(f"text hook: {manifest.id} saved none")
+        return False, None
+    snap = manifest.snapshots["text_hook"]
+    hook_path = root / "plans" / "text-hook.json"
+    exists = hook_path.exists()
+    if snap is None:
+        if not exists:
+            return False, None
+        current = _read_json(hook_path)
+        if (isinstance(current, dict) and isinstance(current.get("ideas"), list)
+                and len(current["ideas"]) == 3):
+            if current.get("kind") == "opening" and not _ideas_fit_text_hook(current["ideas"]):
+                return True, None
+            doc = copy.deepcopy(current)
+            doc["chosen"] = None
+            doc.pop("kind", None)
+            doc.pop("whole_video", None)
+            parse_document("text-hook", doc, filename="plans/text-hook.json")
+            return True, doc
+        return True, None
+    chosen = snap["chosen"]
+    kind = snap["kind"]
+    whole_video = snap["whole_video"]
+    if chosen is None:
+        if not exists:
+            return False, None
+        current = _read_json(hook_path)
+        if (isinstance(current, dict) and isinstance(current.get("ideas"), list)
+                and len(current["ideas"]) == 3):
+            if (kind == "text_hook" and current.get("kind") == "opening"
+                    and not _ideas_fit_text_hook(current["ideas"])):
+                return True, None
+            doc = copy.deepcopy(current)
+            doc["chosen"] = None
+            _apply_hook_flags(doc, kind, whole_video)
+            parse_document("text-hook", doc, filename="plans/text-hook.json")
+            return True, doc
+        return True, None
+    if exists:
+        current = _read_json(hook_path)
+        if not isinstance(current, dict):
+            raise InputError(str(hook_path), "expected a JSON object")
+        doc = copy.deepcopy(current)
+        if (kind == "text_hook" and current.get("kind") == "opening"
+                and isinstance(doc.get("ideas"), list)
+                and not _ideas_fit_text_hook(doc["ideas"])):
+            doc["ideas"] = []
+        doc["chosen"] = chosen
+        if doc.get("source") == "idea" and chosen not in (doc.get("ideas") or []):
+            doc["source"] = "typed"
+    else:
+        doc = {
+            "schema": "yap-studio/text-hook@1",
+            "ideas": [],
+            "chosen": chosen,
+            "source": "typed",
+        }
+    _apply_hook_flags(doc, kind, whole_video)
+    parse_document("text-hook", doc, filename="plans/text-hook.json")
+    return True, doc
+
+
+def _plan_restore(
+    root: Path, sources: dict[str, VersionManifest],
+) -> tuple[dict[str, object], list[str]]:
+    """Read and hash-check snapshots for each requested part and return (plan, notes)."""
+    unknown = sorted(set(sources) - set(PARTS))
+    if unknown:
+        raise VersionError(f"Unknown restore part: {', '.join(unknown)}.")
+
+    plan: dict[str, object] = {}
+    notes: list[str] = []
+
+    if "cut" in sources:
+        cut_manifest = sources["cut"]
+        edit = _snapshot_json(cut_manifest, "edit")
+        parse_document("edit", cast(dict, edit))
+        plan["edit.json"] = edit
+        if cut_manifest.snapshots["removals"] is not None:
+            removals = _snapshot_json(cut_manifest, "removals")
+            parse_document("removals", cast(dict, removals))
+            plan["removals.json"] = removals
+        elif (root / "removals.json").exists():
+            empty_removals = {"schema": "yap-studio/removals@1", "removals": []}
+            parse_document("removals", empty_removals)
+            plan["removals.json"] = empty_removals
+
+    if "graphics" in sources:
+        gfx_manifest = sources["graphics"]
+        timeline = gfx_manifest.snapshots["timeline"]
+        lanes = timeline["lanes"] if timeline else {}
+        current_lanes = {
+            path.stem for path in (root / "timeline").glob("*.json")
+            if _LANE_NAME.fullmatch(path.stem) is not None
+        }
+        for lane in sorted(current_lanes | lanes.keys()):
+            entry = lanes.get(lane)
+            plan[f"timeline/{lane}.json"] = (
+                _snapshot_bytes(gfx_manifest, entry) if entry is not None else None
+            )
+
+    project_data: dict | None = None
+    project_touched = False
+
+    def _project_data() -> dict:
+        nonlocal project_data
+        if project_data is None:
+            raw = _read_json(root / "project.json")
+            if not isinstance(raw, dict):
+                raise InputError(str(root / "project.json"), "expected a JSON object")
+            project_data = copy.deepcopy(raw)
+        return project_data
+
+    style_source = sources.get("style")
+    style_file_target: str | None = None
+    style_file_content: object = None
+    if style_source is not None:
+        style_entry = style_source.snapshots["style"]
+        data = _project_data()
+        project_touched = True
+        if style_entry is None:
+            data.pop("style", None)
+        else:
+            style_ref = style_entry["ref"]
+            data["style"] = style_ref
+            if style_entry["file"] is not None:
+                style_file_target = _style_target(style_ref, style_source.id)
+                style_file_content = _snapshot_bytes(style_source, style_entry)
+
+    captions_source = sources.get("captions")
+    if captions_source is not None and (
+        style_source is None or captions_source.id != style_source.id
+    ):
+        cap_entry = captions_source.snapshots["style"]
+        if cap_entry is None or cap_entry["file"] is None:
+            raise VersionError(
+                f"{captions_source.id} has no saved style file; "
+                "captions can only be mixed between versions that saved a style file.",
+                suggested_action="Pick a version that saved a style file for captions.",
+            )
+        if style_source is not None:
+            target_entry = style_source.snapshots["style"]
+            if target_entry is None or target_entry["file"] is None:
+                raise VersionError(
+                    f"{style_source.id} has no saved style file; "
+                    "captions can only be mixed between versions that saved a style file.",
+                    suggested_action="Pick versions that saved a style file for style and "
+                                     "captions.",
+                )
+            try:
+                target_doc = json.loads(cast(bytes, style_file_content))
+            except (UnicodeError, ValueError) as exc:
+                raise InputError(
+                    str(style_source.path / target_entry["file"]),
+                    "cannot read valid JSON snapshot",
+                ) from exc
+            if not isinstance(target_doc, dict):
+                raise InputError(
+                    str(style_source.path / target_entry["file"]),
+                    "style snapshot must be a JSON object",
+                )
+        else:
+            current_ref = _project_data().get("style")
+            if (not isinstance(current_ref, str) or not current_ref.strip()
+                    or current_ref.startswith("preset:")):
+                raise VersionError(
+                    f"Cannot mix captions from {captions_source.id} because the current "
+                    "project has no style file; captions can only be mixed between versions "
+                    "that saved a style file.",
+                    suggested_action="Use a style file in project.json before mixing captions.",
+                )
+            style_file_target = _style_target(current_ref, "project.json")
+            target_path = root / style_file_target
+            target_doc = _read_json(target_path)
+            if not isinstance(target_doc, dict):
+                raise InputError(str(target_path), "style must be a JSON object")
+        cap_doc = _snapshot_json(captions_source, "style")
+        if not isinstance(cap_doc, dict):
+            raise InputError(
+                str(captions_source.path / cap_entry["file"]),
+                "style snapshot must be a JSON object",
+            )
+        merged_style = copy.deepcopy(target_doc)
+        if "captions" in cap_doc:
+            merged_style["captions"] = copy.deepcopy(cap_doc["captions"])
+        else:
+            merged_style.pop("captions", None)
+        style_file_content = merged_style
+
+    text_hook_planned = False
+    text_hook_value: object = None
+    if "text_hook" in sources:
+        text_hook_planned, text_hook_value = _plan_text_hook(root, sources["text_hook"], notes)
+
+    if "music" in sources:
+        music_manifest = sources["music"]
+        if "music" not in music_manifest.snapshots:
+            notes.append(f"music: {music_manifest.id} saved none")
+        else:
+            snap = music_manifest.snapshots["music"]
+            data = _project_data()
+            project_touched = True
+            current_music = data.get("music")
+            music = copy.deepcopy(current_music) if isinstance(current_music, dict) else {}
+            music["mode"] = snap["mode"]
+            music["file"] = snap["file"]
+            music["description"] = snap["description"]
+            data["music"] = music
+            if snap["sha256"] is not None:
+                music_file = snap["file"]
+                music_path = root / music_file if music_file else None
+                current_hash = (
+                    sha256_file(music_path)
+                    if music_path is not None and music_path.is_file()
+                    else None
+                )
+                if current_hash != snap["sha256"]:
+                    notes.append(f"music file {music_file} changed since {music_manifest.id}")
+
+    if "grade" in sources:
+        grade_manifest = sources["grade"]
+        if "grade" not in grade_manifest.snapshots:
+            notes.append(f"grade: {grade_manifest.id} saved none")
+        else:
+            data = _project_data()
+            project_touched = True
+            grade_snap = grade_manifest.snapshots["grade"]
+            if grade_snap is None:
+                data.pop("grade", None)
+            else:
+                data["grade"] = copy.deepcopy(grade_snap)
+
+    if project_touched:
+        assert project_data is not None
+        parse_document("project", project_data, filename="project.json")
+        plan["project.json"] = project_data
+    if style_file_target is not None:
+        plan[style_file_target] = style_file_content
+    if text_hook_planned:
+        plan["plans/text-hook.json"] = text_hook_value
+
+    return plan, notes
 
 
 def _restore_rollback(root: Path, journal: dict) -> None:
@@ -87,6 +425,7 @@ def _restore_rollback(root: Path, journal: dict) -> None:
                 backup = root / entry["backup"]
                 if _hash(backup) != entry["before_sha256"]:
                     raise VersionError(f"Rollback backup changed: {name}.")
+                target.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(backup, target)
 
 
@@ -98,20 +437,42 @@ def _complete_pending_rollback(root: Path) -> dict | None:
         _clear_rollback(root)
         return None
     journal = _read_json(journal_path)
+    rollback_dir = (root / "versions" / ".rollback").resolve()
     try:
         if (not isinstance(journal, dict) or journal.get("schema") != ROLLBACK_SCHEMA
-                or not isinstance(journal.get("files"), dict) or not journal["files"]):
+                or not isinstance(journal.get("files"), dict)
+                or (not journal["files"] and journal.get("pointer") is None)
+                or "result" not in journal):
             raise ValueError("invalid rollback journal")
-        load_version(root, journal["version"])
+        if journal.get("version") is not None:
+            load_version(root, journal["version"])
+        if journal.get("pointer") is not None:
+            if not isinstance(journal["pointer"], dict):
+                raise ValueError("invalid rollback pointer")
+            if journal.get("version") is None:
+                load_version(root, journal["pointer"]["current"])
+        if (journal.get("pointer_before_sha256") is not None
+                and not _digest(journal["pointer_before_sha256"])):
+            raise ValueError("invalid rollback pointer hash")
+        if (journal.get("pointer_after_sha256") is not None
+                and not _digest(journal["pointer_after_sha256"])):
+            raise ValueError("invalid rollback pointer hash")
+        pointer_backup_path = root / _POINTER_BACKUP
+        if (journal.get("pointer_backup") != _POINTER_BACKUP
+                or pointer_backup_path.is_symlink()
+                or not pointer_backup_path.resolve().is_relative_to(rollback_dir)):
+            raise ValueError("invalid rollback copy path")
         for name, entry in journal["files"].items():
-            if name not in {"edit.json", "removals.json"}:
+            if not _valid_target(name) or not isinstance(entry, dict):
                 raise ValueError("invalid rollback target")
             if (entry["before_sha256"] is not None and not _digest(entry["before_sha256"])
-                    or not _digest(entry["after_sha256"])):
+                    or entry["after_sha256"] is not None and not _digest(entry["after_sha256"])):
                 raise ValueError("invalid rollback hashes")
             for key in ("staged", "backup"):
                 expected = f"versions/.rollback/{name}.{key}"
-                if entry[key] != expected or (root / expected).is_symlink():
+                copy_path = root / expected
+                if (entry[key] != expected or copy_path.is_symlink()
+                        or not copy_path.resolve().is_relative_to(rollback_dir)):
                     raise ValueError("invalid rollback copy path")
     except (KeyError, TypeError, ValueError) as exc:
         raise VersionError("Cannot read a valid rollback journal.") from exc
@@ -121,15 +482,21 @@ def _complete_pending_rollback(root: Path) -> dict | None:
         if conflicts:
             raise VersionError(f"Rollback conflicts: {', '.join(conflicts)}.")
         for name, entry in journal["files"].items():
-            if _hash(root / name) == entry["after_sha256"]:
+            target = root / name
+            current_hash = _hash(target)
+            if current_hash == entry["after_sha256"]:
                 continue
-            staged = root / entry["staged"]
-            if _hash(staged) != entry["after_sha256"]:
-                raise VersionError(f"Rollback staged copy changed: {name}.")
-            if _hash(root / name) != entry["before_sha256"]:
+            if current_hash != entry["before_sha256"]:
                 raise VersionError(f"Rollback conflicts: {name}.")
-            paths._guard_write(root / name)
-            os.replace(staged, root / name)
+            paths._guard_write(target)
+            if entry["after_sha256"] is None:
+                target.unlink()
+            else:
+                staged = root / entry["staged"]
+                if _hash(staged) != entry["after_sha256"]:
+                    raise VersionError(f"Rollback staged copy changed: {name}.")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged, target)
         if journal["pointer"] is not None:
             pointer = root / "versions" / "current.json"
             # A pointer already published before a crash needs no second write.
@@ -151,102 +518,129 @@ def complete_pending_rollback(project_dir: Path) -> dict | None:
         return _complete_pending_rollback(root)
 
 
+def _write_restore(
+    root: Path,
+    plan: dict[str, object],
+    *,
+    pointer: dict | None,
+    result: dict,
+) -> dict:
+    """Stage, journal, and atomically apply a restore plan under the caller's project lock."""
+    for name, value in plan.items():
+        if not _valid_target(name):
+            raise VersionError(f"Invalid rollback target: {name}.")
+        if value is not None and not isinstance(value, (dict, bytes)):
+            raise TypeError(f"Unsupported restore payload for {name}.")
+    if not plan and pointer is None:
+        return result
+    targets = {name: root / name for name in plan}
+    bases = {name: _hash(path) for name, path in targets.items()}
+    folder = root / "versions" / ".rollback"
+    version = result.get("version") if isinstance(result, dict) else None
+    if version is None and pointer is not None:
+        version = pointer.get("current")
+    journal: dict[str, object] = {
+        "schema": ROLLBACK_SCHEMA,
+        "version": version,
+        "files": {},
+        "pointer": None,
+        "result": result,
+    }
+    pointer_path = root / "versions" / "current.json"
+    journal["pointer_before_sha256"] = _hash(pointer_path) if pointer is not None else None
+    journal["pointer_backup"] = _POINTER_BACKUP
+    try:
+        paths._guard_write(folder)
+        folder.mkdir(parents=True)
+        if pointer is not None and journal["pointer_before_sha256"] is not None:
+            try:
+                pointer_bytes = pointer_path.read_bytes()
+            except FileNotFoundError as exc:
+                raise VersionError("Rollback targets changed: versions/current.json.") from exc
+            _write_rollback_copy(root / _POINTER_BACKUP, pointer_bytes)
+            if _hash(root / _POINTER_BACKUP) != journal["pointer_before_sha256"]:
+                raise VersionError("Rollback targets changed: versions/current.json.")
+        changed = False
+        files = cast(dict[str, dict], journal["files"])
+        for name, value in plan.items():
+            target = targets[name]
+            paths._guard_write(target)
+            try:
+                before = target.read_bytes() if bases[name] is not None else None
+            except FileNotFoundError as exc:
+                raise VersionError(f"Rollback targets changed: {name}.") from exc
+            backup = folder / f"{name}.backup"
+            if before is not None:
+                _write_rollback_copy(backup, before)
+                if _hash(backup) != bases[name]:
+                    raise VersionError(f"Rollback targets changed: {name}.")
+            staged = folder / f"{name}.staged"
+            if value is None:
+                after: str | None = None
+            else:
+                same = _same_content(before, value)
+                payload = before if same else (
+                    value if isinstance(value, bytes) else _json_payload(value)
+                )
+                assert payload is not None
+                _write_rollback_copy(staged, payload)
+                after = _hash(staged)
+            changed |= after != bases[name]
+            files[name] = {
+                "before_sha256": bases[name],
+                "after_sha256": after,
+                "staged": staged.relative_to(root).as_posix(),
+                "backup": backup.relative_to(root).as_posix(),
+            }
+        conflicts = [name for name in plan if _hash(targets[name]) != bases[name]]
+        if conflicts:
+            raise VersionError(f"Rollback targets changed: {', '.join(conflicts)}.")
+        if pointer is not None:
+            if _hash(pointer_path) != journal["pointer_before_sha256"]:
+                raise VersionError("Rollback targets changed: versions/current.json.")
+            current = current_version(root)
+            if changed or current is None or current.id != pointer["current"]:
+                journal["pointer"] = pointer
+        if not files and journal["pointer"] is None:
+            _clear_rollback(root)
+            return result
+        journal["pointer_after_sha256"] = hashlib.sha256(
+            _json_payload(cast(dict, journal["pointer"])),
+        ).hexdigest() if journal["pointer"] is not None else None
+        write_json_cas(root / "versions" / ".rollback.json", journal, base_sha256=None)
+    except Exception:
+        _clear_rollback(root)
+        raise
+    return _complete_pending_rollback(root)
+
+
 def rollback(
     project_dir: Path, version_id: str, *, now: Callable[[], datetime] | None = None,
 ) -> dict:
-    """Restore verified edit and removals snapshots, then publish the current pointer."""
+    """Restore every saved decision snapshot, then publish the current pointer."""
     root = Path(project_dir).resolve()
     with project_lock(root):
         _complete_pending_rollback(root)
         manifest = load_version(root, version_id)
-        targets = {"edit.json": root / "edit.json", "removals.json": root / "removals.json"}
-        bases = {name: _hash(path) for name, path in targets.items()}
         _verify_media(manifest)
-        documents = {}
-        for key, entry in manifest.snapshots.items():
-            if entry is None or key in {"timeline", "taste"}:
-                continue
-            if key == "style" and entry["file"] is None:
-                continue
-            documents[key] = _snapshot_json(manifest, key)
         version_report(manifest)
-        restore = {"edit.json": documents["edit"]}
-        if "removals" in documents or bases["removals.json"] is not None:
-            restore["removals.json"] = documents.get(
-                "removals", {"schema": "yap-studio/removals@1", "removals": []},
-            )
-        for name, data in restore.items():
-            parse_document(name.removesuffix(".json"), cast(dict, data))
-        timeline = manifest.snapshots["timeline"]
-        lanes = timeline["lanes"] if timeline else {}
-        not_restored = []
-        current_lanes = {path.stem for path in (root / "timeline").glob("*.json")}
-        for lane in sorted(current_lanes | lanes.keys()):
-            entry = lanes.get(lane)
-            if entry is not None:
-                snapshot = manifest.path / entry["file"]
-                if _hash(snapshot) != entry["sha256"]:
-                    raise InputError(str(snapshot), "snapshot changed after it was saved")
-            if _hash(root / "timeline" / f"{lane}.json") != (
-                entry["sha256"] if entry else None
-            ):
-                not_restored.append(f"timeline/{lane}.json")
-        result = {"version": manifest.id, "restored": list(restore),
-                  "not_restored": not_restored, "cut_stale": True}
-        folder = root / "versions" / ".rollback"
-        journal = {"schema": ROLLBACK_SCHEMA, "version": manifest.id, "files": {},
-                   "pointer": None, "result": result}
-        pointer = root / "versions" / "current.json"
-        journal["pointer_before_sha256"] = _hash(pointer)
-        journal["pointer_backup"] = "versions/.rollback/current.json.backup"
-        try:
-            paths._guard_write(folder)
-            folder.mkdir()
-            if journal["pointer_before_sha256"] is not None:
-                _write_rollback_copy(root / journal["pointer_backup"], pointer.read_bytes())
-                if _hash(root / journal["pointer_backup"]) != journal["pointer_before_sha256"]:
-                    raise VersionError("Rollback targets changed: versions/current.json.")
-            changed = False
-            for name, data in restore.items():
-                target = targets[name]
-                paths._guard_write(target)
-                try:
-                    before = target.read_bytes() if bases[name] is not None else None
-                except FileNotFoundError as exc:
-                    raise VersionError(f"Rollback targets changed: {name}.") from exc
-                backup = folder / f"{name}.backup"
-                if before is not None:
-                    _write_rollback_copy(backup, before)
-                    if _hash(backup) != bases[name]:
-                        raise VersionError(f"Rollback targets changed: {name}.")
-                try:
-                    same = before is not None and json.loads(before) == data
-                except (ValueError, UnicodeError):
-                    same = False
-                staged = folder / f"{name}.staged"
-                payload = before if same else _json_payload(data)
-                _write_rollback_copy(staged, payload)
-                after = _hash(staged)
-                changed |= after != bases[name]
-                journal["files"][name] = {
-                    "before_sha256": bases[name], "after_sha256": after,
-                    "staged": staged.relative_to(root).as_posix(),
-                    "backup": backup.relative_to(root).as_posix(),
-                }
-            conflicts = [name for name in restore if _hash(targets[name]) != bases[name]]
-            if conflicts:
-                raise VersionError(f"Rollback targets changed: {', '.join(conflicts)}.")
-            if changed or current_version(root) != manifest:
-                journal["pointer"] = {"schema": POINTER_SCHEMA, "current": manifest.id,
-                                      "set_at": _timestamp(now), "reason": "rollback"}
-            journal["pointer_after_sha256"] = hashlib.sha256(
-                _json_payload(journal["pointer"]),
-            ).hexdigest() if journal["pointer"] is not None else None
-            write_json_cas(root / "versions" / ".rollback.json", journal, base_sha256=None)
-        except Exception:
-            _clear_rollback(root)
-            raise
-        return _complete_pending_rollback(root)
+        plan, notes = _plan_restore(root, {part: manifest for part in PARTS})
+        restored = list(plan)
+        if (root / "versions" / "mix.json").exists():
+            plan["versions/mix.json"] = None
+        result = {
+            "version": manifest.id,
+            "restored": restored,
+            "not_restored": notes,
+            "cut_stale": True,
+        }
+        pointer = {
+            "schema": POINTER_SCHEMA,
+            "current": manifest.id,
+            "set_at": _timestamp(now),
+            "reason": "rollback",
+        }
+        return _write_restore(root, plan, pointer=pointer, result=result)
 
 
 def approve(
