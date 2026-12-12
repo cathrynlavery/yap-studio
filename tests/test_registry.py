@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import inspect
+import json
+from pathlib import Path
 
 import pytest
 
+from yap_studio.brief import brief_approve, brief_set, brief_show
 from yap_studio.cli import _parser
 from yap_studio.covers.feed_library import discover
+from yap_studio.disk import archive, disk, restore
 from yap_studio.errors import ValidationError
+from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY, Op
 from yap_studio.verify import verify
 
@@ -100,6 +105,67 @@ def test_call_rejects_unknown_argument() -> None:
         REGISTRY["verify"].call({"media": "video.mp4", "surprise": True})
 
 
+def test_disk_registry_schema_matches_signature() -> None:
+    op = REGISTRY["disk"]
+    expected = {
+        "projects": {"anyOf": [{"type": "array", "items": {"type": "string"}},
+                               {"type": "null"}], "default": None},
+        "clean": {"type": "boolean", "default": False},
+        "yes": {"type": "boolean", "default": False},
+    }
+    assert op.fn is disk
+    assert list(inspect.signature(disk).parameters) == list(expected)
+    schema = op.input_schema()
+    assert schema["type"] == "object"
+    assert schema["required"] == []
+    assert schema["additionalProperties"] is False
+    assert list(schema["properties"]) == list(expected)
+    assert {
+        name: {key: value for key, value in property_schema.items() if key != "description"}
+        for name, property_schema in schema["properties"].items()
+    } == expected
+    assert all(param.description for param in op.params())
+
+
+def test_archive_and_restore_registry_schemas_match_signatures() -> None:
+    archive_op = REGISTRY["archive"]
+    archive_expected = {
+        "project": {"type": "string"},
+        "to": {"anyOf": [{"type": "string"}, {"type": "null"}], "default": None},
+        "with_final": {"type": "boolean", "default": False},
+    }
+    assert archive_op.fn is archive
+    assert list(inspect.signature(archive).parameters) == list(archive_expected)
+    archive_schema = archive_op.input_schema()
+    assert archive_schema["type"] == "object"
+    assert archive_schema["required"] == ["project"]
+    assert archive_schema["additionalProperties"] is False
+    assert list(archive_schema["properties"]) == list(archive_expected)
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in archive_schema["properties"].items()
+    } == archive_expected
+    assert all(param.description for param in archive_op.params())
+
+    restore_op = REGISTRY["restore"]
+    restore_expected = {
+        "archive": {"type": "string"},
+        "directory": {"type": "string"},
+    }
+    assert restore_op.fn is restore
+    assert list(inspect.signature(restore).parameters) == list(restore_expected)
+    restore_schema = restore_op.input_schema()
+    assert restore_schema["type"] == "object"
+    assert restore_schema["required"] == ["archive", "directory"]
+    assert restore_schema["additionalProperties"] is False
+    assert list(restore_schema["properties"]) == list(restore_expected)
+    assert {
+        name: {key: value for key, value in prop.items() if key != "description"}
+        for name, prop in restore_schema["properties"].items()
+    } == restore_expected
+    assert all(param.description for param in restore_op.params())
+
+
 def test_cli_covers_every_registry_parameter() -> None:
     parser = _parser()
     subparsers = next(
@@ -117,6 +183,92 @@ def test_cli_covers_every_registry_parameter() -> None:
             assert actions[param.name].option_strings == []
         else:
             assert f"--{param.name.replace('_', '-')}" in actions[param.name].option_strings
+
+    disk_parser = subparsers.choices["disk"]
+    disk_actions = {action.dest: action for action in disk_parser._actions}
+    for param in REGISTRY["disk"].params():
+        assert param.name in disk_actions
+        if param.name == "projects":
+            assert disk_actions[param.name].option_strings == []
+        else:
+            assert f"--{param.name.replace('_', '-')}" in disk_actions[param.name].option_strings
+
+    archive_parser = subparsers.choices["archive"]
+    archive_actions = {action.dest: action for action in archive_parser._actions}
+    for param in REGISTRY["archive"].params():
+        assert param.name in archive_actions
+        if param.name == "project":
+            assert archive_actions[param.name].option_strings == []
+        else:
+            assert f"--{param.name.replace('_', '-')}" in archive_actions[param.name].option_strings
+
+    restore_parser = subparsers.choices["restore"]
+    restore_actions = {action.dest: action for action in restore_parser._actions}
+    for param in REGISTRY["restore"].params():
+        assert param.name in restore_actions
+        assert restore_actions[param.name].option_strings == []
+
+def test_brief_operations_schema_call_and_cli_drift(tmp_path: Path) -> None:
+    assert REGISTRY["brief_show"].fn is brief_show
+    assert REGISTRY["brief_set"].fn is brief_set
+    assert REGISTRY["brief_approve"].fn is brief_approve
+
+    set_op = REGISTRY["brief_set"]
+    schema = set_op.input_schema()
+    expected_params = list(inspect.signature(brief_set).parameters)
+    assert schema["type"] == "object"
+    assert schema["required"] == ["project"]
+    assert schema["additionalProperties"] is False
+    assert list(schema["properties"]) == expected_params
+    assert all(prop.get("description") for prop in schema["properties"].values())
+
+    (tmp_path / "project.json").write_text(
+        json.dumps(Project("story", (Take("t1", "take.mov"),)).to_dict())
+    )
+    created = set_op.call({
+        "project": str(tmp_path),
+        "point": "Ship one clear message.",
+        "audience": "Founders",
+        "hook": "Watch this before filming.",
+        "ask": "Save this post.",
+        "platforms": ["tiktok", "reels"],
+        "length_s": 30,
+    })
+    assert created["schema"] == "yap-studio/brief-result@1"
+    assert created["revision"] == 1
+    assert created["changed"] is True
+    assert created["approved"] is False
+    assert created["missing"] == []
+
+    shown = REGISTRY["brief_show"].call({"project": str(tmp_path)})
+    assert shown["revision"] == 1
+    assert shown["changed"] is False
+
+    approved = REGISTRY["brief_approve"].call({"project": str(tmp_path)})
+    assert approved["approved"] is True
+    assert approved["changed"] is True
+    assert approved["next"] is None
+
+    parser = _parser()
+    subparsers = next(
+        action for action in parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    brief_parser = subparsers.choices["brief"]
+    brief_subparsers = next(
+        action for action in brief_parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    set_parser = brief_subparsers.choices["set"]
+    actions = {action.dest: action for action in set_parser._actions}
+    positionals = [
+        action for action in set_parser._actions
+        if action.option_strings == [] and action.dest != "help"
+    ]
+    assert [action.dest for action in positionals] == ["directory"]
+    for param in set_op.params():
+        if param.name == "project":
+            continue
+        assert param.name in actions
+        assert actions[param.name].option_strings
 
 
 def test_discover_registry_schema_and_cli_subcommands() -> None:

@@ -130,6 +130,8 @@ Review asks work as in edit-video.
 2. Script.
    - Write `drafts/TOPIC/footage-log.md`: each phase in capture-date order, its moments, the
      best shot of each, and gaps the footage cannot show.
+   - Ask the brief questions first (The brief in `AGENTS.md`) and write the script to fit the
+     brief. Save it with `yap-studio brief set DIR` in step 4, once DIR exists.
    - Run `yap-studio taste show` and read `about` in `style/answers.json`. Write
      `drafts/TOPIC/script.md`: short, in the creator's own voice, hook first, built from what the
      footage shows. List anything you are unsure of as a question.
@@ -147,6 +149,8 @@ Review asks work as in edit-video.
      speech has no words, listen to that part (often the ending) before you use or drop it. Name
      the project with `python3 new_project.py --name DIR TOPIC` and use the DIR it prints.
    - Proofread and fix misheard words as in edit-video step 2 before choosing the story.
+   - Save the brief with `yap-studio brief set DIR`, show it, and run
+     `yap-studio brief approve DIR` once the creator agrees, before the cut.
    - Run `yap-studio edit schema` and write `DIR/edit.json`. A memo usually holds several reads of
      each line; keep the best one. Put back-to-back sentences in one segment. Start each segment
      on a word that follows a pause; if the word you want has none, start one word earlier and

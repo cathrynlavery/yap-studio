@@ -301,6 +301,26 @@ def _fragment_element(kind: str) -> dict[str, Any]:
 
 
 SPECS: dict[str, dict[str, Any]] = {
+    "brief": _obj({
+        "schema": {"const": "yap-studio/brief@1"},
+        "revision": {"type": "integer", "minimum": 1},
+        "approved_at": _nullable(_str(pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")),
+        "point": _str(minLength=1, maxLength=500, pattern=r"\S"),
+        "audience": _str(minLength=1, maxLength=500, pattern=r"\S"),
+        "hook": _str(minLength=1, maxLength=500, pattern=r"\S"),
+        "ask": _str(minLength=1, maxLength=500, pattern=r"\S"),
+        "platforms": _arr(
+            _str(minLength=1, maxLength=40, pattern=r"\S"),
+            minItems=1, maxItems=8, uniqueItems=True,
+        ),
+        "length_s": _num(exclusiveMinimum=0, maximum=7200),
+        "must_say": _arr(
+            _str(minLength=1, maxLength=500, pattern=r"\S"),
+            minItems=1, maxItems=20,
+        ),
+        "notes": _str(minLength=1, maxLength=4000, pattern=r"\S"),
+        "transcript": _str(minLength=1, maxLength=100000, pattern=r"\S"),
+    }, ("schema", "revision", "approved_at")),
     "text-hook": _obj({
         "schema": {"const": "yap-studio/text-hook@1"},
         "ideas": _arr(_str(minLength=1, maxLength=1000), maxItems=3, uniqueItems=True,
@@ -785,7 +805,46 @@ class TextHook:
                 **({"whole_video": True} if self.whole_video else {})}
 
 
-Document = Project | Words | Edit | Removals | CutWords | TimelineLane | TextHook
+@dataclass(frozen=True)
+class Brief:
+    """The creator's per-video brief and approval state."""
+
+    revision: int
+    approved_at: str | None
+    point: str | None = None
+    audience: str | None = None
+    hook: str | None = None
+    ask: str | None = None
+    platforms: tuple[str, ...] = ()
+    length_s: float | None = None
+    must_say: tuple[str, ...] = ()
+    notes: str | None = None
+    transcript: str | None = None
+
+    @property
+    def approved(self) -> bool:
+        """Return whether the current revision has been approved."""
+        return self.approved_at is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return the versioned brief contract, omitting unset fields."""
+        result: dict[str, Any] = {
+            "schema": "yap-studio/brief@1",
+            "revision": self.revision,
+            "approved_at": self.approved_at,
+        }
+        for key in ("point", "audience", "hook", "ask", "platforms", "length_s",
+                    "must_say", "notes", "transcript"):
+            value = getattr(self, key)
+            if isinstance(value, tuple):
+                if value:
+                    result[key] = list(value)
+            elif value is not None:
+                result[key] = value
+        return result
+
+
+Document = Project | Words | Edit | Removals | CutWords | TimelineLane | TextHook | Brief
 
 
 def _anchor(data: dict[str, Any], edge: str) -> Anchor:
@@ -813,6 +872,20 @@ def parse_document(
     filename = filename or f"{name}.json"
     _validate(data, SPECS[name], filename, "")
     data = copy.deepcopy(data)
+    if name == "brief":
+        return Brief(
+            revision=int(data["revision"]),
+            approved_at=data["approved_at"],
+            point=data.get("point"),
+            audience=data.get("audience"),
+            hook=data.get("hook"),
+            ask=data.get("ask"),
+            platforms=tuple(data.get("platforms", ())),
+            length_s=data.get("length_s"),
+            must_say=tuple(data.get("must_say", ())),
+            notes=data.get("notes"),
+            transcript=data.get("transcript"),
+        )
     if name == "text-hook":
         from yap_studio.text_hook import fit_text_hook
 

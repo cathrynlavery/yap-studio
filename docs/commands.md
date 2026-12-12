@@ -28,6 +28,9 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `grade show`, `grade set`, `grade sample` | Inspect, sample or override the picture grade. |
 | `video-type show [DIR] [--json]` | Show the saved default, this video's choices and the questions. |
 | `video-type set [DIR] [--type TYPE] [--broll SOURCE ...] [--default] [--json]` | Record a video's type and B-roll sources, or save the default without DIR. |
+| `brief show [DIR] [--json]` | Show the video's brief, what it still needs and the next step. |
+| `brief set [DIR] [--point TEXT] [--audience TEXT] [--hook TEXT] [--ask TEXT] [--platform NAME ...] [--length SECONDS] [--must-say LINE ...] [--notes TEXT] [--from-file FILE] [--from-audio MEMO] [--json]` | Write or change the brief in `plans/brief.json`. Any change makes a new revision that needs approval. |
+| `brief approve [DIR] [--json]` | Approve the brief once the creator agrees. |
 | `shorts DIR [--count N] [--force] [--json]`, `shorts DIR --make [--json]` | Write sentence-aligned 30 to 60 s short windows to `shorts/proposals.json`; `--make` builds one 9:16 project in `shorts/ID/` per accepted moment. |
 | `run` | Run every stage, stop at the first failed check, resume on rerun. |
 | `status` | Show stage states and the next action. |
@@ -59,6 +62,9 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `templates list`, `show`, `preview` | Inspect and preview card templates. |
 | `faces detect`, `check` | Measure faces and check video clearance. |
 | `matte make`, `composite`, `check` | Make a person matte for an upright video. |
+| `disk [DIR ...] [--clean] [--yes] [--json]` | Report project and shared-cache disk usage; `--clean` previews removing rebuildable outputs and `--clean --yes` deletes them. |
+| `archive DIR [--to DIR] [--with-final] [--json]` | Pack a project's decisions, version records and take hashes into `<name>-archive.zip`; `--with-final` includes the approved final. |
+| `restore ARCHIVE DIR [--json]` | Unpack an archive into a new or empty folder after verifying every take's size and SHA-256 hash. |
 | `doctor` | Check runtime dependencies and quietly show newer releases, checking GitHub at most once every 24 hours. See [install.md](install.md) and [release notices](feedback.md#release-notices). |
 | `update-notice on\|off` | Enable or disable release notices in Home and doctor. `YAP_STUDIO_NO_UPDATE_NOTICE=1` also turns them off. |
 | `discover add PATH... [--person NAME] [--tile X0,Y0,X1,Y1]`, `list`, `remove NAME` | Keep Discover screenshots for cover previews. See [review.md](review.md#discover-library). |
@@ -80,6 +86,16 @@ the first complete answer as the default. Add `--default` to change the default 
 `--broll` for folder, album or stock; `--broll none` chooses none. A voiceover needs at least
 one source. A screen recording saves no sources unless you give them. `init --video-type TYPE --broll SOURCE` overrides
 the default for a new project without changing it. `status` shows both choices.
+
+`yap-studio brief set DIR` writes the video's brief to `plans/brief.json`: the point, who it is
+for, the hook, the ask, platforms, target length, must-say lines and notes. `--from-file FILE`
+reads the same text `brief show` prints. `--from-audio MEMO` transcribes a voice memo once with
+the local speech engine and saves the transcript for the agent to fill the fields from. Any
+change bumps the revision and clears approval; `yap-studio brief approve DIR` approves it.
+`status` asks for the brief after ingest and before the first cut. `cut` and `run` stop while a
+brief exists that is not approved, unless you pass `--allow-unapproved-brief`; projects
+without a brief are not stopped. Each saved version keeps the brief it was made under, and
+the review page shows the brief at the top.
 
 `yap-studio grade show DIR [--json]` prints the effective look, strength and source.
 `yap-studio grade set DIR --look film [--strength 0.7] [--json]` writes a project override.

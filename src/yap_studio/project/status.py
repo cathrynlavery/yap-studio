@@ -779,12 +779,13 @@ def _cached_transcripts(context: ProjectContext) -> list[dict]:
 
 def status(project_dir: Path) -> dict:
     """Report stage states, agent writes, human decisions, and the next action."""
+    from yap_studio.brief import load_brief, status_need
+    from yap_studio.project.model import ProjectFileError
+
     with paths.operation():
         try:
             context = ProjectContext(project_dir)
         except (OSError, ValueError, UnicodeError) as exc:
-            from yap_studio.project.model import ProjectFileError
-
             if isinstance(exc, ProjectFileError):
                 raise
             raise ProjectFileError("project.json", "$", f"cannot read project: {exc}") from exc
@@ -794,9 +795,27 @@ def status(project_dir: Path) -> dict:
             state = _stage_state(context, spec, previous)
             stages.append(state)
             previous[spec.name] = state["state"]
+        brief_summary: dict[str, Any] | None = None
+        try:
+            brief = load_brief(context.project_dir)
+        except ProjectFileError:
+            brief = None
+        if brief is not None:
+            brief_summary = {"revision": brief.revision, "approved": brief.approved}
         needs = []
+        edit_need = "write edit.json segments (read `yap-studio words DIR`)"
         if previous.get("ingest") == "done" and not (context.project_dir / "edit.json").is_file():
-            needs.append("write edit.json segments (read `yap-studio words DIR`)")
+            needs.append(edit_need)
+        cut_stage = next((stage for stage in stages if stage["name"] == "cut"), None)
+        brief_need = (
+            status_need(context.project_dir)
+            if previous.get("ingest") == "done"
+            and cut_stage is not None
+            and cut_stage["receipt"] is None
+            else None
+        )
+        if brief_need is not None:
+            needs.insert(0, brief_need)
         needs.extend(_time_anchor_needs(context))
         reply_need, unsent_need = _review_note_needs(context.project_dir)
         for need in (reply_need, unsent_need):
@@ -855,6 +874,12 @@ def status(project_dir: Path) -> dict:
             break
         if next_action is None and needs:
             next_action = needs[0]
+        if brief_need is not None and (
+            next_action is None
+            or next_action == edit_need
+            or next_action.startswith(("yap-studio fillers ", "yap-studio cut "))
+        ):
+            next_action = brief_need
         if picture_need is not None and next_action is not None and next_action.startswith(
             tuple(f"yap-studio {stage} " for stage in ("music", "captions", "graphics", "assemble"))
         ):
@@ -886,6 +911,7 @@ def status(project_dir: Path) -> dict:
             "video": {"type": context.project.video_type,
                       "broll_sources": (list(context.project.broll_sources)
                                         if context.project.broll_sources is not None else None)},
+            "brief": brief_summary,
             "stages": stages, "needs": needs, "needs_human": needs_human,
             "warnings": warnings, "next": next_action, "run": run,
             **({"transcripts": transcripts} if transcripts else {}),

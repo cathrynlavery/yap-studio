@@ -290,11 +290,27 @@ def _finish_fillers(project: Path) -> None:
         run.finish()
 
 
+def _approve_brief(project: Path) -> None:
+    """Create and approve a complete brief so post-ingest cut/fillers status tests stay focused."""
+    from yap_studio.brief import approve_brief, update_brief
+
+    update_brief(project, {
+        "point": "One clear takeaway.",
+        "audience": "Solo founders",
+        "hook": "Stop re-recording your intro.",
+        "ask": "Try the checklist.",
+        "platforms": ["tiktok"],
+        "length_s": 45,
+    })
+    approve_brief(project)
+
+
 def test_fillers_registered_between_ingest_and_cut(project: Path) -> None:
     assert [item.name for item in STAGES] == [
         "ingest", "fillers", "cut", "music", "captions", "graphics", "assemble",
     ]
     _finish_ingest(project)
+    _approve_brief(project)
     _edit(project)
     assert status(project)["next"].startswith("yap-studio fillers ")
     _finish_fillers(project)
@@ -825,6 +841,10 @@ def test_fresh_status_ingest_next_and_edit_write_after_ingest(project: Path) -> 
     _finish_ingest(project)
     result = status(project)
     assert _stage(result, "ingest")["state"] == "done"
+    assert result["needs"][0].startswith("write the brief:")
+    assert result["next"] == result["needs"][0]
+    _approve_brief(project)
+    result = status(project)
     assert result["needs"] == ["write edit.json segments (read `yap-studio words DIR`)"]
     assert result["next"] == result["needs"][0]
     _edit(project)

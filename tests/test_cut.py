@@ -2360,3 +2360,166 @@ def test_edit_check_unpunctuated_repeats_use_word_ends_and_segment_edges(
     assert sum(warning.startswith("Repeated:") for warning in checked["warnings"]) == expected
     if expected:
         assert checked["repeats"][0]["shared"] == "amber lanterns glow brightly tonight"
+
+
+def test_cut_records_brief_output_when_present_and_warns_when_invalid(
+    tmp_path: Path, calibration: Path,
+) -> None:
+    from yap_studio.brief import approve_brief, update_brief
+
+    root = make_project(tmp_path / "project", [calibration])
+    write_edit(root, [time_segment("s1", "t1", 0.3, 2.7)])
+    brief_copy = root / "cut/brief.json"
+
+    first = cut(root)
+    assert first["status"] == "verified", first
+    first_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    first_recorded = [item for item in first_receipt["outputs"] if item["path"] == "cut/brief.json"]
+    assert len(first_recorded) == 1
+    assert first_recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes()) is None
+
+    update_brief(root, {
+        "point": "One clear point",
+        "audience": "Solo creators",
+        "hook": "Start strong",
+        "ask": "Try it today",
+        "platforms": ["youtube"],
+        "length_s": 30,
+    })
+    approve_brief(root)
+    assert cut(root)["noop"] is True
+
+    second = cut(root, force=True)
+    assert second["status"] == "verified", second
+    second_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    recorded = [item for item in second_receipt["outputs"] if item["path"] == "cut/brief.json"]
+    assert len(recorded) == 1
+    assert recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes())["revision"] == 1
+
+    (root / "plans/brief.json").write_text("{not valid json", encoding="utf-8")
+    third = cut(root, force=True)
+    assert third["status"] == "verified", third
+    assert "plans/brief.json is not valid, so this cut records no brief" in third["warnings"]
+    third_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    third_recorded = [item for item in third_receipt["outputs"] if item["path"] == "cut/brief.json"]
+    assert len(third_recorded) == 1
+    assert third_recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes()) is None
+
+
+def test_cut_restoring_deleted_brief_preserves_ownership_and_version_revision(
+    tmp_path: Path, calibration: Path,
+) -> None:
+    from yap_studio.brief import approve_brief, update_brief
+    from yap_studio.feedback.versions import save_version, version_brief
+
+    root = make_project(tmp_path / "project", [calibration])
+    write_edit(root, [time_segment("s1", "t1", 0.3, 2.7)])
+    brief_copy = root / "cut/brief.json"
+
+    fields = {
+        "point": "One clear point",
+        "audience": "Solo creators",
+        "hook": "Start strong",
+        "ask": "Try it today",
+        "platforms": ["youtube"],
+        "length_s": 30,
+    }
+    update_brief(root, fields)
+    approve_brief(root)
+
+    first = cut(root)
+    assert first["status"] == "verified", first
+    first_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    first_recorded = [item for item in first_receipt["outputs"] if item["path"] == "cut/brief.json"]
+    assert len(first_recorded) == 1
+    assert first_recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes())["revision"] == 1
+
+    (root / "plans/brief.json").unlink()
+    second = cut(root, force=True)
+    assert second["status"] == "verified" and second["noop"] is False, second
+    second_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    second_recorded = [
+        item for item in second_receipt["outputs"] if item["path"] == "cut/brief.json"
+    ]
+    assert len(second_recorded) == 1
+    assert second_recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes()) is None
+
+    update_brief(root, fields)
+    update_brief(root, {"hook": "Restored hook"})
+    restored, _ = approve_brief(root)
+    assert restored.revision == 2
+
+    third = cut(root, force=True)
+    assert third["status"] == "verified" and third["noop"] is False, third
+    third_receipt = json.loads((root / "cut/receipt.json").read_bytes())
+    third_recorded = [item for item in third_receipt["outputs"] if item["path"] == "cut/brief.json"]
+    assert len(third_recorded) == 1
+    assert third_recorded[0]["sha256"] == receipt.sha256_file(brief_copy)
+    assert json.loads(brief_copy.read_bytes())["revision"] == 2
+
+    manifest = save_version(root)
+    saved = version_brief(manifest)
+    assert saved is not None
+    assert saved.revision == 2
+
+
+def test_cut_snapshots_brief_before_rendering_when_edited_mid_cut(
+    tmp_path: Path, calibration: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.brief import approve_brief, load_brief, update_brief
+    from yap_studio.feedback.versions import save_version, version_brief
+
+    root = make_project(tmp_path / "project", [calibration])
+    write_edit(root, [time_segment("s1", "t1", 0.3, 2.7)])
+
+    update_brief(root, {
+        "point": "One clear point",
+        "audience": "Solo creators",
+        "hook": "Start strong",
+        "ask": "Try it today",
+        "platforms": ["youtube"],
+        "length_s": 30,
+    })
+    approved, _ = approve_brief(root)
+    assert approved.revision == 1
+
+    original_picture = cut_stage._picture
+    edited = False
+
+    def edit_brief_on_first_picture(*args: Any, **kwargs: Any) -> Any:
+        nonlocal edited
+        if not edited:
+            edited = True
+            updated, changed = update_brief(root, {"hook": "Changed mid-cut"})
+            assert changed is True
+            assert updated.revision == 2
+            assert not updated.approved
+        return original_picture(*args, **kwargs)
+
+    monkeypatch.setattr(cut_stage, "_picture", edit_brief_on_first_picture)
+
+    result = cut(root)
+    assert result["status"] == "verified", result
+    assert edited is True
+
+    recorded_brief = json.loads((root / "cut/brief.json").read_bytes())
+    assert recorded_brief["revision"] == 1
+    assert recorded_brief["hook"] == "Start strong"
+
+    manifest = save_version(root)
+    saved = version_brief(manifest)
+    assert saved is not None
+    assert saved.revision == 1
+    assert saved.hook == "Start strong"
+
+    current_brief = load_brief(root)
+    assert current_brief is not None
+    assert current_brief.revision == 2
+    assert current_brief.hook == "Changed mid-cut"
+    assert not current_brief.approved
+    assert json.loads((root / "plans/brief.json").read_bytes())["revision"] == 2

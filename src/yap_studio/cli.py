@@ -1443,6 +1443,11 @@ def _cut_edit(args: argparse.Namespace) -> int:
             lines.extend(f"listen: frame {join['frame']}, {join['left']} to {join['right']}"
                          for join in result["listen_joins"])
         else:
+            from yap_studio.brief import require_approved_brief
+
+            require_approved_brief(
+                Path(args.directory), allow=args.allow_unapproved_brief
+            )
             result = cut(Path(args.directory), force=args.force)
             lines = ["Cut unchanged." if result["noop"] else f"Cut {result['status']}."]
             if levels := result.get("take_levels"):
@@ -1754,6 +1759,7 @@ def _timeline(args: argparse.Namespace) -> int:
 def _run(args: argparse.Namespace) -> int:
     """Run every stage in order and stop at the first failed check with its fix."""
     from yap_studio import background
+    from yap_studio.brief import require_approved_brief
     from yap_studio.stages import run_detach
     from yap_studio.stages.run import run
 
@@ -1767,6 +1773,8 @@ def _run(args: argparse.Namespace) -> int:
                            suggested_action="run without --detach and keep it open")
         if args.stop:
             return run_detach.stop(Path(args.directory), json_output=args.json)
+        if not args.detached_run:
+            require_approved_brief(Path(args.directory), allow=args.allow_unapproved_brief)
         if args.detach:
             return run_detach.start(args)
         if args.detached_run:
@@ -1891,6 +1899,7 @@ def _parser() -> argparse.ArgumentParser:
     cut_parser = subparsers.add_parser("cut", help="render and verify the ordered story")
     cut_parser.add_argument("directory", nargs="?", default=".", metavar="DIR")
     cut_parser.add_argument("--force", action="store_true")
+    cut_parser.add_argument("--allow-unapproved-brief", action="store_true")
     cut_parser.add_argument("--json", action="store_true")
     cut_parser.set_defaults(func=_cut_edit)
     music_parser = subparsers.add_parser("music", help="prepare a music bed or voice only")
@@ -1931,6 +1940,8 @@ def _parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--note", metavar="TEXT", help="note for the saved version")
     run_parser.add_argument("--allow-violations", action="store_true",
                             help="publish a final whose only failures are layout overlaps")
+    run_parser.add_argument("--allow-unapproved-brief", action="store_true",
+                            help="cut and render even though the brief is not approved")
     run_parser.add_argument("--json", action="store_true")
     run_parser.add_argument("--detach", action="store_true", help="run in the background")
     run_parser.add_argument("--stop", action="store_true",
@@ -2152,9 +2163,15 @@ def _parser() -> argparse.ArgumentParser:
     from yap_studio.video_type_command import add_parser as add_video_type_parser
 
     add_video_type_parser(subparsers)
+    from yap_studio.brief_command import add_parser as add_brief_parser
+
+    add_brief_parser(subparsers)
     from yap_studio.shorts_command import add_parser as add_shorts_parser
 
     add_shorts_parser(subparsers)
+    from yap_studio.disk_command import add_parser as add_disk_parser
+
+    add_disk_parser(subparsers)
     release_notice.add_parser(subparsers)
     from yap_studio.covers.options import add_parser as add_auto_covers_parser
 
