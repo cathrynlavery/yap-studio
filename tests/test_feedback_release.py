@@ -1152,6 +1152,36 @@ def test_mix_cut_and_graphics_anchor_check_refuses_or_drops(
     )
 
 
+def test_mix_graphics_refuses_stale_or_missing_cut(
+    feedback_project: Path,  # noqa: F811
+) -> None:
+    root = feedback_project
+    _anchored_versions(root)
+    rollback(root, "v1")
+    agent_before = (root / "timeline" / "agent.json").read_bytes()
+
+    for allow_dropped in (False, True):
+        with pytest.raises(VersionError) as exc_info:
+            mix(root, {"graphics": "v2"}, allow_dropped=allow_dropped)
+        assert "Cannot check graphics against the cut:" in str(exc_info.value)
+        action = exc_info.value.suggested_action or ""
+        assert "run" in action.lower() and "cut" in action.lower()
+        assert action == f"Run yap-studio cut {root} first, then mix again."
+        assert (root / "timeline" / "agent.json").read_bytes() == agent_before
+        assert not (root / "versions" / "mix.json").exists()
+
+    (root / "cut" / "receipt.json").unlink()
+    for allow_dropped in (False, True):
+        with pytest.raises(VersionError) as exc_info:
+            mix(root, {"graphics": "v2"}, allow_dropped=allow_dropped)
+        assert "Cannot check graphics against the cut:" in str(exc_info.value)
+        action = exc_info.value.suggested_action or ""
+        assert "run" in action.lower() and "cut" in action.lower()
+        assert action == f"Run yap-studio cut {root} first, then mix again."
+        assert (root / "timeline" / "agent.json").read_bytes() == agent_before
+        assert not (root / "versions" / "mix.json").exists()
+
+
 def test_mix_provenance_merges_and_rollback_deletes(
     feedback_project: Path,  # noqa: F811
 ) -> None:

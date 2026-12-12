@@ -25,6 +25,7 @@ from yap_studio.feedback.versions import (
     _snapshot_json,
     current_version,
     load_version,
+    verify_cut,
     version_cut_words,
     version_report,
 )
@@ -37,6 +38,7 @@ from yap_studio.project.model import (
     Words,
     parse_document,
 )
+from yap_studio.project.receipts import read_receipt
 from yap_studio.receipt import sha256_file
 
 APPROVAL_SCHEMA = "yap-studio/version-approval@1"
@@ -685,6 +687,7 @@ def _check_graphics_anchors(
     notes: list[str],
     *,
     allow_dropped: bool,
+    project_dir: Path | str | None = None,
 ) -> list[str]:
     if "graphics" in sources:
         lane_sources: list[tuple[str, str, bytes | Path]] = [
@@ -700,6 +703,16 @@ def _check_graphics_anchors(
         ]
     if not lane_sources:
         return []
+
+    if "cut" not in sources:
+        try:
+            verify_cut(root, read_receipt(root / "cut"))
+        except (OSError, YapError) as exc:
+            display_dir = root if project_dir is None else project_dir
+            raise VersionError(
+                f"Cannot check graphics against the cut: {exc}",
+                suggested_action=f"Run yap-studio cut {display_dir} first, then mix again.",
+            ) from exc
 
     try:
         if "cut" in sources:
@@ -841,6 +854,7 @@ def mix(
         ):
             dropped = _check_graphics_anchors(
                 root, sources, plan, notes, allow_dropped=allow_dropped,
+                project_dir=project_dir,
             )
         ordered_parts = {part: sources[part].id for part in PARTS if part in sources}
         restored = list(plan)
