@@ -594,7 +594,7 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                                         if item.rule in unsafe and item.severity == "violation"))
     projection_context = copy.copy(context)
     projection_context._timeline = replace(timeline, findings=())
-    fixes = context.taste_application().caption_fixes(context.project.word_fixes)
+    fixes = context.taste_application().caption_fixes
     inputs = {"project:name": projection_sha256(context.project.name),
               "project:audio": projection_sha256(context.project.audio),
               "project:verification": projection_sha256({
@@ -1244,7 +1244,7 @@ def _final_records(context: ProjectContext, snapshot: AssemblySnapshot, retained
         layout_document["caption_phrases"] = json.loads(phrases_path.read_bytes())
     layout_document["layer_findings"] = list(snapshot.layer_findings)
     layout_document["layer_check_status"] = dict(snapshot.layer_check_status)
-    fixes = context.taste_application().caption_fixes(context.project.word_fixes)
+    fixes = context.taste_application().caption_fixes
     if fixes and snapshot.words_input is not None:
         saved = snapshot.brief_files["cut/cut-words.json"]
         words = cast(CutWords, parse_document("cut-words", json.loads(saved)))
