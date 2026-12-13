@@ -308,15 +308,10 @@ def _check_must_say(
     }
 
 
-def _asked(line: str, keys: list[str]) -> bool:
+def _asked(tokens: list[str], keys: list[str]) -> bool:
     """Require the action and its object together, allowing optional timing cues."""
     action = next((key for key in keys if key not in {"please", "now"}), keys[0])
-    objects = set(keys) - {action, "please", "now", "today", "below", "it"}
-    tokens: list[str] = []
-    starts = set()
-    for clause in re.split(r"[,;:—\n]", line):
-        starts.add(len(tokens))
-        tokens.extend(_tokens(clause))
+    objects = [key for key in keys if key not in {action, "please", "now", "today", "below", "it"}]
     for index, token in enumerate(tokens):
         if token != action:
             continue
@@ -324,18 +319,16 @@ def _asked(line: str, keys: list[str]) -> bool:
         if any(t in {"no", "not", "never", "dont", "cannot", "cant", "wont",
                      "shouldnt", "didnt", "without"} for t in before):
             continue
-        if (index not in starts and before[-1] != "please"
+        if (before and before[-1] != "please"
                 and " ".join(before[-2:]) not in {"can you", "could you", "will you", "would you"}
                 and before[-3:] != ["go", "ahead", "and"]
-                and not (index - 1 in starts and before[-1] in {"now", "so", "just"})):
+                and not (index == 1 and before[-1] in {"now", "so", "just"})):
             continue
-        remaining = objects.copy()
-        for word in tokens[index + 1:index + 9]:
-            if word in {"no", "not", "never", "dont"} and word not in objects:
-                break
-            remaining.discard(word)
-            remaining.discard(word.removesuffix("s"))
-        if not remaining:
+        # Match the requested phrase in order, without searching later statements for keywords.
+        following = (word for word in tokens[index + 1:]
+                     if word in objects or word not in {"a", "an", "the", "your", "my", "our",
+                                                        "to", "for", "on", "in", "word"})
+        if all(next(following, None) in {key, key + "s"} for key in objects):
             return True
     return False
 
@@ -359,7 +352,8 @@ def _check_ask(
     ).strip()
     lines = re.split(r"(?<=[.!?])\s+", closing)
     found, missing = _match_keywords(keys, _tokens(closing))
-    met = any(_asked(line, keys) for line in lines)
+    met = any(_asked(_tokens(clause), keys)
+              for line in lines for clause in re.split(r"[,;:—\n]", line))
     window_start_rounded = round(window_start, 2)
     row = {
         "ran": True,

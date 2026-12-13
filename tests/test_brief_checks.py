@@ -489,6 +489,8 @@ def test_must_say_matches_split_and_merged_token_windows() -> None:
     ("Comment not done.", False),
     ("The comment was done.", False),
     ("Comment later. Now it’s done.", False),
+    ("Comment below and I'm done.", False),
+    ("Comment the word done.", True),
     ("Write done below.", False),
     ("Comment something else.", False),
 ])
@@ -503,6 +505,16 @@ def test_closing_action_and_object(line: str, met: bool) -> None:
         warning, = findings
         assert warning.severity == "warn"
         assert line.split(".")[0] in warning.message
+
+
+@pytest.mark.parametrize("gap", [0.0, 1.0])
+def test_ask_cannot_borrow_an_object_from_a_different_statement(gap: float) -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Comment done")
+    words = _words([("Comment", 0, .3), ("below", .3, .6),
+                    ("I'm", .6 + gap, .9 + gap), ("done", .9 + gap, 1.3 + gap)])
+    words = words[:2] + tuple(replace(w, segment="s2") for w in words[2:])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert findings and not section["checks"]["brief.ask"]["met"]
 
 
 def test_ask_after_a_pause_can_span_an_edit() -> None:
