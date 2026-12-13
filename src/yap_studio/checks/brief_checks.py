@@ -308,7 +308,7 @@ def _check_must_say(
     }
 
 
-def _asked(tokens: list[str], keys: list[str]) -> bool:
+def _asked(tokens: list[str], keys: list[str], prior: list[str]) -> bool:
     """Require the action and its object together, allowing optional timing cues."""
     action = next((key for key in keys if key not in {"please", "now"}), keys[0])
     objects = [key for key in keys if key not in {action, "please", "now", "today", "below", "it"}]
@@ -317,7 +317,7 @@ def _asked(tokens: list[str], keys: list[str]) -> bool:
             continue
         before = tokens[max(0, index - 4):index]
         if any(t in {"no", "not", "never", "dont", "cannot", "cant", "wont",
-                     "shouldnt", "didnt", "without"} for t in before):
+                     "shouldnt", "didnt", "without"} for t in (prior + before)[-4:]):
             continue
         if (before and before[-1] != "please"
                 and " ".join(before[-2:]) not in {"can you", "could you", "will you", "would you"}
@@ -326,8 +326,7 @@ def _asked(tokens: list[str], keys: list[str]) -> bool:
             continue
         # Match the requested phrase in order, without searching later statements for keywords.
         following = (word for word in tokens[index + 1:]
-                     if word in objects or word not in {"a", "an", "the", "your", "my", "our",
-                                                        "to", "for", "on", "in", "word"})
+                     if word in objects or (word not in _STOPWORDS and word != "word"))
         if all(next(following, None) in {key, key + "s"} for key in objects):
             return True
     return False
@@ -352,8 +351,17 @@ def _check_ask(
     ).strip()
     lines = re.split(r"(?<=[.!?])\s+", closing)
     found, missing = _match_keywords(keys, _tokens(closing))
-    met = any(_asked(_tokens(clause), keys)
-              for line in lines for clause in re.split(r"[,;:—\n]", line))
+    met = False
+    for line in lines:
+        prior: list[str] = []
+        for clause in re.split(r"[,;:—\n]", line):
+            tokens = _tokens(clause)
+            if _asked(tokens, keys, prior):
+                met = True
+                break
+            prior = (prior + tokens)[-4:]
+        if met:
+            break
     window_start_rounded = round(window_start, 2)
     row = {
         "ran": True,

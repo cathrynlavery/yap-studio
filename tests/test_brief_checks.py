@@ -507,6 +507,21 @@ def test_closing_action_and_object(line: str, met: bool) -> None:
         assert line.split(".")[0] in warning.message
 
 
+@pytest.mark.parametrize("ask", ["Share this video", "Send it to me", "Download your guide"])
+def test_spoken_request_uses_the_same_words_as_the_brief(ask: str) -> None:
+    brief = Brief(revision=1, approved_at=None, ask=ask)
+    words = _words([(text, i, i + .5) for i, text in enumerate(ask.split())])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert not findings and section["checks"]["brief.ask"]["met"]
+
+
+def test_negation_still_counts_across_a_pause() -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Comment done")
+    words = _words([("Do", 0, .3), ("not", .3, .6), ("comment", 1.5, 1.9), ("done", 2, 2.3)])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert findings and not section["checks"]["brief.ask"]["met"]
+
+
 @pytest.mark.parametrize("gap", [0.0, 1.0])
 def test_ask_cannot_borrow_an_object_from_a_different_statement(gap: float) -> None:
     brief = Brief(revision=1, approved_at=None, ask="Comment done")
