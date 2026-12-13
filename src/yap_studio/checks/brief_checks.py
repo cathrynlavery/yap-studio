@@ -308,10 +308,34 @@ def _check_must_say(
     }
 
 
+def _asked(tokens: list[str], keys: list[str]) -> bool:
+    """Require the action and its object together, allowing optional timing cues."""
+    action = next((key for key in keys if key not in {"please", "now"}), keys[0])
+    objects = set(keys) - {action, "please", "now", "today", "below", "it"}
+    for index, token in enumerate(tokens):
+        if token != action:
+            continue
+        before = tokens[max(0, index - 4):index]
+        if any(t in {"no", "not", "never", "dont", "cannot", "cant", "wont",
+                     "shouldnt", "didnt", "without"} for t in before):
+            continue
+        if before and before[-1] in {"a", "the", "my", "your", "this", "i", "we", "they"}:
+            continue
+        remaining = objects.copy()
+        for word in tokens[index + 1:index + 9]:
+            if word in {"no", "not", "never", "dont"} and word not in objects:
+                break
+            remaining.discard(word)
+            remaining.discard(word.removesuffix("s"))
+        if not remaining:
+            return True
+    return False
+
+
 def _check_ask(
     brief: Brief, words: Sequence[CutWord] | None, duration_s: float | None
 ) -> tuple[list[Finding], dict[str, Any]]:
-    if not brief.ask:
+    if not brief.ask or brief.ask.casefold().strip() in {"no ask", "none"}:
         return [], _skipped("the brief has no ask")
     if words is None:
         return [], _skipped("no transcript")
@@ -321,11 +345,10 @@ def _check_ask(
     if not keys:
         return [], _skipped("the brief has no ask")
     window_start = max(0.0, min(duration_s * 0.75, duration_s - 15.0))
-    window_tokens = [
-        tok for word in words if word.end > window_start for tok in _tokens(word.text)
-    ]
-    found, missing = _match_keywords(keys, window_tokens)
-    met = len(found) * 2 >= len(keys)
+    closing = " ".join(word.text for word in words if word.end > window_start)
+    lines = re.split(r"(?<=[.!?])\s+", closing)
+    found, missing = _match_keywords(keys, _tokens(closing))
+    met = any(_asked(_tokens(line), keys) for line in lines)
     window_start_rounded = round(window_start, 2)
     row = {
         "ran": True,
@@ -337,17 +360,17 @@ def _check_ask(
     }
     if met:
         return [], row
+    closest = max(lines, key=lambda line: len(set(_tokens(line)).intersection(keys)))
+    excerpt = f' Check the closing line “{closest[:200]}”' if closest else ""
     finding = Finding(
         check="brief.ask",
         severity="warn",
         message=(
-            f"The brief's ask ('{brief.ask}') was not heard in the closing window "
-            f"(after {format_time(window_start)})."
+            f"Could not confirm the request '{brief.ask}' after {format_time(window_start)}."
+            f"{excerpt}"
         ),
         time_s=window_start_rounded,
-        suggested_action=(
-            "Keep the closing call to action near the end of the video, or update the brief."
-        ),
+        suggested_action="Check whether the speaker asked viewers to do this in their own words.",
         evidence={
             "ask": brief.ask,
             "window_start_s": window_start_rounded,

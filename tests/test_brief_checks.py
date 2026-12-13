@@ -471,6 +471,38 @@ def test_must_say_matches_split_and_merged_token_windows() -> None:
     assert section["checks"]["brief.must_say"]["met"] is True
 
 
+@pytest.mark.parametrize(("line", "met"), [
+    ("Now it’s done.", False),
+    ("Please comment done.", True),
+    ("Don't comment done.", False),
+    ("Do not comment done.", False),
+    ("Comment not done.", False),
+    ("The comment was done.", False),
+    ("Comment later. Now it’s done.", False),
+    ("Write done below.", False),
+    ("Comment something else.", False),
+])
+def test_closing_action_and_object(line: str, met: bool) -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Comment done")
+    words = _words([(text, i, i + .5) for i, text in enumerate(line.split())])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert section["checks"]["brief.ask"]["met"] is met
+    if met:
+        assert not findings
+    else:
+        warning, = findings
+        assert warning.severity == "warn"
+        assert line.split(".")[0] in warning.message
+
+
+def test_intentional_no_ask_does_not_count_toward_the_score() -> None:
+    brief = Brief(revision=1, approved_at=None, ask="No ask", length_s=10)
+    findings, section = check_brief(brief, [], duration_s=10, info=None)
+    assert not findings
+    assert section["checks"]["brief.ask"]["ran"] is False
+    assert section["total"] == section["met"] == 1
+
+
 def test_ask_in_tail_window_met_and_too_early_missed() -> None:
     brief = Brief(revision=1, approved_at=None, ask="Download the checklist below")
     # duration=60 -> window_start = max(0, min(45, 45)) = 45.0

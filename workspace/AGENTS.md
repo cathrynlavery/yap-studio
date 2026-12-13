@@ -281,6 +281,9 @@ app's question tool if it has one, otherwise in chat, and skip any the creator a
 If they would rather talk, they can record a voice memo: run
 `yap-studio brief set DIR --from-audio MEMO`, read the transcript it prints, and fill the fields
 from it in their words. Never invent a point, hook or ask.
+For a deliberate natural ending, record `--ask "No ask"`. Otherwise write the
+request as the creator would say it. Check a flagged closing line in context before
+changing it. A paraphrase may already make the request.
 
 Save the answers with `yap-studio brief set DIR --point TEXT --audience TEXT --hook TEXT
 --ask TEXT --platform NAME --length 45` (the target length in seconds), adding
