@@ -126,6 +126,7 @@ def _synthetic_manifest(
 
 def test_phrase_correction_requires_the_right_occurrence_and_applied_note(tmp_path: Path) -> None:
     from dataclasses import replace
+    from types import SimpleNamespace
 
     from yap_studio.feedback.changes import _candidate_notes, _changes_between, _link_changes
 
@@ -133,7 +134,7 @@ def test_phrase_correction_requires_the_right_occurrence_and_applied_note(tmp_pa
     second = _synthetic_manifest(tmp_path, "v2")
     old = [{"text": "Sun", "source_ids": ["a"], "start_s": 1, "end_s": 1.4},
            {"text": "Day.", "source_ids": ["b"], "start_s": 1.4, "end_s": 2}]
-    new = [{"text": "Sunday.", "source_ids": ["a", "b"], "start_s": 1, "end_s": 2}]
+    new = [{"text": "Sunday.", "source_ids": ["a", "b"], "start_s": 0.5, "end_s": 1.5}]
     later = {"text": "Sun", "source_ids": ["c"], "start_s": 4, "end_s": 5}
 
     def layout(version, words):
@@ -151,18 +152,23 @@ def test_phrase_correction_requires_the_right_occurrence_and_applied_note(tmp_pa
     assert len(changes) == 1 and changes[0]["text"] == "Sun Day → Sunday"
     assert changes[0]["words"] == [["a", None], ["b", None]]
     assert second.changes == cached
-    request = {"type": "spelling", "from": "Sun Day", "to": "Sunday"}
+    request = {"type": "spelling", "from": "Sun Day.", "to": "Sunday."}
     item = {"comment": {"version": "v1", "id": "c1", "kind": "fix", "target": "caption"},
             "request": request, "disposition": "applied",
-            "operations": [{"op": "word_fix", "from": "Sun Day", "to": "Sunday"}],
+            "operations": [{"op": "word_fix", "from": "Sun Day.", "to": "Sunday."}],
             "location": {"words": [{"id": "a"}], "start_s": 1.2, "end_s": 1.3}}
     batch = {"id": "b1", "resulting_version": "v2", "base_version": "v1", "items": [item]}
 
+    def cut_words(version):
+        start = 1 if version.id == "v1" else 0.5
+        return CutWords("output", {}, (CutWord("a", "s1", "Sun", start, start + 0.4),
+                                       CutWord("c", "s2", "Sun", 4, 5)))
+
     def linked():
-        notes = _candidate_notes(first, second, (first, second), [batch], None, None, None)
+        notes = _candidate_notes(first, second, (first, second), [batch], None, None, cut_words)
         return _link_changes(changes, notes)[0]
 
-    assert linked()["notes"][0]["id"] == "c1" and linked()["time_s"] == 1.25
+    assert linked()["notes"][0]["id"] == "c1" and linked()["time_s"] == 0.75
     batch["items"].append({**item, "comment": {**item["comment"], "id": "c2"}})
     assert not linked()["notes"]
     batch["items"].pop()
@@ -172,6 +178,23 @@ def test_phrase_correction_requires_the_right_occurrence_and_applied_note(tmp_pa
                        ("location", {**item["location"], "start_s": 4, "end_s": 5})]:
         batch["items"] = [{**item, key: value}]
         assert not linked()["notes"]
+    single = {"type": "caption_fix", "word": "a", "from": "Sun.", "to": "Son."}
+    layout(second, [{**old[0], "text": "Son.", "start_s": 0.5}, old[1], later])
+    changes = diff_versions(first, second)
+    saved = SimpleNamespace(id="c1", text="Fix this", start_s=1, request=single)
+    store = SimpleNamespace(comments=lambda _: [saved])
+    notes = _candidate_notes(first, second, (first, second), [], None, store, cut_words)
+    assert _link_changes(changes, notes)[0]["notes"] == [
+        {"version": "v1", "id": "c1", "text": "Fix this"},
+    ]
+    direct = {"comment": {**item["comment"], "start_s": 1.0}, "request": single,
+              "disposition": "open"}
+    batch["items"] = [direct]
+    assert linked()["notes"][0]["id"] == "c1" and linked()["time_s"] == 0.5
+    batch["items"] = [{**direct, "request": {**single, "word": "c"}}]
+    assert not linked()["notes"]
+    batch["items"] = [{**direct, "comment": {**direct["comment"], "start_s": 4}}]
+    assert not linked()["notes"]
     layout(second, [*old, later])
     assert diff_versions(first, second)[0]["kind"] == "captions"
     layout(first, [*old, *old])
