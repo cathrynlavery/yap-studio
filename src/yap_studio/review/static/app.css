@@ -516,6 +516,15 @@ dialog p { color: var(--ink-2); }
 }
 
 @media (max-width: 480px) {
+  .topbar-inner { min-height: 44px; }
+  .shell { padding: 10px 12px 24px; }
+  .header { padding-bottom: 10px; }
+  .brief-panel { margin-bottom: 10px; }
+  .brief-point { white-space: normal; overflow-wrap: anywhere; }
+  .workspace { gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  .header-actions { flex-direction: row; align-items: center; }
+  .playback-controls { margin: 10px 0 0; }
+  .version-bar { margin-top: 16px; }
   .brief-panel > summary { padding: 8px 12px; }
   .brief-rows { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 8px 12px 10px; }
   .brief-rows dt:not(:first-child) { margin-top: 6px; }
@@ -542,7 +551,7 @@ dialog p { color: var(--ink-2); }
   .version-buttons { flex-basis: 100%; }
   .compare-controls button { flex: 1 1 100%; }
   .player-panel { padding: 10px; }
-  .video-wrap video { width: 100%; height: auto; max-height: 80svh; }
+  .video-wrap video { width: auto; height: auto; max-height: 80svh; }
   .cover-frame { width: 100%; height: auto; max-height: none; padding: 8px; border-radius: 28px; }
   #cover-image { border-radius: 20px; }
   .previous-head { align-items: flex-start; flex-direction: column; }

@@ -79,6 +79,22 @@ test('briefVersionLine handles pre-brief, older revision, and current revision',
   assert.equal(briefVersionLine({revision: 2, made_under: 2}), null);
 });
 
+test('phone brief starts closed and stays open after a manual expansion', (t) => {
+  globalThis.document = {createElement: (tag) => new Node(tag)};
+  globalThis.matchMedia = () => ({matches: true});
+  t.after(() => { delete globalThis.matchMedia; });
+  const panel = new Node('details');
+  const brief = {...sampleBrief, checks: {met: 1, total: 2, missing: ['ask']}};
+  renderBrief(panel, brief, 'phone', null);
+  assert.equal(panel.open, false);
+  const summary = find('span', find('summary', panel)[0]);
+  assert.equal(summary[1].textContent, brief.point);
+  assert.match(summary.at(-1).textContent, /Missing: ask/);
+  panel.open = true;
+  renderBrief(panel, brief, 'phone', null);
+  assert.equal(panel.open, true);
+});
+
 test('renderBrief renders must-say list, approval tag, fold behavior, and null hide', () => {
   globalThis.document = {createElement: (tag) => new Node(tag)};
   const panel = new Node('details');

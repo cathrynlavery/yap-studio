@@ -114,7 +114,7 @@ export function renderBrief(panel, brief, seriesId, storage = defaultStorage()) 
     } catch {
       seen = false;
     }
-    panel.open = !seen;
+    panel.open = !seen && !globalThis.matchMedia?.('(max-width: 480px)').matches;
     panel.dataset.briefRevision = revision;
   }
 }
