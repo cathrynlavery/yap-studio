@@ -222,6 +222,9 @@ Under the version picker, each saved version shows a What changed list in plain 
 building a chain from version 1 onward. Each change links to the note that asked for it
 (tapping a note opens it beside the current version) or says "no note". Run
 `yap-studio versions changes DIR` to print the same list in the terminal.
+Caption corrections show the old and new wording. Tap the time to jump to the phrase
+in the selected version. A correction links to a note only when the saved words,
+the applied request and the moment agree.
 
 To go back to an earlier version, press Roll back under the version picker or run
 `yap-studio versions rollback DIR vK`. It restores that version's cut, graphics, style,

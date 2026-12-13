@@ -135,7 +135,9 @@ def _versions(args: argparse.Namespace) -> int:
                 else:
                     print(f"{result['to']} (from {result['from']}): {len(items)} {noun}")
                 for item in items:
-                    print(f"- {item['text']}")
+                    when = (f" at {item['time_s']:.2f}s" if item["kind"] == "spelling"
+                            and isinstance(item.get("time_s"), (float, int)) else "")
+                    print(f"- {item['text']}{when}")
                     if item["notes"]:
                         for note in item["notes"]:
                             ref = (
