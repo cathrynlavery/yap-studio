@@ -436,6 +436,38 @@ test('merged caption chips are disabled with a visible reason and keyboard focus
   }
 });
 
+test('a phrase cannot override a single-word fix', async () => {
+  const captions = structuredClone(captionTargets);
+  captions.phrases[0].words[1].one_off = true;
+  const {element, at, click, requests} = await pinPage({captions});
+  await at(1.1);
+  await click('fix-caption');
+  for (const chip of element('caption-words').querySelectorAll('button')) await chip.emit('click');
+  element('caption-to').value = 'BlogWell';
+  await click('caption-save');
+  assert.match(element('caption-error').textContent, /Undo the single-word fix/);
+  assert.equal(requests.some(({options}) => options.method === 'POST'), false);
+});
+
+test('two caption chips save one spelling note without extra text', async () => {
+  const {element, at, click, requests} = await pinPage({captions: captionTargets});
+  await at(1.1);
+  await click('fix-caption');
+  const chips = element('caption-words').querySelectorAll('button');
+  await chips[0].emit('click');
+  await chips[1].emit('click');
+  assert.equal(element('caption-to').value, 'blogging well');
+  assert.equal(element('caption-every-label').hidden, true);
+  element('caption-to').value = 'BlogWell';
+  await click('caption-save');
+  const posts = requests.filter(({options}) => options.method === 'POST');
+  assert.equal(posts.length, 1);
+  const note = JSON.parse(posts[0].options.body);
+  assert.deepEqual(note.request, {type: 'spelling', from: 'blogging well', to: 'BlogWell'});
+  assert.equal(note.start_frame, 33);
+  assert.equal(note.text, 'Spelling: blogging well -> BlogWell');
+});
+
 test('a paused caption tap opens chips, saves a word id, and keeps outside pin taps', async () => {
   const {element, at, requests, document} = await pinPage({captions: captionTargets});
   await at(1.1);
@@ -768,6 +800,25 @@ test('variable rate compose sends the full displayed time', async () => {
   await click('compose-submit');
   assert.deepEqual(JSON.parse(requests.find(({options}) => options.method === 'POST').options.body).pin,
     {x: 0.5, y: 0.5, time_s: 1.23456789});
+});
+
+test('editing a spelling note updates automatic text and keeps a custom explanation', async () => {
+  for (const custom of ['', 'Keep the name capitalized']) {
+    const {page, element, state, evaluate, requests} = await pinPage();
+    const comment = {id: 'c1', kind: 'fix', target: 'caption', start_frame: 30, start_s: 1,
+      end_frame: null, end_s: null,
+      request: {type: 'spelling', from: 'blogging well', to: 'BlogWell'},
+      text: 'Spelling: blogging well -> BlogWell'};
+    state.comments.push(comment);
+    await page.loadReview();
+    page.openEdit(comment, element('comment-list').children[0]);
+    evaluate('editState.spelling.right.value = "BloggingWell"');
+    if (custom) evaluate(`editState.textarea.value = ${JSON.stringify(custom)}`);
+    await page.saveEdit();
+    const patch = JSON.parse(requests.find(({options}) => options.method === 'PATCH').options.body);
+    assert.equal(patch.request.to, 'BloggingWell');
+    assert.equal(patch.text, custom || 'Spelling: blogging well -> BloggingWell');
+  }
 });
 
 test('editing refuses a changed span that strands an untouched pin before sending', async () => {

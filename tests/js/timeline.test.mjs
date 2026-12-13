@@ -13,7 +13,7 @@ import {
   replyEvidence, replyHeading, replyMomentText, keepCheckText, changeText,
   doneText, draftNotesText, roundStatusText, sendStateLabel, reviewPollInterval,
   questionsForComment, questionAnswerBody,
-  spellingAvailable, spellingRequest, spellingText,
+  captionRange, spellingAvailable, spellingRequest, spellingText,
   requestText, editedRequest, removedKindName, visibleRemovedRanges, rangeRequested,
   findingKindLabel, findingSourceLabel, findingEvidenceText, findingNoteBody, findingAdded,
   showsNoNote,
@@ -1440,6 +1440,17 @@ for (const cfr of [true, false]) {
     assert.equal(section.hidden, true);
   });
 }
+
+test('caption phrase selection works in either order and never crosses a merged word', () => {
+  const words = [{}, {}, {}];
+  const [a, b, c] = words;
+  assert.deepEqual(captionRange(words, [], a), [a]);
+  assert.deepEqual(captionRange(words, [a], c), words);
+  assert.deepEqual(captionRange(words, [c], a), words);
+  assert.deepEqual(captionRange(words, [a, b], c), [c]);
+  b.editable = false;
+  assert.deepEqual(captionRange(words, [c], a), [a]);
+});
 
 test('spelling requests need Fix and Caption, trim words and omit empty fields', () => {
   assert.equal(spellingAvailable('fix', 'caption'), true);

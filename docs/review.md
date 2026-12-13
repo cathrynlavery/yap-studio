@@ -507,6 +507,9 @@ Change the kind or target from the comment row. Click a comment to go to its fra
 stops on the last frame. Edit or delete comments in the list.
 
 Pause and tap a caption or choose Fix caption, then choose a word, type the right text and Save.
+For a phrase, tap its first and last words. Save creates a spelling note. Send notes applies
+the correction wherever the phrase appears in this project. You can also fill in Shown as
+and Should be in a Caption comment and save it without typing a separate explanation.
 Use Every time for a repeated heard word, Undo caption fix to remove a draft change, and Copy notes or Send notes to pass it on.
 
 Tap the playing picture to pause it. Tap elsewhere on the paused picture to drop a pin there and open

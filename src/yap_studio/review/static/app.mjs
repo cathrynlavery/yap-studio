@@ -17,7 +17,7 @@ import {
   doneText, draftNotesText, roundStatusText, sendStateLabel, reviewPollInterval, projectTitle, homeUrl, phoneLinkLabel, sendNextText, storyCutStep,
   awaitingAnswer, noteOpen, noteSendable, askAnswerText,
   questionsForComment, questionAnswerBody,
-  spellingAvailable, spellingRequest, requestText, editedRequest,
+  captionRange, spellingAvailable, spellingRequest, requestText, editedRequest,
   wordsInRange, cutWordsText, cutState, cutBody, rangeLengthText,
   removedKindName, visibleRemovedRanges, rangeRequested,
   versionBadges, reportStatusLabel, offlineState, approvalConfirmation,
@@ -837,7 +837,7 @@ function closeCaptionFix(focus = true) {
 function openCaptionFix(phrase = currentCaption()) {
   if (!phrase || replyNavigationBlocked() || activeWrites || cutBusy
     || editState || !el.compose.hidden || !currentCaption()) return;
-  captionEdit = {word: null, version: selectedVersion};
+  captionEdit = {words: [], version: selectedVersion};
   el.captionFix.hidden = false;
   el.captionTo.value = '';
   el.captionTo.disabled = true;
@@ -850,18 +850,18 @@ function openCaptionFix(phrase = currentCaption()) {
   for (const word of phrase.words) {
     const chip = makeButton(word.text, '', () => {
       if (composeBusy || word.editable === false) return;
-      captionEdit.word = word;
-      for (const button of el.captionWords.querySelectorAll('button')) {
-        button.setAttribute('aria-pressed', 'false');
+      const words = captionRange(phrase.words, captionEdit.words, word);
+      captionEdit.words = words;
+      for (const [i, button] of el.captionWords.querySelectorAll('button').entries()) {
+        button.setAttribute('aria-pressed', String(words.includes(phrase.words[i])));
       }
-      chip.setAttribute('aria-pressed', 'true');
       el.captionTo.disabled = false;
-      el.captionTo.value = word.text;
+      el.captionTo.value = words.map((item) => item.text).join(' ');
       el.captionEvery.checked = false;
-      el.captionEveryLabel.hidden = word.repeats < 2;
+      el.captionEveryLabel.hidden = words.length > 1 || word.repeats < 2;
       el.captionSave.disabled = false;
       el.captionTo.focus();
-      el.captionTo.setSelectionRange(0, word.text.length);
+      el.captionTo.setSelectionRange(0, el.captionTo.value.length);
     });
     chip.setAttribute('aria-pressed', 'false');
     chip.disabled = word.editable === false;
@@ -878,8 +878,9 @@ function openCaptionFix(phrase = currentCaption()) {
 }
 
 async function saveCaptionFix() {
-  if (!captionEdit?.word || replyNavigationBlocked() || activeWrites || cutBusy) return;
-  const {word, version} = captionEdit;
+  if (!captionEdit?.words.length || replyNavigationBlocked() || activeWrites || cutBusy) return;
+  const {words, version} = captionEdit;
+  const word = words[0];
   const to = el.captionTo.value.trim();
   if (!to || [...to].length > 80 || /[\r\n\v\f\u0085\u2028\u2029]/u.test(to)) {
     el.captionError.textContent = 'Use 1 to 80 characters with no newlines.';
@@ -892,9 +893,28 @@ async function saveCaptionFix() {
   el.captionEvery.disabled = true;
   el.captionError.textContent = '';
   try {
-    await api(versionUrl('api/caption-fixes', version), {method: 'POST',
-      body: {word: word.id, start: word.start, to,
-        every_time: word.repeats > 1 && el.captionEvery.checked}});
+    if (words.length > 1) {
+      if (words.some((item) => item.one_off)) {
+        throw new Error('Undo the single-word fix before correcting this phrase.');
+      }
+      const from = words.map((item) => item.heard).join(' ').replace(/^[.,!?;:]+|[.,!?;:]+$/gu, '');
+      const request = spellingRequest('fix', 'caption', from, to);
+      const end = words.at(-1).end;
+      const at = displayedTime >= word.start && displayedTime < end
+        ? displayedTime : (word.start + end) / 2;
+      const position = fps ? {start_frame: Math.min(lastFrame(), frameAt(at, fps))} : {start_s: at};
+      const created = await postNote({kind: 'fix', target: 'caption', request,
+        text: requestText(request), ...position});
+      if (created === null) {
+        composeBusy = false;
+        closeCaptionFix();
+        return;
+      }
+    } else {
+      await api(versionUrl('api/caption-fixes', version), {method: 'POST',
+        body: {word: word.id, start: word.start, to,
+          every_time: word.repeats > 1 && el.captionEvery.checked}});
+    }
     await loadReview(version);
     composeBusy = false;
     closeCaptionFix();
@@ -2831,6 +2851,10 @@ async function saveEdit() {
   try {
     const fields = {text: textarea.value, request: editedRequest(comment,
       spelling.wrong.value, spelling.right.value)};
+    if (comment.request?.type === 'spelling' && fields.text === requestText(comment.request)) {
+      if (!fields.request) throw new Error('Write a comment or keep the spelling correction.');
+      fields.text = requestText(fields.request);
+    }
     if (review.cover) {
       Object.assign(fields, fps ? {start_frame: 0, end_frame: null} : {start_s: 0, end_s: null});
       if (state.pinTouched) fields.pin = pinBody(state.pin, fps, 0, 0);
@@ -3401,7 +3425,8 @@ function renderComments() {
       spot.textContent = pinText(comment.pin);
       row.insertBefore(spot, content);
     }
-    if (comment.request && comment.request.type !== 'caption_fix') {
+    if (comment.request && comment.request.type !== 'caption_fix'
+        && comment.text !== requestText(comment.request)) {
       const spelling = document.createElement('p');
       spelling.className = `request-text ${comment.request.type}-text`;
       spelling.textContent = requestText(comment.request);
@@ -3713,10 +3738,13 @@ function updateComposeSpelling() {
     input.disabled = !available;
     input.required = required;
   }
+  updateComposeSubmit();
 }
 
 function updateComposeSubmit() {
-  el.composeSubmit.disabled = notesLocked() || composeBusy || !el.composeText.value.trim();
+  const spelling = spellingAvailable(composeKind, composeTarget)
+    && el.spellingFrom.value.trim() && el.spellingTo.value.trim();
+  el.composeSubmit.disabled = notesLocked() || composeBusy || (!el.composeText.value.trim() && !spelling);
   renderRangePanel();
 }
 
@@ -3913,13 +3941,17 @@ async function setupOffline() {
 }
 
 async function submitCompose() {
-  if (notesLocked() || composeBusy || !el.composeText.value.trim() || !review) return;
+  if (notesLocked() || composeBusy || !review) return;
   const fields = {kind: composeKind, target: composeTarget,
     text: (coverMixer?.prefix() ?? '') + el.composeText.value};
   try {
     const request = spellingRequest(composeKind, composeTarget,
       el.spellingFrom.value, el.spellingTo.value);
     if (request !== null) fields.request = request;
+    if (!el.composeText.value.trim()) {
+      if (!request) return;
+      fields.text = requestText(request);
+    }
   } catch (error) {
     el.composeError.textContent = errorMessage(error);
     return;

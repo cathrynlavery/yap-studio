@@ -71,6 +71,15 @@ export function spellingAvailable(kind, target) {
   return kind === 'fix' && target === 'caption';
 }
 
+/** A second tap extends a single word. A third starts a new selection. */
+export function captionRange(words, selected, word) {
+  if (selected.length !== 1) return [word];
+  const first = words.indexOf(selected[0]);
+  const last = words.indexOf(word);
+  const range = words.slice(Math.min(first, last), Math.max(first, last) + 1);
+  return range.every((item) => item.editable !== false) ? range : [word];
+}
+
 /** Build a trimmed request, or null when both spelling fields are empty. */
 export function spellingRequest(kind, target, wrong, right) {
   if (!spellingAvailable(kind, target)) return null;
