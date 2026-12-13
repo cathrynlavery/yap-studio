@@ -164,11 +164,11 @@ def _render_media(
     subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True)
 
 
-def _manual_final(root: Path, *, text: str = "A caption") -> Path:
+def _manual_final(root: Path, *, text: str = "A caption", frames: int = 120) -> Path:
     name = json.loads((root / "project.json").read_text())["name"]
     final = root / "final" / f"{name}.mp4"
     final.parent.mkdir(exist_ok=True)
-    _render_media(final, 120, label=text)
+    _render_media(final, frames, label=text)
     _json(root / "captions/phrases.json", {"phrases": [
         {"ids": ["t1:0"], "start": 0.2, "end": 1.1, "text": text},
     ]})
@@ -400,6 +400,76 @@ def test_explicit_media_report_subject_is_cut(project: Path) -> None:
     shutil.copyfile(project / "cut" / "cut.mp4", explicit)
     manifest = save_version(project, media=explicit)
     assert version_report(manifest)["subject"] == "cut"
+
+
+@pytest.mark.parametrize("shape", ["vertical", "horizontal"])
+def test_final_evidence_is_frozen_and_reruns_require_same_checks(project: Path, shape) -> None:
+    from yap_studio.feedback.release import approval_record, approve
+    from yap_studio.stages.run import _version
+
+    config = project / "project.json"
+    _json(config, {**json.loads(config.read_bytes()), "shape": shape})
+    final = _manual_final(project, frames=60)
+    _json(project / "cut/verify.json", {"status": "pass"})
+    path = project / "final/receipt.json"
+    receipt = json.loads(path.read_bytes())
+    check = {"status": "warn", "findings": [{"severity": "warn", "message": "Low caption"}]}
+    if shape == "horizontal":
+        check["youtube_chapters"] = "0:00 Opening"
+    receipt["verify"] = check
+    _json(path, receipt)
+    version = save_version(project, media=final)
+    report = version_report(version)
+    assert report["subject"] == "final" and report["verify"] == check
+    assert report["media_sha256"] == sha256_file(final)
+    assert report["cut"] == {"status": "pass"}
+    if shape == "horizontal":
+        assert report["qa"]["youtube_chapters"] == check["youtube_chapters"]
+    approval = approve(project, "v1")
+    assert approval["report_status"] == "warn"
+    state = {"final": version.media["source"]}
+    assert _version(project, state) == (True, "v1")
+    check["findings"][0]["message"] = "Different warning"
+    _json(path, receipt)
+    with pytest.raises(VersionError, match="checks differ"):
+        _version(project, state)
+    final.write_bytes(b"replacement")
+    assert version_report(load_version(project, "v1")) == report
+    assert approval_record(project) == approval
+    (version.path / "media.verify.json").write_text("{}")
+    with pytest.raises(InputError, match="snapshot changed"):
+        approve(project, "v1")
+
+
+@pytest.mark.parametrize("case", ["missing", "output", "input", "failed", "legacy"])
+def test_passing_cut_cannot_clear_final(project: Path, case) -> None:
+    from yap_studio.feedback.release import approve
+
+    final = _manual_final(project, frames=60)
+    _json(project / "cut/verify.json", {"status": "pass"})
+    path = project / "final/receipt.json"
+    receipt = json.loads(path.read_bytes())
+    receipt["verify"] = {"status": "pass"}
+    if case == "missing":
+        path.unlink()
+    elif case == "output":
+        receipt["outputs"][0]["sha256"] = "0" * 64
+    elif case == "input":
+        receipt["verify"]["receipt"] = {"inputs": [{"sha256": "0" * 64}]}
+    elif case == "failed":
+        receipt["verify"]["status"] = "fail"
+    if case != "missing":
+        _json(path, receipt)
+    version = save_version(project, media=final)
+    if case == "legacy":
+        data = version.to_dict()
+        del data["snapshots"]["final_verify"]
+        _json(version.path / "manifest.json", data)
+    report = version_report(load_version(project, "v1"))
+    assert report["status"] == ("fail" if case == "failed" else None)
+    assert report["subject"] == ("final" if case == "failed" else "cut")
+    with pytest.raises(VersionError, match="failed its checks|no checks for the final"):
+        approve(project, "v1")
 
 
 def test_refuse_unchanged_and_stale_cut(project: Path) -> None:

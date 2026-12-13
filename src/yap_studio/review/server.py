@@ -189,6 +189,33 @@ def decision_status(decision: dict | None) -> dict | None:
     return {"state": "open", "label": "Not reviewed"}
 
 
+def _check_groups(report: dict) -> list[dict]:
+    """Send one jump per problem. The download keeps every occurrence."""
+    from yap_studio.report import _CHECK_LABELS
+
+    labels = {"platform.safe_area": "App controls may cover text or pictures",
+              "captions.words": "Captions may differ from speech"}
+    groups = {}
+    findings = report["verify"].get("findings")
+    if not isinstance(findings, list):
+        return []
+    for item in findings:
+        if not isinstance(item, dict) or item.get("severity") not in ("warn", "fail"):
+            continue
+        check = str(item.get("check") or item.get("message") or "Check")
+        severity = item["severity"]
+        group = groups.setdefault((severity, check), {
+            "label": labels.get(check, _CHECK_LABELS.get(check, check)), "severity": severity,
+            "count": 0, "time_s": None,
+        })
+        group["count"] += 1
+        time = item.get("time_s")
+        first = group["time_s"]
+        if type(time) in (float, int) and 0 <= time and (first is None or time < first):
+            group["time_s"] = time
+    return list(groups.values())
+
+
 def _series_status(series: ReviewSeries, store: ReviewStore) -> dict[str, str]:
     """Name a project review's newest-version status for the list page."""
     newest = series.versions[-1]
@@ -623,6 +650,10 @@ class ReviewServer:
                              "final": bool(manifest and
                                            manifest.media["source"].startswith("final/")),
                              "report_status": report["status"] if report else None}
+                    if value["final"]:
+                        value["report_subject"] = report["subject"] if report else None
+                        if value["report_subject"] == "final":
+                            value["check_groups"] = _check_groups(report)
                     value["youtube_chapters"] = (((report or {}).get("qa") or {}).get(
                         "youtube_chapters") if value["final"] else None)
                     raw_changes = (

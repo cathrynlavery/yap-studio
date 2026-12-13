@@ -923,6 +923,9 @@ def approve(
         if report is None:
             raise VersionError("This version has no check report; run the checks before approving.",
                                suggested_action=action)
+        if manifest.media["source"].startswith("final/") and report["subject"] != "final":
+            raise VersionError("This version has no checks for the final video.",
+                               suggested_action="Verify the final and save a new version.")
         if any(status is None for status in report["statuses"].values()):
             raise VersionError("This version's check report has no valid status; "
                                "run the checks before approving.", suggested_action=action)
@@ -931,7 +934,8 @@ def approve(
                           if status == "fail")
             findings = source.get("findings", [])
             details = "; ".join(str(item["message"]) for item in findings
-                                if isinstance(item, dict) and item.get("message")) if (
+                                if isinstance(item, dict) and item.get("message")
+                                and item.get("severity", "fail") == "fail") if (
                 isinstance(findings, list)
             ) else ""
             raise VersionError(f"This version failed its checks: {details or manifest.id}.",

@@ -75,6 +75,8 @@ const el = {
   versionChanges: $('version-changes'), versionChain: $('version-chain'),
   versionActions: $('version-actions'), rollback: $('rollback-version'), approve: $('approve-version'),
   makeFinal: $('make-final'), approveHint: $('approve-hint'),
+  checks: $('version-checks'), checksTitle: $('version-checks-title'),
+  checksList: $('version-checks-list'),
   youtubeChapters: $('youtube-chapters'), youtubeChapterText: $('youtube-chapter-text'),
   youtubeChapterCopy: $('youtube-chapter-copy'),
   downloadVideo: $('download-video'), downloadReport: $('download-report'), offline: $('offline-banner'),
@@ -1134,9 +1136,34 @@ function seriesVersion(number) {
   return review?.series?.versions.find((item) => item.number === number);
 }
 
+function renderChecks(version) {
+  if (!el.checks) return;
+  const groups = version?.check_groups ?? [];
+  el.checks.hidden = !groups.length;
+  el.checksList.replaceChildren();
+  if (!groups.length) return;
+  const totals = [];
+  for (const [severity, name] of [['fail', 'failure'], ['warn', 'warning']]) {
+    const n = groups.reduce((sum, g) => sum + (g.severity === severity ? g.count : 0), 0);
+    if (n) totals.push(`${n} ${name}${n === 1 ? '' : 's'}`);
+  }
+  el.checksTitle.textContent = `Final video · ${totals.join(', ')}`;
+  for (const group of groups) {
+    const label = `${group.severity === 'fail' ? 'Failed · ' : ''}${group.label} × ${group.count}`;
+    const time = group.time_s;
+    const row = document.createElement('div');
+    row.textContent = label;
+    if (Number.isFinite(time)) {
+      row.append(' ', makeButton(`First at ${secondsText(time)}`, '', () => seekTime(time)));
+    }
+    el.checksList.append(row);
+  }
+}
+
 function renderVersions() {
   updateFindingControls();
   const series = review.series;
+  renderChecks(seriesVersion(selectedVersion));
   const chapterText = series?.versions.find((item) => item.number === selectedVersion)?.youtube_chapters;
   if (el.youtubeChapters) {
     el.youtubeChapters.hidden = !chapterText;
@@ -1150,7 +1177,8 @@ function renderVersions() {
   }
   el.versionButtons.replaceChildren();
   for (const item of series.versions) {
-    const button = makeButton(`Version ${item.number} · ${reportStatusLabel(item.report_status)}`,
+    const label = item.report_subject === 'cut' ? 'Cut checks only' : reportStatusLabel(item.report_status);
+    const button = makeButton(`Version ${item.number} · ${label}`,
       '', () => selectVersion(item.number));
     button.setAttribute('aria-pressed', String(item.number === selectedVersion));
     button.disabled = offline || switchingVersion || composeBusy || roundBusy || answerBusy || releaseBusy
@@ -1180,7 +1208,13 @@ function renderVersions() {
     || answerBusy || tasteSaving.size > 0 || voiceFixSaving.size > 0
     || Boolean(editState?.busy) || Boolean(review.media_changed);
   el.rollback.disabled = blocked;
-  el.approve.disabled = blocked;
+  const selected = seriesVersion(selectedVersion);
+  const unchecked = selected?.final && 'report_subject' in selected && !selected.report_status;
+  el.approve.disabled = blocked || unchecked || selected?.report_status === 'fail';
+  if (!approved && el.approveHint && (unchecked || selected?.report_status === 'fail')) {
+    el.approveHint.textContent = unchecked ? 'This final has no matching checks.'
+      : 'Fix the failed checks before approving this version.';
+  }
   if (el.makeFinal && blocked) el.makeFinal.disabled = true;
   for (const [link, path] of [[el.downloadVideo, 'api/download'],
     [el.downloadReport, 'api/download/report']]) {

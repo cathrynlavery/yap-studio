@@ -967,6 +967,16 @@ def test_server_text_exports_use_each_saved_versions_layer_windows(
     assert f"[Fix: {expected[1]}] Version 1 at 36" in previous
 
 
+def test_final_checks_group_by_severity_and_jump_to_first_example() -> None:
+    groups = server_module._check_groups({"verify": {"findings": [
+        {"check": "captions.words", "severity": level, "time_s": time}
+        for level, time in (("warn", 2.1), ("info", 0), ("warn", 0.5), ("fail", None))
+    ]}})
+    assert [(g["severity"], g["count"], g["time_s"]) for g in groups] == [
+        ("warn", 2, 0.5), ("fail", 1, None),
+    ]
+
+
 @pytest.fixture(params=["in_process", "live"])
 def release_server(feedback_project: Path, tmp_path: Path, monkeypatch, request):
     if request.param == "live":

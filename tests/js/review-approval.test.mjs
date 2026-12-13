@@ -51,17 +51,20 @@ test('successful approve stays visible without another server request', async ()
 for (const approvedOnLoad of [false, true]) {
   test(`approval controls agree on load and after click (approved on load: ${approvedOnLoad})`, async () => {
     const source = readFileSync(new URL('../../src/yap_studio/review/static/app.mjs', import.meta.url), 'utf8');
-    const render = source.slice(source.indexOf('function renderVersions('), source.indexOf('async function releaseVersion('));
+    const render = source.slice(source.indexOf('function renderChecks('), source.indexOf('async function releaseVersion('));
     const release = source.slice(source.indexOf('async function releaseVersion('), source.indexOf('async function requestFinal('));
     const node = () => ({hidden: true, pause() {}, scrollIntoView() {}, append() {},
       replaceChildren() {}, setAttribute() {}, removeAttribute(key) { delete this[key]; }});
     const nodes = Object.fromEntries(['versionBar', 'versionButtons', 'versionActions', 'rollback',
       'approve', 'makeFinal', 'approveHint', 'downloadVideo', 'downloadReport', 'compareToggle',
-      'compareVersion', 'approval', 'approvalTitle', 'approvalText', 'approvalHome', 'video']
+      'checks', 'checksTitle', 'checksList', 'compareVersion', 'approval', 'approvalTitle',
+      'approvalText', 'approvalHome', 'video']
       .map((name) => [name, node()]));
     const review = {series: {project: true, current_version: 4, newest: 4,
       approved: approvedOnLoad ? {version: 3} : null,
-      versions: [{number: 3, name: 'sample-v3.mp4'}, {number: 4, name: 'sample-v4.mp4'}]},
+      versions: [{number: 3, name: 'sample-v3.mp4', final: true, report_subject: 'final',
+        report_status: 'warn', check_groups: [{severity: 'warn', label: 'Caption', count: 2}]},
+        {number: 4, name: 'sample-v4.mp4'}]},
     home: {url: 'http://localhost:1234/'}};
     const calls = [];
     const run = new Function('el', 'review', 'api', 'model', 'node', `
@@ -103,7 +106,9 @@ for (const approvedOnLoad of [false, true]) {
       await page.approve();
     }
     assertApproved(3);
+    assert.equal(nodes.checksTitle.textContent, 'Final video · 2 warnings');
     page.select(4);
+    assert.equal(nodes.checks.hidden, true);
     assert.equal(nodes.approve.hidden, false);
     assert.equal(nodes.approve.disabled, false);
     assert.equal(nodes.downloadVideo.hidden, true);
