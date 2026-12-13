@@ -156,12 +156,21 @@ def check_caption_words(
     """Name missing words and sustained timing offsets against independent speech."""
     all_words = sorted((word for phrase in words.values() for word in phrase),
                        key=lambda word: word.start_s)
-    captions = [(token, word) for word in all_words for token in _caption_tokens(word)
-                if token is not None]
     speech = _tokens([CaptionWord(word.text, word.start, word.end)
                       for word in sorted(heard.words, key=lambda word: word.start)])
     skipped = _masked_speech(all_words, speech)
     speech = [item for index, item in enumerate(speech) if index not in skipped]
+    captions = []
+    for word in all_words:
+        tokens = _caption_tokens(word)
+        if word.spoken_phrase and None not in tokens:
+            # Expand only the approved spelling, never the surrounding mismatch.
+            local = [text for text, item in speech
+                     if word.start_s <= (item.start_s + item.end_s) / 2 < word.end_s]
+            original = CaptionWord(word.spoken_phrase, word.start_s, word.end_s)
+            if local and local == _caption_tokens(original):
+                tokens = local
+        captions.extend((token, word) for token in tokens if token is not None)
     captioned = [token for token, _ in captions]
     heard_tokens = [token for token, _ in speech]
     matcher = difflib.SequenceMatcher(None, captioned, heard_tokens, autojunk=False)

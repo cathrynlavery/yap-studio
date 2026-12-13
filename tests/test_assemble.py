@@ -158,6 +158,18 @@ def project(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     return root
 
 
+def test_phrase_spelling_retains_source_words_without_audio_ducking(project: Path) -> None:
+    data = json.loads((project / "project.json").read_bytes())
+    data["word_fixes"] = {"First words": "Firstwords"}
+    write_json(project / "project.json", data)
+    captions(project)
+    context = ProjectContext(project)
+    assert context.render_style().data["music"]["duck_mode"] == "level"
+    snapshot = stage.assembly_snapshot(context)
+    key = "cut/cut-words.json"
+    assert snapshot.inputs[key] == snapshot.words_input == receipt.sha256_file(project / key)
+
+
 @pytest.mark.parametrize("project", [{"audio_stream": 1}], indirect=True)
 def test_selected_audio_has_owned_portable_verification_reference(project: Path) -> None:
     """Ranges verification must hear the dialogue chosen by the cut stage."""

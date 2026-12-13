@@ -25,7 +25,7 @@ import numpy as np
 from yap_studio import elevenlabs, ffmpeg, letters, paths, receipt
 from yap_studio import sfx as sound_effects
 from yap_studio.canvas import canvas, require_supported
-from yap_studio.captions import phrase_keys
+from yap_studio.captions import _stripped, phrase_keys
 from yap_studio.checks.brief_checks import brief_report
 from yap_studio.checks.caption_contrast import (
     CONTRAST_SCHEMA,
@@ -594,10 +594,12 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                                         if item.rule in unsafe and item.severity == "violation"))
     projection_context = copy.copy(context)
     projection_context._timeline = replace(timeline, findings=())
+    fixes = context.taste_application().caption_fixes
     inputs = {"project:name": projection_sha256(context.project.name),
               "project:audio": projection_sha256(context.project.audio),
               "project:verification": projection_sha256({
                   "asr": context.project.asr,
+                  **({"caption_spellings": fixes} if fixes else {}),
                   **({"platform": context.project.platform}
                      if context.project.platform != "none" else {}),
               }),
@@ -706,7 +708,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                 inputs[f"sfx:request:audio:{sound['name']}"] = sound["audio_sha256"]
     small = {"project.json": context.read("project.json"),
              "cut/spans.json": context.read("cut/spans.json")}
-    if style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data):
+    if (style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data)
+            or any(len(key.split()) > 1 for key in fixes)):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
     brief_files: dict[str, bytes] = {}
     for relative in _BRIEF_FILE_PATHS:
@@ -1104,6 +1107,23 @@ def _camera_transforms(snapshot: AssemblySnapshot) -> list[tuple[float, float, f
     return face_transforms(json.loads(snapshot.small_files["captions/camera3d.json"]))
 
 
+def _mark_spellings(layout: dict, words: tuple[CutWord, ...], fixes: dict[str, str]) -> None:
+    """Keep only the spoken form proven by this caption's saved source words."""
+    source = {word.id: word.text for word in words}
+    approved = {(tuple(map(_stripped, key.split())), _stripped(value))
+                for key, value in fixes.items() if len(key.split()) > 1}
+    for caption in layout["captions"]:
+        for word in caption.get("words", ()):
+            word.pop("spoken_phrase", None)
+            ids = word.get("source_ids")
+            if not isinstance(ids, list) or len(ids) < 2 or not all(
+                    isinstance(i, str) and i in source for i in ids):
+                continue
+            phrase = tuple(_stripped(source[i]) for i in ids)
+            if (phrase, _stripped(word["text"])) in approved:
+                word["spoken_phrase"] = " ".join(phrase)
+
+
 def _final_records(context: ProjectContext, snapshot: AssemblySnapshot, retained: Path,
                    timeline: ResolvedTimeline, final: Path) -> tuple[Path, Path]:
     """Bind retained caption/card geometry and mapped cut faces to the final bytes."""
@@ -1225,6 +1245,11 @@ def _final_records(context: ProjectContext, snapshot: AssemblySnapshot, retained
         layout_document["caption_phrases"] = json.loads(phrases_path.read_bytes())
     layout_document["layer_findings"] = list(snapshot.layer_findings)
     layout_document["layer_check_status"] = dict(snapshot.layer_check_status)
+    fixes = context.taste_application().caption_fixes
+    if fixes and snapshot.words_input is not None:
+        saved = snapshot.brief_files["cut/cut-words.json"]
+        words = cast(CutWords, parse_document("cut-words", json.loads(saved)))
+        _mark_spellings(layout_document, words.words, fixes)
     layout = write_layout_record(final, layout_document)
     cut = cut_faces(context.project_dir, retained / "cut/cut.mp4")
     cut_source = _source(retained / "cut/cut.mp4", [], [], owner="cut")
