@@ -318,8 +318,15 @@ if they ask for several. It copies the newest unused takes directly in `inbox/` 
 `python3 new_project.py --name DIR TOPIC`. Use the DIR it prints from then on. Never edit, move,
 rename, or delete an inbox original. Never reuse a prior project's folder.
 
-Read the take and transcript, then choose a clear story. Keep the creator's meaning and
-voice. Remove dead air and false starts when the join sounds natural. Keep a pause that
+Read every take's full transcript before locking the story. Compare the current opening
+with the strongest complete alternative, even if it comes near the end. Inspect both
+opening frames and watch the whole cut in each order. In the first five seconds, is
+the promise clear? Where does the rest of the cut deliver on it? Check any proof
+against the supplied footage and assets. Keep the approved hook, natural delivery and
+original meaning. Keep the current opening on a tie. In the version note name the
+winning take, source time and reason. Make this comparison without another creator prompt.
+
+Remove dead air and false starts when the join sounds natural. Keep a pause that
 carries intent. Do not invent words, facts, labels, numbers, people, or product screens.
 Ask before putting a company or person's name on screen. Graphics support narration; they
 do not make narration wait. B-roll, screenshots, pages, and backgrounds come only from media
