@@ -1203,6 +1203,14 @@ def prepare_layer_plan(
     return composition
 
 
+def _measure_caption_boxes(plan: LayerPlan, work: Path, assets: LayerAssets) -> dict[str, dict]:
+    folder = prepare_layer_plan(plan, work, assets=assets)
+    duration = hyperframes.preflight(folder, plan.frames, 30)
+    checks = check_layer(folder, plan.variables, install=hyperframes.ensure_installed(),
+                         fps=30, duration_s=duration)
+    return {c["id"]: c for c in caption_layout(checks, plan)["captions"]}
+
+
 def render_layer_plan(
     plan: LayerPlan, work_dir: Path, out: Path, *, assets: LayerAssets | None = None,
     span: tuple[int, int] | None = None, base: Path | None = None,
@@ -1704,11 +1712,7 @@ def captions(project_dir: Path, *, force: bool = False,
             text_hook = _text_hook_bottom(timeline, style)
             measured = None
             if "caption:safe_area" in snapshot.inputs:
-                folder = prepare_layer_plan(plan, work / "measure", assets=snapshot.assets)
-                duration = hyperframes.preflight(folder, plan.frames, 30)
-                checks = check_layer(folder, plan.variables, install=hyperframes.ensure_installed(),
-                                     fps=30, duration_s=duration)
-                measured = {c["id"]: c for c in caption_layout(checks, plan)["captions"]}
+                measured = _measure_caption_boxes(plan, work / "measure", snapshot.assets)
             placements = caption_offsets(json.loads(plan.variables["phrases"]),
                                          geometry, faces, style,
                                          platform=context.project.platform if measured is not None
