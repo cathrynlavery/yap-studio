@@ -547,7 +547,7 @@ dialog p { color: var(--ink-2); }
   .version-buttons { flex-basis: 100%; }
   .compare-controls button { flex: 1 1 100%; }
   .player-panel { padding: 10px; }
-  .video-wrap video { width: auto; height: auto; max-height: 80svh; }
+  .video-wrap video { width: 100%; height: auto; max-height: 80svh; }
   .cover-frame { width: 100%; height: auto; max-height: none; padding: 8px; border-radius: 28px; }
   #cover-image { border-radius: 20px; }
   .previous-head { align-items: flex-start; flex-direction: column; }
