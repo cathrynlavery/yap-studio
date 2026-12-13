@@ -308,10 +308,9 @@ def _check_must_say(
     }
 
 
-def _asked(tokens: list[str], keys: list[str], prior: list[str]) -> bool:
+def _asked(tokens: list[str], request: list[str], prior: list[str]) -> bool:
     """Require the action and its object together, allowing optional timing cues."""
-    action = next((key for key in keys if key not in {"please", "now"}), keys[0])
-    objects = [key for key in keys if key not in {action, "please", "now", "today", "below", "it"}]
+    action, *objects = request
     for index, token in enumerate(tokens):
         if token != action:
             continue
@@ -324,9 +323,12 @@ def _asked(tokens: list[str], keys: list[str], prior: list[str]) -> bool:
                 and before[-3:] != ["go", "ahead", "and"]
                 and not (index == 1 and before[-1] in {"now", "so", "just"})):
             continue
-        # Match the requested phrase in order, without searching later statements for keywords.
-        following = (word for word in tokens[index + 1:]
-                     if word in objects or (word not in _STOPWORDS and word != "word"))
+        # Keep pronouns and prepositions: "send it for feedback" is not "send feedback".
+        following = (word for word in tokens[index + 1:] if word not in {"a", "an", "the"})
+        if action == "comment" and tokens[index + 1:index + 3] == ["the", "word"] and (
+            objects and objects[0] != "word"
+        ):
+            next(following)
         if all(next(following, None) in {key, key + "s"} for key in objects):
             return True
     return False
@@ -351,15 +353,21 @@ def _check_ask(
     ).strip()
     lines = re.split(r"(?<=[.!?])\s+", closing)
     found, missing = _match_keywords(keys, _tokens(closing))
+    request = [word for word in _tokens(brief.ask) if word not in {"a", "an", "the"}] or keys
+    while len(request) > 1 and request[0] in {"please", "now"}:
+        request.pop(0)
+    while len(request) > 1 and request[-1] in {"now", "today", "below", "it"}:
+        request.pop()
     met = False
     for line in lines:
         prior: list[str] = []
         for clause in re.split(r"[,;:—\n]", line):
             tokens = _tokens(clause)
-            if _asked(tokens, keys, prior):
+            if _asked(tokens, request, prior):
                 met = True
                 break
-            prior = (prior + tokens)[-4:]
+            if tokens:
+                prior = tokens[-1:]
         if met:
             break
     window_start_rounded = round(window_start, 2)

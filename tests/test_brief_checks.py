@@ -479,6 +479,8 @@ def test_must_say_matches_split_and_merged_token_windows() -> None:
     ("Can you comment done?", True),
     ("If you finished, please comment done.", True),
     ("If you finished, comment done.", True),
+    ("No pressure, comment done.", True),
+    ("Don't worry, comment done.", True),
     ("Thanks for watching can you comment done", True),
     ("People comment done all the time.", False),
     ("Many viewers comment done.", False),
@@ -505,6 +507,19 @@ def test_closing_action_and_object(line: str, met: bool) -> None:
         warning, = findings
         assert warning.severity == "warn"
         assert line.split(".")[0] in warning.message
+
+
+@pytest.mark.parametrize(("ask", "line"), [
+    ("Send feedback", "Send it to me for feedback"),
+    ("Send it to me", "Send it to them"),
+    ("Comment X", "Comment Y"),
+    ("Share this video", "Share my video"),
+])
+def test_request_requires_the_specified_object(ask: str, line: str) -> None:
+    brief = Brief(revision=1, approved_at=None, ask=ask)
+    words = _words([(text, i, i + .5) for i, text in enumerate(line.split())])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert findings and not section["checks"]["brief.ask"]["met"]
 
 
 @pytest.mark.parametrize("ask", ["Share this video", "Send it to me", "Download your guide"])
