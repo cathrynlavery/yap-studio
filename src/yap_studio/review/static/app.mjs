@@ -112,6 +112,31 @@ const el = {
 const composeTargetButtons = Object.keys(TARGET_NAMES).map((target) =>
   ({target, button: $(`compose-target-${target}`)}));
 
+// Keep tab order in step with the phone layout without moving the playing video.
+const phoneLayout = globalThis.matchMedia?.('(max-width: 480px)');
+if (phoneLayout) {
+  const actions = document.querySelector('.header-actions');
+  const workspace = el.players.closest('main');
+  const playback = document.querySelector('.playback-controls');
+  const arrange = () => {
+    if (phoneLayout.matches) {
+      document.querySelector('.video-wrap').after(playback);
+      $('play-pause').after($('new-comment'));
+      el.players.after(actions, el.versionNote, el.previousBanner);
+      workspace.after(el.versionBar, el.versionChanges);
+    } else {
+      document.querySelector('.readouts').after(playback);
+      $('next-frame').after($('new-comment'));
+      document.querySelector('.heading').append(el.versionNote);
+      document.querySelector('.header').append(actions);
+      el.brief.after(el.previousBanner);
+      workspace.before(el.versionBar, el.versionChanges);
+    }
+  };
+  if (phoneLayout.matches) arrange();
+  phoneLayout.addEventListener('change', arrange);
+}
+
 const token = new URLSearchParams(location.search).get('t');
 let review = null;
 let fps = null;
@@ -1084,14 +1109,15 @@ function fitVideo(video) {
   }
 }
 
-function fitDesktopPlayer() {
+function fitPlayer() {
   if (review?.cover) return;
-  if (window.innerWidth <= 960) {
+  if (window.innerWidth <= 960 && !phoneLayout?.matches) {
     el.video.style.removeProperty('max-height');
     return;
   }
   const video = el.video.getBoundingClientRect();
-  const controls = el.playPause.closest('.playback-controls').getBoundingClientRect();
+  const controls = (phoneLayout?.matches ? el.playPause
+    : el.playPause.closest('.playback-controls')).getBoundingClientRect();
   const below = controls.bottom - video.bottom;
   const available = window.innerHeight - (video.top + window.scrollY) - below - 24;
   el.video.style.maxHeight = `${Math.max(180, Math.floor(available))}px`;
@@ -4274,13 +4300,13 @@ function wireEvents() {
     setDraftPin({x: clamp(pin.x + move[0] * step), y: clamp(pin.y + move[1] * step)});
   });
   if (typeof ResizeObserver !== 'undefined') {
-    const observer = new ResizeObserver(() => { fitDesktopPlayer(); renderPin(); });
+    const observer = new ResizeObserver(() => { fitPlayer(); renderPin(); });
     observer.observe(document.querySelector('.shell'));
     observer.observe(el.video);
     if (el.coverImage) observer.observe(el.coverImage);
     if (el.coverFrame) observer.observe(el.coverFrame);
   } else window.addEventListener('resize', renderPin);
-  window.addEventListener('resize', fitDesktopPlayer);
+  window.addEventListener('resize', fitPlayer);
   el.video.addEventListener('emptied', () => { el.pinLayer.hidden = true; });
   el.compareToggle.addEventListener('click', () => setCompareOpen(!compareOpen));
   el.compareVersion.addEventListener('change', () => {

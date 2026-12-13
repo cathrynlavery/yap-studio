@@ -66,9 +66,6 @@
 .brief-rows dd { margin: 0; min-width: 0; color: var(--ink-2); overflow-wrap: anywhere; }
 .brief-must-say { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
 .brief-must-say li + li { margin-top: 2px; }
-.brief-version { margin: 0; padding: 0 14px 12px; color: var(--muted); font-size: 0.86rem;
-  overflow-wrap: anywhere; }
-.brief-panel > summary + .brief-version { padding-top: 10px; border-top: 1px solid var(--line); }
 body { margin: 0; }
 button, textarea, input, select { font: inherit; color: inherit; }
 button, .button-link {
@@ -516,10 +513,18 @@ dialog p { color: var(--ink-2); }
 }
 
 @media (max-width: 480px) {
+  .topbar-inner { min-height: 44px; }
+  .shell { padding: 10px 12px 24px; }
+  .header { padding-bottom: 10px; }
+  .brief-panel { margin-bottom: 10px; }
+  .brief-point { white-space: normal; overflow-wrap: anywhere; }
+  .workspace { gap: 12px; grid-template-columns: minmax(0, 1fr); }
+  .header-actions { flex-direction: row; align-items: center; }
+  .playback-controls { margin: 10px 0 0; }
+  .version-bar { margin-top: 16px; }
   .brief-panel > summary { padding: 8px 12px; }
   .brief-rows { grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 8px 12px 10px; }
   .brief-rows dt:not(:first-child) { margin-top: 6px; }
-  .brief-version { padding: 0 12px 10px; }
   .review-axis { padding-left: 0; }
   .video-map-toggle { display: flex; width: 100%; justify-content: space-between; font-size: 12px; }
   .video-map-toggle::after { content: "+"; }

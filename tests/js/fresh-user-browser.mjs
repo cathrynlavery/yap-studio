@@ -50,6 +50,11 @@ async function run(reviewUrl, homeUrl, shots, resultFile) {
       } else {
         const video = await rect('#video');
         check('phone player keeps its width', () => assert.ok(video.width >= 320));
+        for (const selector of ['#play-pause', '#new-comment']) {
+          const box = await rect(selector);
+          check(`phone controls visible: ${selector}`, () => assert.ok(
+            box.height > 0 && box.top >= 0 && box.bottom <= 844, JSON.stringify(box)));
+        }
       }
       await page.screenshot({path: join(shots, `6-review-controls-${width}.png`)});
       await page.click('#play-pause');
