@@ -147,7 +147,7 @@ When a render sits inside a project (`cut/`, `final/`, or `versions/vN/`) with `
 - `brief.length`: met within 10% of the target or 5 s, whichever is larger (warning when missed).
 - `brief.platform`: with no `--platform`, runs the presets for each known platform in the brief (YouTube, Shorts, TikTok, Reels) and lists unknown names; a `--platform` not in the brief adds a note.
 - `brief.must_say`: each line must appear in the kept words, ignoring case, punctuation and small speech-to-text slips (warning per missing line).
-- `brief.ask`: at least half of the ask's key words in the last 25% of the video or the last 15 s, whichever is longer (warning when missed).
+- `brief.ask` looks for the requested action and its object together in the last 25% of the video or the last 15 s, whichever is longer. Write the ask as a direct request, such as “Comment done”. A partial match or possible paraphrase gets a warning for review. Use `--ask "No ask"` for an intentional natural ending. It stays out of the score.
 - `brief.hook`: at least half of the hook's key words in the first 5 s of kept words or in `plans/text-hook.json` (note when missed, since a hook can be visual).
 
 Brief findings are warnings or notes, never failures, so `cut` and `assemble` do not stop on them; `--strict` treats the warnings as failing. The text output adds a summary line such as `Brief (revision 2, approved): 4 of 5 met. Missing: must-say 'Review on your phone'`, and the JSON report includes a top-level `brief` section:

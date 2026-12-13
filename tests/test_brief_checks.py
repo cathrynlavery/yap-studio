@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 
@@ -469,6 +470,98 @@ def test_must_say_matches_split_and_merged_token_windows() -> None:
     findings, section = check_brief(brief, words, duration_s=10.0, info=None)
     assert findings == []
     assert section["checks"]["brief.must_say"]["met"] is True
+
+
+@pytest.mark.parametrize(("line", "met"), [
+    ("Now it’s done.", False),
+    ("Please comment done.", True),
+    ("Comment done.", True),
+    ("Can you comment done?", True),
+    ("If you finished, please comment done.", True),
+    ("If you finished, comment done.", True),
+    ("No pressure, comment done.", True),
+    ("Don't worry, comment done.", True),
+    ("Thanks for watching can you comment done", True),
+    ("People comment done all the time.", False),
+    ("Many viewers comment done.", False),
+    ("You comment done every week.", False),
+    ("I saw people comment done.", False),
+    ("Don't comment done.", False),
+    ("Do not comment done.", False),
+    ("Comment not done.", False),
+    ("The comment was done.", False),
+    ("Comment later. Now it’s done.", False),
+    ("Comment below and I'm done.", False),
+    ("Comment the word done.", True),
+    ("Write done below.", False),
+    ("Comment something else.", False),
+])
+def test_closing_action_and_object(line: str, met: bool) -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Comment done")
+    words = _words([(text, i, i + .5) for i, text in enumerate(line.split())])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert section["checks"]["brief.ask"]["met"] is met
+    if met:
+        assert not findings
+    else:
+        warning, = findings
+        assert warning.severity == "warn"
+        assert line.split(".")[0] in warning.message
+
+
+@pytest.mark.parametrize(("ask", "line"), [
+    ("Send feedback", "Send it to me for feedback"),
+    ("Send it to me", "Send it to them"),
+    ("Comment X", "Comment Y"),
+    ("Share this video", "Share my video"),
+])
+def test_request_requires_the_specified_object(ask: str, line: str) -> None:
+    brief = Brief(revision=1, approved_at=None, ask=ask)
+    words = _words([(text, i, i + .5) for i, text in enumerate(line.split())])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert findings and not section["checks"]["brief.ask"]["met"]
+
+
+@pytest.mark.parametrize("ask", ["Share this video", "Send it to me", "Download your guide"])
+def test_spoken_request_uses_the_same_words_as_the_brief(ask: str) -> None:
+    brief = Brief(revision=1, approved_at=None, ask=ask)
+    words = _words([(text, i, i + .5) for i, text in enumerate(ask.split())])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert not findings and section["checks"]["brief.ask"]["met"]
+
+
+def test_negation_still_counts_across_a_pause() -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Comment done")
+    words = _words([("Do", 0, .3), ("not", .3, .6), ("comment", 1.5, 1.9), ("done", 2, 2.3)])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert findings and not section["checks"]["brief.ask"]["met"]
+
+
+@pytest.mark.parametrize("gap", [0.0, 1.0])
+def test_ask_cannot_borrow_an_object_from_a_different_statement(gap: float) -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Comment done")
+    words = _words([("Comment", 0, .3), ("below", .3, .6),
+                    ("I'm", .6 + gap, .9 + gap), ("done", .9 + gap, 1.3 + gap)])
+    words = words[:2] + tuple(replace(w, segment="s2") for w in words[2:])
+    findings, section = check_brief(brief, words, duration_s=10, info=None)
+    assert findings and not section["checks"]["brief.ask"]["met"]
+
+
+def test_ask_after_a_pause_can_span_an_edit() -> None:
+    brief = Brief(revision=1, approved_at=None, ask="Download the checklist below")
+    words = _words([("Thanks", 0, .3), ("download", 1, 1.3), ("the", 1.3, 1.4),
+                    ("checklist", 1.4, 1.9), ("below", 2, 2.3)])
+    for closing in (words, words[:3] + tuple(replace(w, segment="s2") for w in words[3:])):
+        findings, section = check_brief(brief, closing, duration_s=10, info=None)
+        assert not findings and section["checks"]["brief.ask"]["met"]
+
+
+def test_intentional_no_ask_does_not_count_toward_the_score() -> None:
+    brief = Brief(revision=1, approved_at=None, ask="No ask", length_s=10)
+    findings, section = check_brief(brief, [], duration_s=10, info=None)
+    assert not findings
+    assert section["checks"]["brief.ask"]["ran"] is False
+    assert section["total"] == section["met"] == 1
 
 
 def test_ask_in_tail_window_met_and_too_early_missed() -> None:
