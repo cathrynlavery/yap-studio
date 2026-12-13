@@ -708,7 +708,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                 inputs[f"sfx:request:audio:{sound['name']}"] = sound["audio_sha256"]
     small = {"project.json": context.read("project.json"),
              "cut/spans.json": context.read("cut/spans.json")}
-    if style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data):
+    if (style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data)
+            or any(len(key.split()) > 1 for key in fixes)):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
     brief_files: dict[str, bytes] = {}
     for relative in _BRIEF_FILE_PATHS:
