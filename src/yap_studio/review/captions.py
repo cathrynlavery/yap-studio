@@ -23,8 +23,8 @@ def caption_phrases(root: Path, manifest: VersionManifest) -> dict:
     source = {}
     inputs = version_pieces(manifest).get("inputs", {})
     # Only takes this version's cut read have saved word hashes; unused takes are not checked.
-    takes = [take for take in load_project(root / "project.json").takes
-             if f"words:{take.id}" in inputs]
+    project = load_project(root / "project.json")
+    takes = [take for take in project.takes if f"words:{take.id}" in inputs]
     if not takes:
         return empty
     for take in takes:
@@ -49,7 +49,7 @@ def caption_phrases(root: Path, manifest: VersionManifest) -> dict:
             editable = len(word["source_ids"]) == 1
             words.append({"id": identifier, "text": word["text"], "heard": heard,
                           "start": word["start_s"], "end": word["end_s"],
-                          "editable": editable,
+                          "editable": editable, "one_off": identifier in project.word_text_fixes,
                           "reason": None if editable else
                           "This caption joins several words. Fix it with a note.",
                           "repeats": counts[_stripped(heard)]})

@@ -347,6 +347,8 @@ def test_caption_save_note_export_and_undo(caption_server, every_time):
     field, key = ("word_fixes", "blogging") if every_time else ("word_text_fixes", "t1:0")
     assert project[field] == {key: "logging"}
     assert note["target"] == "caption" and note["request"]["type"] == "caption_fix"
+    words = call(caption_server, "GET", "/api/captions?version=2")[1]["phrases"][0]["words"]
+    assert [word["one_off"] for word in words] == [not every_time, False]
     assert "Caption: BLOGGING -> logging at 0:00" in note["text"]
     assert (root / "ingest/t1/words.json").read_bytes() == source
     assert note["text"] in call(caption_server, "GET", "/api/review?version=2")[1]["text"]

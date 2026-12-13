@@ -892,6 +892,9 @@ async function saveCaptionFix() {
   el.captionError.textContent = '';
   try {
     if (words.length > 1) {
+      if (words.some((item) => item.one_off)) {
+        throw new Error('Undo the single-word fix before correcting this phrase.');
+      }
       const from = words.map((item) => item.heard).join(' ').replace(/^[.,!?;:]+|[.,!?;:]+$/gu, '');
       const request = spellingRequest('fix', 'caption', from, to);
       const end = words.at(-1).end;
@@ -2807,6 +2810,10 @@ async function saveEdit() {
   try {
     const fields = {text: textarea.value, request: editedRequest(comment,
       spelling.wrong.value, spelling.right.value)};
+    if (comment.request?.type === 'spelling' && fields.text === requestText(comment.request)) {
+      if (!fields.request) throw new Error('Write a comment or keep the spelling correction.');
+      fields.text = requestText(fields.request);
+    }
     if (review.cover) {
       Object.assign(fields, fps ? {start_frame: 0, end_frame: null} : {start_s: 0, end_s: null});
       if (state.pinTouched) fields.pin = pinBody(state.pin, fps, 0, 0);
