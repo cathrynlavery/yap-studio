@@ -1450,7 +1450,7 @@ def caption_snapshot(context: ProjectContext) -> CaptionSnapshot | CameraSnapsho
     phrases = build_phrases(
         [CaptionWord(word.id, word.text, word.start, word.end, segment=word.segment)
          for word in words.words],
-        settings, word_fixes=context.project.word_fixes,
+        settings, word_fixes=context.taste_application().caption_fixes,
         word_text_fixes=context.project.word_text_fixes,
         text_rules=True, vocabulary=vocabulary,
         **({"forced_breaks": caption_breaks(words.words, green_layouts)} if green_layouts else {}),

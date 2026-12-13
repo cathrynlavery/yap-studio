@@ -81,7 +81,8 @@ def snapshot(context: ProjectContext) -> CameraSnapshot:
     words = context.json("cut/cut-words.json")["words"]
     vocabulary = tuple(list_words())
     gaps = [(item.start_s, item.end_s) for item in timeline.elements if item.kind == "caption_gap"]
-    words = display_words(words, style["captions"], word_fixes=context.project.word_fixes,
+    fixes = context.taste_application().caption_fixes
+    words = display_words(words, style["captions"], word_fixes=fixes,
                           word_text_fixes=context.project.word_text_fixes,
                           vocabulary=vocabulary, gaps=gaps)
     words = [word for word in words if word["start"] < timeline.total_frames / 30
@@ -92,7 +93,7 @@ def snapshot(context: ProjectContext) -> CameraSnapshot:
         **({"caption_placement": projection_sha256(context.creator_caption_placement)}
            if context.creator_caption_placement == "fixed" else {}),
         "brand:words": projection_sha256(vocabulary),
-        "word_fixes": projection_sha256(context.project.word_fixes),
+        "word_fixes": projection_sha256(fixes),
         **({"word_text_fixes": projection_sha256(context.project.word_text_fixes)}
            if context.project.word_text_fixes else {}),
         "camera3d:plan": projection_sha256({

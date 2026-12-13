@@ -34,6 +34,45 @@ from yap_studio.review.export import comment_to_dict
 REQUEST = {"type": "spelling", "from": "tail net", "to": "tailnet"}
 
 
+def test_reuse_needs_explicit_approval_and_respects_conflicts_and_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.taste.check import check_taste
+    from yap_studio.taste.render import render_style
+    from yap_studio.taste.store import approve_proposal, revoke
+
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "preferences"))
+    body = spelling_proposal(wrong="tail net", right="Tailnet", media_sha256="a" * 64,
+                             comment=spelling_note(), fps=None)
+    assert not render_style().caption_fixes
+    rule = approve_proposal(body).rule
+    app = render_style()
+    assert app.caption_fixes == {"tail net": "Tailnet"}
+    assert app.pin()["applied"] == [{"id": rule["id"], "field": "captions.spelling"}]
+    assert "tail" not in json.dumps(app.pin()).lower()
+    report = check_taste(tmp_path / "unused.mp4", app.pin())
+    assert not report.findings and report.rules[0]["status"] == "not_measured"
+    for overrides in ({"Tail Net": "other"}, {"net": "nets"}, {"net work": "network"},
+                      {"long tail": "longtail"}, {"long tail net work": "network"}):
+        local = render_style(word_fixes=overrides)
+        assert local.caption_fixes == overrides
+        assert local.pin()["applied"] == []
+        assert local.pin()["skipped"] == [{"id": rule["id"], "reason": "project_override"}]
+    assert render_style(word_fixes={"nettle": "Nettle"}).caption_fixes["tail net"] == "Tailnet"
+    other = spelling_proposal(wrong="Tail NET", right="TNet", media_sha256="b" * 64,
+                              comment=spelling_note(), fps=None)
+    conflict = approve_proposal(other).rule
+    blocked = render_style()
+    assert not blocked.caption_fixes
+    assert blocked.pin()["skipped"] == [
+        {"id": key, "reason": "conflict"} for key in sorted([rule["id"], conflict["id"]])
+    ]
+    revoke(conflict["id"])
+    assert render_style().caption_fixes == {"tail net": "Tailnet"}
+    revoke(rule["id"])
+    assert not render_style().caption_fixes
+
+
 def test_regression_carried_spelling_does_not_overwrite_new_revision(
     feedback_project: Path,
 ) -> None:
@@ -96,7 +135,10 @@ def assert_proposals_shape(data: object) -> None:
         assert isinstance(body, dict)
         assert set(body) == {"scope", "condition", "sentence", "machine", "sources", "context"}
         assert body["scope"] == "captions"
-        assert body["condition"] is None and body["machine"] is None
+        assert body["condition"] is None
+        if body["machine"] is not None:
+            assert body["machine"]["kind"] == "spelling"
+            assert set(body["machine"]) == {"kind", "from", "to"}
         assert isinstance(body["sentence"], str) and 1 <= len(body["sentence"]) <= 280
         assert isinstance(body["context"], str) and 1 <= len(body["context"]) <= 500
         assert isinstance(body["sources"], list) and 1 <= len(body["sources"]) <= 50
@@ -152,7 +194,8 @@ def test_apply_hashes_operation_exact_handoff_merge_and_idempotence(feedback_pro
     assert_proposals_shape(proposal)
     assert proposal["proposals"] == [{
         "scope": "captions", "condition": None,
-        "sentence": 'Spell "tail net" as "tailnet" in captions.', "machine": None,
+        "sentence": 'Spell "tail net" as "tailnet" in captions.',
+        "machine": {"kind": "spelling", "from": "tail net", "to": "tailnet"},
         "sources": [{"type": "comment", "media_sha256": version.media["sha256"],
                      "comment_id": "c1", "label": "fix", "start_frame": note.start_frame,
                      "end_frame": note.end_frame, "quote": note.text}],

@@ -281,6 +281,8 @@ def _target(rule: Mapping[str, Any]) -> tuple | None:
         return kind, machine["field"]
     if kind == "filler_word":
         return kind, machine["word"]
+    if kind == "spelling":
+        return kind, machine["from"]
     if kind == "cover_check":
         return kind, machine["rule"]
     return kind, machine["layer"], machine["rule"]

@@ -137,6 +137,11 @@ See [Transitions](editing.md#transitions).
 
 ## Taste rules
 
+Sending a spelling note fixes the current project. Separately approving its phrase
+rule lets future project captions reuse the full phrase. A word by itself stays
+unchanged. Project corrections take priority, and competing spellings are skipped.
+Revoking the rule removes it from future renders. Saved videos keep their wording.
+
 You can keep a `creator-rules.json` note next to `my-look.json`. The style loader reads
 only the style JSON; it does not load a neighboring rules file automatically. The
 supported rules format is a taste proposal tied to a saved review comment. For example:

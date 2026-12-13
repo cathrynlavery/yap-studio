@@ -81,7 +81,8 @@ def spelling_proposal(
     return {
         "scope": "captions", "condition": None,
         "sentence": _words_text('Spell "{wrong}" as "{right}" in captions.', wrong, right, 280),
-        "machine": None,
+        "machine": ({"kind": "spelling", "from": wrong, "to": right}
+                    if len(wrong.split()) > 1 else None),
         "sources": [source],
         "context": _words_text(
             'Caption spelling fix from review. Word fix: "{wrong}" -> "{right}".',

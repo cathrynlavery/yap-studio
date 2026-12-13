@@ -20,6 +20,8 @@ test('scope names cover every supported scope', () => {
 });
 
 test('machine text describes style fields and values', () => {
+  assert.equal(machineText({kind: 'spelling', from: 'tail net', to: 'Tailnet'}),
+    'Future captions use “Tailnet” for “tail net”');
   assert.equal(machineText({kind: 'style_field', field: 'captions.max_words', value: 3}),
     'Sets caption max words to 3');
   assert.equal(machineText({kind: 'style_field', field: 'captions.max_words_per_phrase', value: 3}),

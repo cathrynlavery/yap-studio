@@ -148,8 +148,16 @@ def _machine(value: Any, scope: str, location: str) -> None:
     if not isinstance(value, Mapping):
         raise TasteError(location, "expected object or null")
     kind = value.get("kind")
-    _choice(kind, ("style_field", "filler_word", "placement", "cover_check"), f"{location}.kind")
-    if kind == "style_field":
+    _choice(kind, ("style_field", "filler_word", "placement", "cover_check", "spelling"),
+            f"{location}.kind")
+    if kind == "spelling":
+        data = _object(value, ("kind", "from", "to"), location)
+        for key in ("from", "to"):
+            _string(data[key], f"{location}.{key}", minimum=1, maximum=80, stripped=True)
+        if len(data["from"].split()) < 2 or data["from"] == data["to"]:
+            raise TasteError(location, "expected a phrase and a different spelling")
+        expected_scope = "captions"
+    elif kind == "style_field":
         data = _object(value, ("kind", "field", "value"), location)
         section = validate_style_field(data["field"], data["value"], location)
         expected_scope = _SECTION_SCOPES[section]
