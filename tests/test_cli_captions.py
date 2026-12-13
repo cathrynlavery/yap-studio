@@ -153,6 +153,7 @@ def fake_layers(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
         return hyperframes.LayerResult(out, frames, width, height, frames / fps)
 
     monkeypatch.setattr(hyperframes, "render_layer", render)
+    monkeypatch.setattr(captions, "_measure_caption_boxes", lambda plan, work, assets: {})
     return calls
 
 

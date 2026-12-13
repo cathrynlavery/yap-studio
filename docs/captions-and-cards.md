@@ -45,6 +45,9 @@ that lists the times and says you allowed it. `captions.placement: "fixed"` keep
 every phrase where the style puts it and accepts face overlaps as warnings too.
 Cards, titles and overlays still have to clear your face.
 Approved taste rules can change the placement choice too.
+For Reels, Shorts and TikTok, default bottom captions move up just enough to clear
+the destination's lower controls. If a face, split screen or opening title leaves
+no room, the editor sees a warning. Fixed placement stays where you chose it.
 Horizontal videos always keep captions in the bottom band; that alone does not accept face overlaps.
 `run --allow-violations` reports confirmed overlaps as warnings and continues to assembly.
 

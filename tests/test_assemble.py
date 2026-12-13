@@ -2888,6 +2888,9 @@ def test_final_verification_projection_tracks_platform(project: Path) -> None:
             run.record_inputs(name, digest)
         run.outputs.update({item["path"]: item for item in previous["outputs"]})
         run.finish(extra={"plan": previous["plan"]})
+    with pytest.raises(stage.StaleStageError, match="captions"):
+        stage.assembly_snapshot(ProjectContext(project))
+    captions(project)
     after = stage.assembly_snapshot(ProjectContext(project)).inputs["project:verification"]
     assert after == projection_sha256({"asr": context.project.asr, "platform": "reels"})
     assert after != before
