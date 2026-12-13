@@ -1,0 +1,1 @@
+- Default bottom captions move above the selected destination’s lower controls when there is room. Fixed placement stays put.

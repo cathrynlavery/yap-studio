@@ -1611,6 +1611,29 @@ def test_one_line_split_caption_keeps_full_band_below_seam(placement: str) -> No
     assert actual[1] == ordinary[1]
 
 
+@pytest.mark.parametrize("platform,bottom", [("reels", 1248), ("shorts", 1248), ("tiktok", 1260)])
+def test_destination_raises_only_default_bottom_captions(platform: str, bottom: int) -> None:
+    style = resolve("preset:clean_minimal")
+    settings = style.data["captions"]
+    geometry = caption_band_geometry(settings, safe_bottom_px=1740)
+    slots = [{"start": 0, "end": 1, "words": [{"text": "Hi"}]}]
+    args = (slots, geometry, None, style)
+    plain = caption_offsets(*args, still_faces=[])[0]
+    assert plain["offset_px"] == 0
+    placed = caption_offsets(*args, still_faces=[], platform=platform)[0]
+    assert geometry.y + geometry.height + placed["offset_px"] == bottom
+    fixed = caption_offsets(*args, still_faces=[], platform=platform,
+                            caption_settings={**settings, "placement": "fixed"})[0]
+    assert fixed["offset_px"] == 0
+    blocked = caption_offsets(*args, still_faces=[Box(300, 200, 450, 1100)], platform=platform)[0]
+    assert blocked["offset_px"] == 0 and "no clear space" in blocked["reason"]
+    hook = caption_offsets(*args, still_faces=[], platform=platform, text_hook_bottom=1180)[0]
+    assert hook["offset_px"] == 0 and "no clear space" in hook["reason"]
+    measured = {"caption-0": {"boxes": [{"x": 400, "y": 1500, "w": 200, "h": 100}]}}
+    fit = caption_offsets(*args, still_faces=[], platform=platform, measured=measured)[0]
+    assert fit["offset_px"] == bottom - 1600
+
+
 @pytest.mark.parametrize("case", ["no_face", "clear", "unmeasured", "blocked", "boundary"])
 def test_caption_offsets_keep_clear_empty_and_blocked_windows(case: str) -> None:
     style = resolve("preset:electric")

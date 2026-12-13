@@ -1083,6 +1083,8 @@ def _captions(args: argparse.Namespace) -> int:
               f"Wrote {result['out']}: {result['frames']} frames, {result['phrases']} phrases.")
         print(f"SRT: {result['srt']}")
         print(f"Receipt: {result['receipt']}")
+        for warning in result.get("warnings", []):
+            print(f"warning: {warning}")
     else:
         print(f"Wrote {result['out']}: {result['frames']} frames, "
               f"{result['phrases']} phrases, style {result['style']['name']}.")

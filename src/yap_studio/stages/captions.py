@@ -40,6 +40,7 @@ from yap_studio.captions import (
 )
 from yap_studio.checks.face_clearance import CAPTION_FACE_ACTION
 from yap_studio.checks.model import format_time
+from yap_studio.checks.safe_area import SAFE_AREAS
 from yap_studio.errors import (
     DependencyError,
     InputError,
@@ -65,7 +66,7 @@ from yap_studio.project.model import CutWords, parse_document
 from yap_studio.project.receipts import StageRun, projection_sha256, read_receipt
 from yap_studio.project.status import ProjectContext
 from yap_studio.render import fonts, hyperframes
-from yap_studio.render.layer_checks import CAPTION_SHRINK_PREFIX
+from yap_studio.render.layer_checks import CAPTION_SHRINK_PREFIX, check_layer
 from yap_studio.render.text_metrics import text_width_em
 from yap_studio.sfx import bleep
 from yap_studio.stages.broll_split import caption_split_band, split_layouts, split_windows
@@ -528,6 +529,9 @@ def caption_offsets(
     splits: Sequence[tuple[int, int, int]] = (),
     text_hook_bottom: int | None = None,
     text_hook_end_frame: int | None = None,
+    platform: str = "none",
+    measured: Mapping[str, dict] | None = None,
+    reserve_headroom: bool = False,
 ) -> list[dict]:
     """Keep clear phrases and move colliding bands to the nearest clear position."""
     data = style.data if isinstance(style, ResolvedStyle) else style
@@ -536,6 +540,13 @@ def caption_offsets(
     margin = face_clearance_px(data)
     cb = caption_band(data)
     band = Band(min(cb.top, geometry.y), max(cb.bottom, geometry.y + geometry.height))
+    safe_bottom = None
+    if (platform in SAFE_AREAS and captions["placement"] == "avoid_face"
+            and captions["position"] == "bottom"):
+        _, _, grid, zones = SAFE_AREAS[platform]
+        frame_height = data["internal"]["height_px"]
+        safe_bottom = zones[-1][1] * frame_height // grid
+        safe_top = math.ceil(zones[0][0] * frame_height / grid)
     plain = caption_band_geometry(captions,
                                   safe_bottom_px=data["internal"]["caption_safe_bottom_px"])
     ground_mode = captions["background_mode"] if captions["background_opacity"] > 0 else "none"
@@ -607,10 +618,13 @@ def caption_offsets(
                             reason = "kept: clear of the head"
                 else:
                     offset, reason = hint.y - original_top, hint.reason
-        if (text_hook_bottom is not None
-                and (text_hook_end_frame is None or max(0, start) < min(end, text_hook_end_frame))
-                and original_top + offset < text_hook_bottom + margin):
-            floor = max(cb.top, math.ceil(text_hook_bottom + margin))
+        floor = phrase_bounds.top
+        if safe_bottom and not reserve_headroom and not bounds:
+            floor = max(safe_top, data["internal"]["key_text_top_px"])
+        hook_active = text_hook_end_frame is None or max(0, start) < min(end, text_hook_end_frame)
+        if text_hook_bottom is not None and hook_active:
+            floor = max(floor, math.ceil(text_hook_bottom + margin))
+        if text_hook_bottom is not None and hook_active and original_top + offset < floor:
             if floor + height > phrase_bounds.bottom:
                 raise ValidationError("captions", "Captions would cover the Text hook. "
                                       "Please use a lower position or smaller caption text.")
@@ -621,7 +635,31 @@ def caption_offsets(
                 raise ValidationError("captions", "Captions cannot clear the Text hook and face. "
                                       "Please use a lower position or smaller caption text.")
             offset, reason = hint.y - original_top, "placed below the Text hook; " + hint.reason
+        blocked = False
+        if safe_bottom is not None:
+            # Animation padding can be much larger than the text visible on screen.
+            caption = (measured or {}).get(f"caption-{slot}")
+            if caption and phrase_ground == "none" and not bounds:
+                boxes = caption["boxes"]
+                original_top = math.floor(min(b["y"] for b in boxes))
+                height = math.ceil(max(b["y"] + b["h"] for b in boxes)) - original_top
+                x = min(b["x"] for b in boxes)
+                width = max(b["x"] + b["w"] for b in boxes) - x
+        if safe_bottom is not None and original_top + offset + height > safe_bottom:
+            # Keep the face-safe position when the destination leaves no room.
+            hint = None
+            if floor + height <= safe_bottom:
+                hint = suggest_offset(window, x=x, width=width, height=height,
+                                      band=Band(floor, safe_bottom), margin_px=margin,
+                                      preferred_y=original_top + offset)
+            if hint is not None and hint.y is not None:
+                offset = hint.y - original_top
+                reason = f"raised for {platform} controls"
+            else:
+                blocked = True
+                reason += f"; no clear space above {platform} controls"
         placements.append({"slot": slot, "text": " ".join(w["text"] for w in phrase["words"]),
+                           **({"controls_blocked": True} if blocked else {}),
                            "offset_px": offset, "reason": reason})
     return placements
 
@@ -1431,6 +1469,11 @@ def caption_snapshot(context: ProjectContext) -> CaptionSnapshot | CameraSnapsho
                               caption_settings=settings, backing=backing,
                               shape=context.project.shape)
     inputs = {
+        **({"caption:safe_area": projection_sha256(
+            [SAFE_AREAS[context.project.platform], bool(timeline.elements)])}
+           if context.project.shape == "vertical" and context.project.platform in SAFE_AREAS
+           and settings["placement"] == "avoid_face"
+           and settings["position"] == "bottom" else {}),
         **({"project:shape": projection_sha256(context.project.shape)}
            if context.project.shape != "vertical" else {}),
         # Word times alone cannot identify trailing picture, so retain the cut's frame clock.
@@ -1652,15 +1695,30 @@ def captions(project_dir: Path, *, force: bool = False,
             )
             plan = snapshot.plan
             text_hook = _text_hook_bottom(timeline, style)
+            measured = None
+            if "caption:safe_area" in snapshot.inputs:
+                folder = prepare_layer_plan(plan, work / "measure", assets=snapshot.assets)
+                duration = hyperframes.preflight(folder, plan.frames, 30)
+                checks = check_layer(folder, plan.variables, install=hyperframes.ensure_installed(),
+                                     fps=30, duration_s=duration)
+                measured = {c["id"]: c for c in caption_layout(checks, plan)["captions"]}
             placements = caption_offsets(json.loads(plan.variables["phrases"]),
                                          geometry, faces, style,
+                                         platform=context.project.platform if measured is not None
+                                         else "none",
+                                         measured=measured,
+                                         reserve_headroom=bool(timeline.elements),
                                          caption_settings=snapshot.caption_settings,
                                          text_hook_bottom=text_hook[0] if text_hook else None,
                                          text_hook_end_frame=text_hook[1] if text_hook else None,
                                          splits=[(start, end, layout.seam_y)
                                                  for start, end, layout in splits])
+            if any(item.get("controls_blocked") for item in placements):
+                result["warnings"].append(
+                    "Some captions cannot clear the app controls without covering a face "
+                    "or other content. Review the flagged phrases before changing the style.")
             candidates = {f"caption-{item['slot']}" for item in placements
-                          if item["reason"].startswith("kept: no position")}
+                          if item["reason"].startswith(("kept: no position", "raised for"))}
             if any(item["offset_px"] for item in placements):
                 plan = caption_layer_plan(snapshot.phrases, style, frames=timeline.total_frames,
                                           offsets=[item["offset_px"] for item in placements],
