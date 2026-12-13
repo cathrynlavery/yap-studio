@@ -436,6 +436,25 @@ test('merged caption chips are disabled with a visible reason and keyboard focus
   }
 });
 
+test('two caption chips save one spelling note without extra text', async () => {
+  const {element, at, click, requests} = await pinPage({captions: captionTargets});
+  await at(1.1);
+  await click('fix-caption');
+  const chips = element('caption-words').querySelectorAll('button');
+  await chips[0].emit('click');
+  await chips[1].emit('click');
+  assert.equal(element('caption-to').value, 'blogging well');
+  assert.equal(element('caption-every-label').hidden, true);
+  element('caption-to').value = 'BlogWell';
+  await click('caption-save');
+  const posts = requests.filter(({options}) => options.method === 'POST');
+  assert.equal(posts.length, 1);
+  const note = JSON.parse(posts[0].options.body);
+  assert.deepEqual(note.request, {type: 'spelling', from: 'blogging well', to: 'BlogWell'});
+  assert.equal(note.start_frame, 33);
+  assert.equal(note.text, 'Spelling: blogging well -> BlogWell');
+});
+
 test('a paused caption tap opens chips, saves a word id, and keeps outside pin taps', async () => {
   const {element, at, requests, document} = await pinPage({captions: captionTargets});
   await at(1.1);
