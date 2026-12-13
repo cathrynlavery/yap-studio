@@ -90,6 +90,11 @@ test('phone brief starts closed and stays open after a manual expansion', (t) =>
   const summary = find('span', find('summary', panel)[0]);
   assert.equal(summary[1].textContent, brief.point);
   assert.match(summary.at(-1).textContent, /Missing: ask/);
+  const warning = () => find('strong', find('summary', panel)[0]);
+  assert.equal(warning()[0].textContent, briefVersionLine(brief));
+  renderBrief(panel, {...brief, made_under: null}, 'phone', null);
+  assert.equal(panel.open, false);
+  assert.match(warning()[0].textContent, /before the brief was written/);
   panel.open = true;
   renderBrief(panel, brief, 'phone', null);
   assert.equal(panel.open, true);
@@ -120,7 +125,7 @@ test('renderBrief renders must-say list, approval tag, fold behavior, and null h
     ['Keep the first take', 'Review on your phone'],
   );
   assert.equal(
-    find('p', panel)[0].textContent,
+    find('strong', summary)[0].textContent,
     'This version was made under brief revision 1; the brief is now at revision 2.',
   );
 
@@ -132,7 +137,7 @@ test('renderBrief renders must-say list, approval tag, fold behavior, and null h
     find('span', find('summary', panel)[0]).map((node) => node.textContent),
     ['Brief', sampleBrief.point],
   );
-  assert.equal(find('p', panel).length, 0);
+  assert.equal(find('strong', panel).length, 0);
 
   // A new revision opens again and marks the new revision seen.
   renderBrief(panel, {...sampleBrief, revision: 3, approved: true, made_under: 3}, 'series-1', storage);

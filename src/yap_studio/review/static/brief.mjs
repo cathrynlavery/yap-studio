@@ -72,6 +72,8 @@ export function renderBrief(panel, brief, seriesId, storage = defaultStorage()) 
     node('span', brief.point || 'No point yet', 'brief-point'),
   );
   if (!brief.approved) summary.append(node('span', 'Not approved', 'brief-tag'));
+  const versionLine = briefVersionLine(brief);
+  if (versionLine) summary.append(node('strong', versionLine, 'brief-checks brief-checks-missed'));
   const checksLine = briefChecksLine(brief.checks);
   if (checksLine) {
     const hasMissing = Array.isArray(brief.checks?.missing) && brief.checks.missing.length > 0;
@@ -98,9 +100,6 @@ export function renderBrief(panel, brief, seriesId, storage = defaultStorage()) 
     }
     children.push(list);
   }
-  const versionLine = briefVersionLine(brief);
-  if (versionLine) children.push(node('p', versionLine, 'brief-version'));
-
   panel.hidden = false;
   panel.replaceChildren(...children);
 
