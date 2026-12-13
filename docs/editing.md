@@ -73,8 +73,13 @@ ingest file. For this first video, use the default style and no music or graphic
 `from` defaults to the word's start; `to` defaults to its end. `offset_s` shifts that
 transcript edge in seconds. A non-zero `offset_s` makes the edge exact: no pad and no
 silence search. A small offset can therefore move the cut past its default padding.
-When a join clips the anchored word, use the suggested `from.offset_s` or `to.offset_s`
-as the new value. It includes a small margin to keep the measured voice after frame snapping.
+If `join.words` suggests a replacement `from.offset_s` or `to.offset_s`, try it once
+on a copy. Leave protected material, intentional pauses and explicit offsets alone.
+Render the cut again. Compare the same words in order, the speech heard at the edge
+and the full check reports. Listen to both versions blind in context. Keep a change
+only if it sounds cleaner, preserves speech and clears the finding without new issues.
+Record the time and reason in the version note. When uncertain, keep the original
+for the editor to check.
 
 Check the edit, apply agreed filler removals, and render a cut for story review.
 Only removals applied before that review reach the final. `run` never applies new removals:
