@@ -84,7 +84,7 @@ from yap_studio.zoom_curve import ZoomCurve
 
 if TYPE_CHECKING:
     from yap_studio.stages.captions_3d import CameraSnapshot
-    from yap_studio.stages.timeline import ResolvedTimeline
+    from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 
 _TEMPLATES = Path(__file__).parents[1] / "templates"
 _HORIZONTAL_CAPTION_PATTERN = r"\b{}(?=\b|px)"
@@ -531,7 +531,7 @@ def caption_offsets(
     text_hook_end_frame: int | None = None,
     platform: str = "none",
     measured: Mapping[str, dict] | None = None,
-    reserve_headroom: bool = False,
+    headroom_windows: Sequence[tuple[int, int]] = (),
 ) -> list[dict]:
     """Keep clear phrases and move colliding bands to the nearest clear position."""
     data = style.data if isinstance(style, ResolvedStyle) else style
@@ -619,7 +619,9 @@ def caption_offsets(
                 else:
                     offset, reason = hint.y - original_top, hint.reason
         floor = phrase_bounds.top
-        if safe_bottom and not reserve_headroom and not bounds:
+        if safe_bottom and not bounds and not any(
+            start < stop and end > begin for begin, stop in headroom_windows
+        ):
             floor = max(safe_top, data["internal"]["key_text_top_px"])
         hook_active = text_hook_end_frame is None or max(0, start) < min(end, text_hook_end_frame)
         if text_hook_bottom is not None and hook_active:
@@ -1405,6 +1407,11 @@ def _empty_camera_snapshot(context: ProjectContext, retained: CameraSnapshot) ->
     return CaptionSnapshot(plan, (), assets, inputs, settings, retained.vocabulary)
 
 
+def _headroom_windows(elements: Sequence[ResolvedElement]) -> list[tuple[int, int]]:
+    return [(item.start_frame, item.end_frame) for item in elements
+            if item.kind in {"title", "chapter", "graphic", "overlay"}]
+
+
 def _text_hook_bottom(timeline: ResolvedTimeline, style: ResolvedStyle) -> tuple[int, int] | None:
     if style.data["hook"]["style"] != "text_hook":
         return None
@@ -1470,7 +1477,7 @@ def caption_snapshot(context: ProjectContext) -> CaptionSnapshot | CameraSnapsho
                               shape=context.project.shape)
     inputs = {
         **({"caption:safe_area": projection_sha256(
-            [SAFE_AREAS[context.project.platform], bool(timeline.elements)])}
+            [SAFE_AREAS[context.project.platform], _headroom_windows(timeline.elements)])}
            if context.project.shape == "vertical" and context.project.platform in SAFE_AREAS
            and settings["placement"] == "avoid_face"
            and settings["position"] == "bottom" else {}),
@@ -1707,7 +1714,7 @@ def captions(project_dir: Path, *, force: bool = False,
                                          platform=context.project.platform if measured is not None
                                          else "none",
                                          measured=measured,
-                                         reserve_headroom=bool(timeline.elements),
+                                         headroom_windows=_headroom_windows(timeline.elements),
                                          caption_settings=snapshot.caption_settings,
                                          text_hook_bottom=text_hook[0] if text_hook else None,
                                          text_hook_end_frame=text_hook[1] if text_hook else None,
