@@ -319,7 +319,9 @@ def _asked(tokens: list[str], keys: list[str]) -> bool:
         if any(t in {"no", "not", "never", "dont", "cannot", "cant", "wont",
                      "shouldnt", "didnt", "without"} for t in before):
             continue
-        if before and before[-1] in {"a", "the", "my", "your", "this", "i", "we", "they"}:
+        if (before and before[-1] != "please"
+                and " ".join(before) not in {"now", "so", "just", "can you", "could you",
+                                               "will you", "would you", "go ahead and"}):
             continue
         remaining = objects.copy()
         for word in tokens[index + 1:index + 9]:
@@ -345,8 +347,11 @@ def _check_ask(
     if not keys:
         return [], _skipped("the brief has no ask")
     window_start = max(0.0, min(duration_s * 0.75, duration_s - 15.0))
-    closing = " ".join(word.text for word in words if word.end > window_start)
-    lines = re.split(r"(?<=[.!?])\s+", closing)
+    closing = " ".join(
+        ("\n" if i and words[i - 1].segment != word.segment else "") + word.text
+        for i, word in enumerate(words) if word.end > window_start
+    ).strip()
+    lines = re.split(r"(?<=[.!?])\s+|\s*\n\s*", closing)
     found, missing = _match_keywords(keys, _tokens(closing))
     met = any(_asked(_tokens(line), keys) for line in lines)
     window_start_rounded = round(window_start, 2)

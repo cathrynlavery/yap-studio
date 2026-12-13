@@ -93,7 +93,7 @@ def test_verify_runs_brief_checks_reports_missing_must_say_and_roundtrips(
         ("hours", 1.0, 1.5),
         ("on", 1.5, 1.8),
         ("rough", 1.8, 2.2),
-        ("cuts", 2.2, 2.6),
+        ("cuts.", 2.2, 2.6),
         ("try", 2.8, 3.2),
         ("today", 3.2, 3.8),
     ]
@@ -161,7 +161,7 @@ def test_verify_all_brief_checks_met_including_text_hook(
         ("Review", 0.5, 1.0),
         ("on", 1.0, 1.3),
         ("your", 1.3, 1.6),
-        ("phone", 1.6, 2.2),
+        ("phone.", 1.6, 2.2),
         ("try", 2.8, 3.2),
         ("today", 3.2, 3.8),
     ]
@@ -295,7 +295,7 @@ def test_verify_with_explicit_project_dir_runs_brief_for_assemble_work_render(
     words = [
         ("Stop", 0.1, 0.5),
         ("wasting", 0.5, 1.0),
-        ("hours", 1.0, 1.5),
+        ("hours.", 1.0, 1.5),
         ("try", 2.8, 3.2),
         ("today", 3.2, 3.8),
     ]

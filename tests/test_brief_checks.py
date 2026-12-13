@@ -474,6 +474,13 @@ def test_must_say_matches_split_and_merged_token_windows() -> None:
 @pytest.mark.parametrize(("line", "met"), [
     ("Now it’s done.", False),
     ("Please comment done.", True),
+    ("Comment done.", True),
+    ("Can you comment done?", True),
+    ("If you finished, please comment done.", True),
+    ("People comment done all the time.", False),
+    ("Many viewers comment done.", False),
+    ("You comment done every week.", False),
+    ("I saw people comment done.", False),
     ("Don't comment done.", False),
     ("Do not comment done.", False),
     ("Comment not done.", False),
