@@ -21,6 +21,20 @@ from yap_studio.transcript import ScriptedBackend, Transcript, Word
 from yap_studio.verify import _NO_AUDIO_REASON, _NO_ENGINE_REASON, _verify, verify
 
 
+def test_approved_phrase_only_clears_exact_speech_at_the_correct_time() -> None:
+    words = {"a": [CaptionWord("on", 0, .3), CaptionWord("Taylnet.", .3, 1, "tail net")]}
+    heard = Transcript([Word("in", 0, .3), Word("tail", .3, .6), Word("net", .6, 1)])
+    finding, = stage.check_caption_words(words, heard)
+    assert finding.evidence["captioned"] == ["on"]
+    assert finding.evidence["heard"] == ["in"]
+    for mismatch in (Word("next", .6, 1), Word("net", 1.2, 1.6)):
+        bad = Transcript([Word("on", 0, .3), Word("tail", .3, .6), mismatch])
+        assert stage.check_caption_words(words, bad)
+    words["a"][1] = CaptionWord("Taylnet.", .3, 1)
+    finding, = stage.check_caption_words(words, heard)
+    assert finding.evidence["captioned"] == ["on", "taylnet"]
+
+
 def test_heard_word_missing_from_captions_warns_at_its_time() -> None:
     words = {"last": (CaptionWord("today", 94, 94.3),),
              "first": (CaptionWord("answer", 93.2, 93.5),)}

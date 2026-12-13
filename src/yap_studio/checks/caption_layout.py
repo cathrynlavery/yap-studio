@@ -29,6 +29,7 @@ class CaptionWord:
     text: str
     start_s: float
     end_s: float
+    spoken_phrase: str | None = None
 
 
 @dataclass(frozen=True)
@@ -95,7 +96,10 @@ def _word(data: Any) -> CaptionWord:
     start, end = map(float, times)
     if not math.isfinite(start) or not math.isfinite(end) or end < start:
         raise ValueError("caption word times must be finite with end_s >= start_s")
-    return CaptionWord(data["text"], start, end)
+    spoken = data.get("spoken_phrase")
+    if spoken is not None and (not isinstance(spoken, str) or len(spoken.split()) < 2):
+        raise ValueError("spoken_phrase must contain a phrase")
+    return CaptionWord(data["text"], start, end, spoken)
 
 
 def read_layout_record(media: Path, *, width: int, height: int) -> LayoutRecord | None:
