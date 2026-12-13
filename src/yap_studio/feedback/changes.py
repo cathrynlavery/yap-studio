@@ -699,6 +699,53 @@ def _end_hold_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return [_change("end_hold", f"End hold {before} → {after}")]
 
 
+def _caption_words(layout: dict) -> tuple[list[str], list[dict]]:
+    words, ids = [], []
+    captions = layout.get("captions")
+    if not isinstance(captions, list):
+        return [], []
+    for caption in captions:
+        if not isinstance(caption, dict) or not isinstance(caption.get("words"), list):
+            return [], []
+        for word in caption["words"]:
+            if (not isinstance(word, dict) or not isinstance(word.get("text"), str)
+                    or not isinstance(word.get("source_ids"), list) or not word["source_ids"]
+                    or not all(isinstance(i, str) and i for i in word["source_ids"])
+                    or not _is_number(word.get("start_s")) or not _is_number(word.get("end_s"))
+                    or not 0 <= word["start_s"] < word["end_s"]):
+                return [], []
+            words.append(word)
+            ids.extend(word["source_ids"])
+    return ids, words
+
+
+def _caption_corrections(old: dict, new: dict) -> list[dict]:
+    ids, before = _caption_words(old)
+    new_ids, after = _caption_words(new)
+    if not ids or ids != new_ids or len(set(ids)) != len(ids):
+        return []
+    # Compare the smallest runs with identical source boundaries, independent of line wraps.
+    changes = []
+    old_ends = {w["source_ids"][-1]: i for i, w in enumerate(before, 1)}
+    old_start = new_start = 0
+    for new_end, word in enumerate(after, 1):
+        old_end = old_ends.get(word["source_ids"][-1])
+        if old_end is None:
+            continue
+        original = before[old_start:old_end]
+        left = " ".join(w["text"] for w in original).strip(".,!?;: ")
+        right = " ".join(w["text"] for w in after[new_start:new_end]).strip(".,!?;: ")
+        if left and right and left != right:
+            changes.append({
+                **_change("spelling", f"{left} → {right}",
+                          words=[[s, None] for w in original for s in w["source_ids"]]),
+                "before": left, "after": right, "time_s": after[new_start]["start_s"],
+                "end_s": word["end_s"],
+            })
+        old_start, new_start = old_end, new_end
+    return changes
+
+
 def _caption_layout_changes(
     old: VersionManifest, new: VersionManifest, prior_changes: list[dict],
 ) -> list[dict]:
@@ -710,6 +757,8 @@ def _caption_layout_changes(
         raise InputError(str(new.path), "invalid caption_layout snapshot")
     if any(item["kind"] in _WORD_CHANGE_KINDS for item in prior_changes):
         return []
+    if corrections := _caption_corrections(old_layout, new_layout):
+        return corrections
     if old_layout.get("caption_phrases") != new_layout.get("caption_phrases"):
         return [_change("captions", "Caption lines regrouped")]
     return []
@@ -758,6 +807,17 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return changes
 
 
+def _changes_between(old: VersionManifest, new: VersionManifest) -> list[dict]:
+    if old.id != new.parent or new.changes is None:
+        return diff_versions(old, new)
+    # Older versions cached every phrase replacement as a reflow.
+    if any(c["kind"] == "captions" for c in new.changes):
+        captions = _caption_layout_changes(old, new, new.changes)
+        if captions:
+            return [c for c in new.changes if c["kind"] != "captions"] + captions
+    return new.changes
+
+
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _UNLINKED_KINDS = frozenset({"length", "pauses", "mixed"})
 _SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
@@ -775,6 +835,7 @@ class _CandidateNote:
     layer_ids: set[str] = field(default_factory=set)
     caption_style: bool = False
     whole_video: bool = False
+    spelling: tuple[str, str, float] | None = None
 
     def to_ref(self) -> dict:
         return {"version": self.version, "id": self.id, "text": self.text}
@@ -842,6 +903,7 @@ def _populate_from_item(
     note: _CandidateNote,
     item: dict,
     *,
+    answered: bool = True,
     parent_manifest: VersionManifest,
     get_cut_words: Callable[[VersionManifest], CutWords],
 ) -> None:
@@ -851,6 +913,15 @@ def _populate_from_item(
 
     if comment.get("target") == "caption" and request is None:
         note.caption_style = True
+    if (answered and item.get("disposition") == "applied" and location
+            and isinstance(request, dict) and request.get("type") == "spelling"
+            and isinstance(request.get("from"), str) and isinstance(request.get("to"), str)
+            and _is_number(location.get("start_s")) and _is_number(location.get("end_s"))
+            and any(isinstance(op, dict) and op.get("op") == "word_fix"
+                    and op.get("from") == request.get("from") and op.get("to") == request.get("to")
+                    for op in item.get("operations") or ())):
+        note.spelling = (request["from"], request["to"],
+                         (location["start_s"] + location["end_s"]) / 2)
 
     if location is not None:
         status = location.get("status")
@@ -989,6 +1060,7 @@ def _candidate_notes(
                 candidates[key] = note
             _populate_from_item(
                 note, item, parent_manifest=parent_manifest, get_cut_words=get_cut_words,
+                answered=resulting in target_ids or latest_replies.get(key) == "changed",
             )
 
     if series is not None:
@@ -1103,6 +1175,13 @@ def _change_matches_note(change: dict, note: _CandidateNote) -> bool:
     if kind in _UNLINKED_KINDS:
         return False
     words = _change_words(change)
+    if kind == "spelling":
+        if not note.spelling or not _words_overlap(words, note.words):
+            return False
+        left, right, at = note.spelling
+        return (change.get("before") == left and change.get("after") == right
+                and _is_number(change.get("time_s")) and _is_number(change.get("end_s"))
+                and change.get("time_s", 0) <= at < change.get("end_s", 0))
     if _words_overlap(words, note.words):
         return True
     if kind in _SEGMENT_LINK_KINDS and any(
@@ -1167,11 +1246,7 @@ def _link_changes(
         if by_scope is None:
             by_scope = {}
             if note_manifest.number < to_manifest.number:
-                since_note = (
-                    to_manifest.changes
-                    if note_manifest.id == to_manifest.parent and to_manifest.changes is not None
-                    else diff_versions(note_manifest, to_manifest)
-                )
+                since_note = _changes_between(note_manifest, to_manifest)
                 for item in since_note:
                     by_scope.setdefault(_change_scope(item), []).append(
                         (item, own_words(item, note_manifest)),
@@ -1191,11 +1266,17 @@ def _link_changes(
     linked: list[dict] = []
     for change in raw_changes:
         matched = [
-            note.to_ref()
+            note
             for note in notes
             if _change_matches_note(change, note) and note_allows_change(note, change)
         ]
-        linked.append({**copy.deepcopy(change), "notes": matched})
+        result = copy.deepcopy(change)
+        if change["kind"] == "spelling":
+            if len(matched) == 1 and matched[0].spelling:
+                result["time_s"] = round(matched[0].spelling[2], 4)
+            else:
+                matched = []
+        linked.append({**result, "notes": [n.to_ref() for n in matched]})
     return linked
 
 
@@ -1256,10 +1337,7 @@ def version_changes(
         if from_manifest.number >= to_manifest.number:
             raise ValidationError("from_version", f"must be older than {to_manifest.id}")
 
-    if from_manifest.id == to_manifest.parent and to_manifest.changes is not None:
-        raw_changes = to_manifest.changes
-    else:
-        raw_changes = diff_versions(from_manifest, to_manifest)
+    raw_changes = _changes_between(from_manifest, to_manifest)
 
     batches = _load_batches(root)
     series = _load_series(versions, store)
@@ -1302,11 +1380,7 @@ def series_changes(
             continue
         parent_manifest = by_id[manifest.parent]
         try:
-            raw_changes = (
-                manifest.changes
-                if manifest.changes is not None
-                else diff_versions(parent_manifest, manifest)
-            )
+            raw_changes = _changes_between(parent_manifest, manifest)
             notes = _candidate_notes(
                 parent_manifest, manifest, versions, batches, series, store, get_cut_words,
             )

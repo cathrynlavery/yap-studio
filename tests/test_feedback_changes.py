@@ -124,6 +124,61 @@ def _synthetic_manifest(
     )
 
 
+def test_phrase_correction_requires_the_right_occurrence_and_applied_note(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from yap_studio.feedback.changes import _candidate_notes, _changes_between, _link_changes
+
+    first = _synthetic_manifest(tmp_path, "v1")
+    second = _synthetic_manifest(tmp_path, "v2")
+    old = [{"text": "Sun", "source_ids": ["a"], "start_s": 1, "end_s": 1.4},
+           {"text": "Day.", "source_ids": ["b"], "start_s": 1.4, "end_s": 2}]
+    new = [{"text": "Sunday.", "source_ids": ["a", "b"], "start_s": 1, "end_s": 2}]
+    later = {"text": "Sun", "source_ids": ["c"], "start_s": 4, "end_s": 5}
+
+    def layout(version, words):
+        version.snapshots["caption_layout"] = _write_snapshot(
+            version.path, "caption_layout.json",
+            {"captions": [{"words": words}], "caption_phrases": {version.id: []}},
+        )
+
+    layout(first, [*old, later])
+    layout(second, [*new, later])
+    cached = [{"kind": "captions", "text": "Caption lines regrouped"}]
+    second = replace(second, changes=cached)
+    changes = _changes_between(first, second)
+    assert changes == diff_versions(first, second)
+    assert len(changes) == 1 and changes[0]["text"] == "Sun Day → Sunday"
+    assert changes[0]["words"] == [["a", None], ["b", None]]
+    assert second.changes == cached
+    request = {"type": "spelling", "from": "Sun Day", "to": "Sunday"}
+    item = {"comment": {"version": "v1", "id": "c1", "kind": "fix", "target": "caption"},
+            "request": request, "disposition": "applied",
+            "operations": [{"op": "word_fix", "from": "Sun Day", "to": "Sunday"}],
+            "location": {"words": [{"id": "a"}], "start_s": 1.2, "end_s": 1.3}}
+    batch = {"id": "b1", "resulting_version": "v2", "base_version": "v1", "items": [item]}
+
+    def linked():
+        notes = _candidate_notes(first, second, (first, second), [batch], None, None, None)
+        return _link_changes(changes, notes)[0]
+
+    assert linked()["notes"][0]["id"] == "c1" and linked()["time_s"] == 1.25
+    batch["items"].append({**item, "comment": {**item["comment"], "id": "c2"}})
+    assert not linked()["notes"]
+    batch["items"].pop()
+    for key, value in [("disposition", "declined"), ("operations", []),
+                       ("request", {**request, "to": "Monday"}),
+                       ("location", {**item["location"], "words": [{"id": "c"}]}),
+                       ("location", {**item["location"], "start_s": 4, "end_s": 5})]:
+        batch["items"] = [{**item, key: value}]
+        assert not linked()["notes"]
+    layout(second, [*old, later])
+    assert diff_versions(first, second)[0]["kind"] == "captions"
+    layout(first, [*old, *old])
+    layout(second, [*new, *old])
+    assert diff_versions(first, second)[0]["kind"] == "captions"
+
+
 def test_saved_versions_record_changes_and_validate_manifest(
     feedback_project: Path,  # noqa: F811
 ) -> None:

@@ -1281,6 +1281,13 @@ function renderVersionChain() {
         text.className = 'change-text';
         text.textContent = change.text ?? '';
         line.append(text);
+        if (change.kind === 'spelling' && item.number === selectedVersion
+            && Number.isFinite(change.time_s)) {
+          line.append(makeButton(`At ${change.time_s.toFixed(2)}s`, 'link-button change-time', () => {
+            seekTime(change.time_s);
+            el.players?.scrollIntoView?.({block: 'start'});
+          }));
+        }
         const notes = Array.isArray(change.notes) ? change.notes : [];
         if (notes.length > 0) {
           for (const note of notes) {
