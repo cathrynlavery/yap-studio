@@ -126,7 +126,8 @@ def check_taste(
             for item in decisions
         ])
     pinned = {rule["id"]: rule["machine"] for rule in snapshot.rules}
-    fields = tuple(dict.fromkeys(item["field"] for item in applied))
+    fields = tuple(dict.fromkeys(item["field"] for item in applied
+                                 if item["field"] != "captions.spelling"))
     try:
         measured = measure(media, fields=fields) if fields else {}
     except YapError as exc:
@@ -136,6 +137,10 @@ def check_taste(
     for item in applied:
         identity, field = item["id"], item["field"]
         machine = pinned.get(identity)
+        if field == "captions.spelling" and machine and machine["kind"] == "spelling":
+            rows.append({**item, "status": "not_measured", "wanted": None, "measured": None,
+                         "reason": "Spelling is not measured from pixels.", "frames": []})
+            continue
         valid = (
             machine is not None and machine["kind"] == "style_field" and machine["field"] == field
         )

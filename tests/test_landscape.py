@@ -260,7 +260,10 @@ def test_horizontal_applied_taste_refuses(tmp_path: Path, monkeypatch: pytest.Mo
     from types import SimpleNamespace
 
     context = _context(tmp_path)
-    monkeypatch.setattr(context, "taste_application", lambda: SimpleNamespace(applied=("rule",)))
+    application = SimpleNamespace(applied=({"id": "r1", "field": "captions.spelling"},))
+    monkeypatch.setattr(context, "taste_application", lambda: application)
+    require_supported(context)
+    application.applied += ({"id": "r2", "field": "captions.size_px", "value": 72},)
     with pytest.raises(YapError, match="taste preferences"):
         require_supported(context)
 

@@ -228,6 +228,7 @@ def test_editing_a_spelling_does_not_approve_the_old_replacement(
     identity = propose(round_project, body, store=notes[0])[0]["id"]
     decide(round_project, identity, "approve", sentence="Ask before using this spelling.")
     assert load_taste().snapshot().rules[0]["machine"] is None
+    assert inbox_view(round_project)["proposals"][0]["machine"] is None
 
 
 @pytest.mark.parametrize("reject_first", [False, True])

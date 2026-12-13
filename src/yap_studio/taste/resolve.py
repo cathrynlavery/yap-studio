@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
 from typing import Any
 
+from yap_studio.captions import _stripped
 from yap_studio.style.loader import ResolvedStyle, resolve_style_data, unbranded
 from yap_studio.taste.model import TasteError, TasteSnapshot, validate_style_field
 from yap_studio.taste.store import load_taste
 
 
-@dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True)
 class TasteApplication:
     """A resolved style and deterministic receipt of preference decisions."""
 
@@ -23,24 +24,7 @@ class TasteApplication:
     skipped: tuple[dict[str, str], ...]
     explicit_fields: tuple[str, ...]
     enforced: tuple[dict[str, str], ...] = ()
-    spellings: tuple[tuple[str, str], ...] = ()
-
-    def caption_fixes(self, project: dict[str, str]) -> dict[str, str]:
-        """Keep explicit project edits and skip conflicting normalized spellings."""
-        if not self.spellings:
-            return project
-        from yap_studio.captions import _stripped
-
-        local = {tuple(map(_stripped, source.split())) for source in project}
-        choices: dict[tuple[str, ...], set[str]] = {}
-        for source, replacement in self.spellings:
-            key = tuple(map(_stripped, source.split()))
-            if not all(key) or any(part and part == key[i:i + len(part)]
-                                   for part in local for i in range(len(key))):
-                continue
-            choices.setdefault(key, set()).add(replacement)
-        return {**project, **{" ".join(key): next(iter(values))
-                              for key, values in choices.items() if len(values) == 1}}
+    caption_fixes: dict[str, str] = dataclasses.field(default_factory=dict, repr=False)
 
     def pin(self) -> dict[str, Any]:
         """Return render identities and decisions without preference content."""
@@ -67,12 +51,23 @@ class TasteApplication:
         }
 
 
+def _overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    """A project phrase can start before, within or at the end of a saved phrase."""
+    for offset in range(1 - len(right), len(left)):
+        i, j = max(0, offset), max(0, -offset)
+        size = min(len(left) - i, len(right) - j)
+        if left[i:i + size] == right[j:j + size]:
+            return True
+    return False
+
+
 def apply_taste(
     style: ResolvedStyle,
     snapshot: TasteSnapshot | None = None,
     *,
     tags: Collection[str] = (),
     explicit: Mapping[str, Any] | None = None,
+    word_fixes: Mapping[str, str] | None = None,
 ) -> TasteApplication:
     """Apply applicable style rules, then validated project instructions."""
     if snapshot is None:
@@ -87,7 +82,7 @@ def apply_taste(
     )
     skipped = []
     enforced = []
-    spellings = []
+    spellings: dict[tuple[str, ...], list[dict]] = {}
     candidates: dict[str, list[dict[str, Any]]] = {}
     tag_set = set(tags)
     for rule in sorted(snapshot.rules, key=lambda rule: rule["id"]):
@@ -96,7 +91,8 @@ def apply_taste(
         if machine is None:
             reason = "followed_by_agent"
         elif machine["kind"] == "spelling" and condition is None:
-            spellings.append((machine["from"], machine["to"]))
+            key = tuple(map(_stripped, machine["from"].split()))
+            spellings.setdefault(key, []).append(rule)
             continue
         elif machine["kind"] == "placement":
             if condition is None or (condition["tags"]
@@ -118,6 +114,19 @@ def apply_taste(
             validate_style_field(machine["field"], machine["value"], f"taste.{rule['id']}.machine")
             candidates.setdefault(machine["field"], []).append(rule)
     applied = []
+    fixes = dict(word_fixes or {})
+    if spellings:
+        local = [tuple(map(_stripped, source.split())) for source in fixes]
+        for key, rules in spellings.items():
+            if any(_overlap(key, part) for part in local):
+                reason = "project_override"
+            elif not all(key) or len({rule["machine"]["to"] for rule in rules}) != 1:
+                reason = "conflict"
+            else:
+                fixes[" ".join(key)] = rules[0]["machine"]["to"]
+                applied.extend({"id": rule["id"], "field": "captions.spelling"} for rule in rules)
+                continue
+            skipped.extend({"id": rule["id"], "reason": reason} for rule in rules)
     for field, rules in sorted(candidates.items()):
         ordered = sorted(
             rules,
@@ -151,5 +160,5 @@ def apply_taste(
         tuple(sorted(skipped, key=lambda item: item["id"])),
         tuple(sorted(overrides)),
         tuple(enforced),
-        tuple(spellings),
+        fixes,
     )

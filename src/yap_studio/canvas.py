@@ -78,7 +78,7 @@ def require_supported(context: ProjectContext,
         unsupported("3D camera captions", "Set captions.camera_3d to false in the style")
     if style["hook"]["style"] == "text_hook":
         unsupported("text hooks", "Choose a style without text_hook")
-    if context.taste_application().applied:
+    if any(item["field"] != "captions.spelling" for item in context.taste_application().applied):
         unsupported("applied taste preferences", "Disable the applied taste preferences")
     if lanes is None:
         from yap_studio.stages.timeline import _lanes

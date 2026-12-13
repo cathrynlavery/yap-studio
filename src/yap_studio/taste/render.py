@@ -40,13 +40,14 @@ def render_style(
     explicit: Mapping[str, Any] | None = None,
     tags: Collection[str] = (),
     snapshot: TasteSnapshot | None = None,
+    word_fixes: Mapping[str, str] | None = None,
 ) -> TasteApplication:
     """Apply base style, then approved taste rules, then project instructions.
 
     Schema limits always hold, including engine limits and style identity.
     """
     style = spec if isinstance(spec, ResolvedStyle) else resolve(spec)
-    return apply_taste(style, snapshot, tags=tags, explicit=explicit)
+    return apply_taste(style, snapshot, tags=tags, explicit=explicit, word_fixes=word_fixes)
 
 
 def _matches(value: Any, pattern: re.Pattern[str]) -> bool:

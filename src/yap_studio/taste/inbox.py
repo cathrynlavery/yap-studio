@@ -162,6 +162,7 @@ def _view(bodies: list[dict], decisions: list[dict]) -> dict:
                 "rule": None, "decided_at": None, "decided_here": False}
         if rule is not None:
             item.update(state=rule["status"], edited=target != identity,
+                        machine=copy.deepcopy(rule["machine"]),
                         rule={key: rule[key] for key in (
                             "id", "sentence", "status", "approved_revision", "ended_revision"
                         )}, decided_at=rule["ended_at"] or rule["approved_at"])

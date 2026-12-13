@@ -37,27 +37,40 @@ REQUEST = {"type": "spelling", "from": "tail net", "to": "tailnet"}
 def test_reuse_needs_explicit_approval_and_respects_conflicts_and_revocation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from yap_studio.taste.check import check_taste
     from yap_studio.taste.render import render_style
     from yap_studio.taste.store import approve_proposal, revoke
 
     monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "preferences"))
     body = spelling_proposal(wrong="tail net", right="Tailnet", media_sha256="a" * 64,
                              comment=spelling_note(), fps=None)
-    assert not render_style().caption_fixes({})
+    assert not render_style().caption_fixes
     rule = approve_proposal(body).rule
     app = render_style()
-    assert app.caption_fixes({}) == {"tail net": "Tailnet"}
-    assert "Tailnet" not in json.dumps(app.pin())
-    for overrides in ({"Tail Net": "other"}, {"net": "nets"}):
-        assert app.caption_fixes(overrides) == overrides
+    assert app.caption_fixes == {"tail net": "Tailnet"}
+    assert app.pin()["applied"] == [{"id": rule["id"], "field": "captions.spelling"}]
+    assert "tail" not in json.dumps(app.pin()).lower()
+    report = check_taste(tmp_path / "unused.mp4", app.pin())
+    assert not report.findings and report.rules[0]["status"] == "not_measured"
+    for overrides in ({"Tail Net": "other"}, {"net": "nets"}, {"net work": "network"},
+                      {"long tail": "longtail"}, {"long tail net work": "network"}):
+        local = render_style(word_fixes=overrides)
+        assert local.caption_fixes == overrides
+        assert local.pin()["applied"] == []
+        assert local.pin()["skipped"] == [{"id": rule["id"], "reason": "project_override"}]
+    assert render_style(word_fixes={"nettle": "Nettle"}).caption_fixes["tail net"] == "Tailnet"
     other = spelling_proposal(wrong="Tail NET", right="TNet", media_sha256="b" * 64,
                               comment=spelling_note(), fps=None)
     conflict = approve_proposal(other).rule
-    assert not render_style().caption_fixes({})
+    blocked = render_style()
+    assert not blocked.caption_fixes
+    assert blocked.pin()["skipped"] == [
+        {"id": key, "reason": "conflict"} for key in sorted([rule["id"], conflict["id"]])
+    ]
     revoke(conflict["id"])
-    assert render_style().caption_fixes({}) == {"tail net": "Tailnet"}
+    assert render_style().caption_fixes == {"tail net": "Tailnet"}
     revoke(rule["id"])
-    assert not render_style().caption_fixes({})
+    assert not render_style().caption_fixes
 
 
 def test_regression_carried_spelling_does_not_overwrite_new_revision(

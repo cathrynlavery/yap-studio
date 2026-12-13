@@ -81,7 +81,7 @@ def snapshot(context: ProjectContext) -> CameraSnapshot:
     words = context.json("cut/cut-words.json")["words"]
     vocabulary = tuple(list_words())
     gaps = [(item.start_s, item.end_s) for item in timeline.elements if item.kind == "caption_gap"]
-    fixes = context.taste_application().caption_fixes(context.project.word_fixes)
+    fixes = context.taste_application().caption_fixes
     words = display_words(words, style["captions"], word_fixes=fixes,
                           word_text_fixes=context.project.word_text_fixes,
                           vocabulary=vocabulary, gaps=gaps)
