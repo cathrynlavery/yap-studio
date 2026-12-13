@@ -22,6 +22,7 @@ export function machineText(machine) {
     return `Cuts the filler word "${machine.word}" ${position}`;
   }
   if (machine?.kind === 'placement') return `Keeps ${machine.layer} clear of the face`;
+  if (machine?.kind === 'spelling') return `Future captions use “${machine.to}” for “${machine.from}”`;
   return '';
 }
 

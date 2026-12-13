@@ -220,6 +220,16 @@ def test_reject_is_snapshot_neutral_idempotent_and_can_reopen(
     assert [entry["action"] for entry in _ledger(root)] == ["rejected", "approved"]
 
 
+def test_editing_a_spelling_does_not_approve_the_old_replacement(
+    round_project: Path, notes: tuple,
+) -> None:
+    body = {**_proposal(), "sentence": "Spell tail net as Tailnet.",
+            "machine": {"kind": "spelling", "from": "tail net", "to": "Tailnet"}}
+    identity = propose(round_project, body, store=notes[0])[0]["id"]
+    decide(round_project, identity, "approve", sentence="Ask before using this spelling.")
+    assert load_taste().snapshot().rules[0]["machine"] is None
+
+
 @pytest.mark.parametrize("reject_first", [False, True])
 def test_edit_approves_new_wording_rejects_original_and_revokes_target(
     round_project: Path, notes: tuple, reject_first: bool,

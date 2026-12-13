@@ -23,6 +23,24 @@ class TasteApplication:
     skipped: tuple[dict[str, str], ...]
     explicit_fields: tuple[str, ...]
     enforced: tuple[dict[str, str], ...] = ()
+    spellings: tuple[tuple[str, str], ...] = ()
+
+    def caption_fixes(self, project: dict[str, str]) -> dict[str, str]:
+        """Keep explicit project edits and skip conflicting normalized spellings."""
+        if not self.spellings:
+            return project
+        from yap_studio.captions import _stripped
+
+        local = {tuple(map(_stripped, source.split())) for source in project}
+        choices: dict[tuple[str, ...], set[str]] = {}
+        for source, replacement in self.spellings:
+            key = tuple(map(_stripped, source.split()))
+            if not all(key) or any(part and part == key[i:i + len(part)]
+                                   for part in local for i in range(len(key))):
+                continue
+            choices.setdefault(key, set()).add(replacement)
+        return {**project, **{" ".join(key): next(iter(values))
+                              for key, values in choices.items() if len(values) == 1}}
 
     def pin(self) -> dict[str, Any]:
         """Return render identities and decisions without preference content."""
@@ -69,6 +87,7 @@ def apply_taste(
     )
     skipped = []
     enforced = []
+    spellings = []
     candidates: dict[str, list[dict[str, Any]]] = {}
     tag_set = set(tags)
     for rule in sorted(snapshot.rules, key=lambda rule: rule["id"]):
@@ -76,6 +95,9 @@ def apply_taste(
         reason = None
         if machine is None:
             reason = "followed_by_agent"
+        elif machine["kind"] == "spelling" and condition is None:
+            spellings.append((machine["from"], machine["to"]))
+            continue
         elif machine["kind"] == "placement":
             if condition is None or (condition["tags"]
                                      and set(condition["tags"]).issubset(tag_set)):
@@ -129,4 +151,5 @@ def apply_taste(
         tuple(sorted(skipped, key=lambda item: item["id"])),
         tuple(sorted(overrides)),
         tuple(enforced),
+        tuple(spellings),
     )

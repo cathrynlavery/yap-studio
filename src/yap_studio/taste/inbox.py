@@ -225,7 +225,11 @@ def decide(
                         "Only a pending or rejected proposal can be edited.",
                         code="taste_not_pending", suggested_action="Leave a new review note.",
                     )
-                edited_body = validate_body({**body, "sentence": wording})
+                edited = {**body, "sentence": wording}
+                if (body.get("machine") or {}).get("kind") == "spelling":
+                    # Edited prose cannot authorize the old replacement.
+                    edited["machine"] = None
+                edited_body = validate_body(edited)
                 target, ledger_action = rule_id(edited_body), "edited"
             else:
                 if state == "approved":
