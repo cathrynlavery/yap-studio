@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from test_feedback_batch import _json
 from test_feedback_batch import feedback_project as feedback_project
-from test_feedback_versions import _render_media
+from test_feedback_versions import _render_media, _verified_final
 from test_workspace import _module
 
 from yap_studio.homepage import state
@@ -330,10 +330,7 @@ def test_real_versions_feedback_final_and_approval(feedback_project, tmp_path):
     assert view.snapshot()["projects"][0]["phase"] == "cut_ready"
     _json(project / "feedback/b1.json", {})
     assert view.snapshot()["projects"][0]["phase"] == "revising"
-    final = project / "final/final.mp4"
-    final.parent.mkdir()
-    _render_media(final, 120, label="synthetic final")
-    saved = save_version(project, media=final)
+    saved = save_version(project, media=_verified_final(project))
     result = view.snapshot()["projects"][0]
     assert result["phase"] == "final_ready"
     assert [v["final"] for v in result["versions"]] == [False, True]

@@ -164,6 +164,18 @@ def _render_media(
     subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=60, check=True)
 
 
+def _verified_final(root: Path) -> Path:
+    final = root / "final/final.mp4"
+    final.parent.mkdir()
+    _render_media(final, 120, label="synthetic final")
+    _json(root / "final/receipt.json", {
+        "schema": "yap-studio/stage-receipt@1", "status": "verified", "inputs": {},
+        "outputs": [{"path": "final/final.mp4", "sha256": sha256_file(final)}],
+        "verify": {"status": "pass", "findings": []},
+    })
+    return final
+
+
 def _manual_final(root: Path, *, text: str = "A caption", frames: int = 120) -> Path:
     name = json.loads((root / "project.json").read_text())["name"]
     final = root / "final" / f"{name}.mp4"
