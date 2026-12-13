@@ -207,6 +207,13 @@ saves the verified final with its caption and card windows, as `run` does, when 
 made from the current cut, captions and graphics. Otherwise it saves `cut/cut.mp4` and
 says when it left a final out.
 
+Open **Final video** by the approval button to see repeated warnings or failures grouped
+by check. Select the time to jump to the first example. Warnings allow approval. Failed
+checks block it. After approval, **Download check report** includes every finding, the
+saved video's SHA-256 and separate cut checks for the joins. Older finals with only cut
+checks keep their original evidence and approvals. They cannot receive a new approval
+without matching final checks.
+
 A Fix note about Whole video can be replied `changed` in a later saved version,
 even if its pinned frame did not change. The note's own version is refused.
 Notes about a moment still need a measured change or recorded edit at that moment.

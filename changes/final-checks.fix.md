@@ -1,0 +1,1 @@
+- Review, approval and the downloaded check report use the checks saved for the exact final video. Repeated problems link to their first occurrence.

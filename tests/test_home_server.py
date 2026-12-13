@@ -529,17 +529,14 @@ def test_open_approved_video_on_this_mac(home, monkeypatch):
 
 @pytest.fixture
 def approved_home(home_story):
-    from test_feedback_versions import _json, _render_media
+    from test_feedback_versions import _json, _verified_final
 
     from yap_studio.feedback.release import approve
     from yap_studio.feedback.versions import save_version
 
     project = home_story.workspace / "projects/demo"
     _json(project / "cut/verify.json", {"status": "PASS", "findings": []})
-    final = project / "final/final.mp4"
-    final.parent.mkdir()
-    _render_media(final, 120, label="synthetic final")
-    saved = save_version(project, media=final)
+    saved = save_version(project, media=_verified_final(project))
     approve(project, saved.id)
     return home_story, saved
 

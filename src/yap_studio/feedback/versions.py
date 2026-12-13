@@ -450,7 +450,7 @@ def _manifest(path: Path) -> VersionManifest:
         # Earlier versions have no delivery evidence or saved check report.
         for optional in (
             "voice_envelope", "verify", "caption_layout", "brief", "brief_checks", "text_hook",
-            "music", "grade",
+            "music", "grade", "final_verify",
         ):
             if isinstance(data["snapshots"], dict) and optional in data["snapshots"]:
                 snapshot_keys.add(optional)
@@ -459,6 +459,8 @@ def _manifest(path: Path) -> VersionManifest:
             _snapshot(snapshots["voice_envelope"], "voice-envelope.json")
         if snapshots.get("verify") is not None:
             _snapshot(snapshots["verify"], "verify.json")
+        if snapshots.get("final_verify") is not None:
+            _snapshot(snapshots["final_verify"], "media.verify.json")
         if snapshots.get("caption_layout") is not None:
             _snapshot(snapshots["caption_layout"], "caption_layout.json")
         if snapshots.get("brief") is not None:
@@ -631,6 +633,40 @@ def _refuse_pilot_media(root: Path, media: Path) -> None:
             f"{reference} is a pilot render ({label}); pilots are never saved as versions.",
             suggested_action="Render the full final with yap-studio assemble, then save it.",
         )
+
+
+def final_verification(root: Path, source: str, digest: str) -> dict | None:
+    """Bind assembly checks to the saved output and, when present, the verifier input."""
+    if not source.startswith("final/"):
+        return None
+    receipt = read_receipt(root / "final") or {}
+    report = receipt.get("verify")
+    outputs = receipt.get("outputs")
+    if (receipt.get("status") != "verified" or not isinstance(report, dict)
+            or not isinstance(outputs, list)
+            or [row.get("sha256") for row in outputs
+                if isinstance(row, dict) and row.get("path") == source] != [digest]):
+        return None
+    if "receipt" in report:
+        nested = report["receipt"]
+        inputs = nested.get("inputs") if isinstance(nested, dict) else None
+        if (not isinstance(inputs, list) or not inputs or not isinstance(inputs[0], dict)
+                or inputs[0].get("sha256") != digest):
+            return None
+    _strip_local_paths(report)
+    return report
+
+
+def _strip_local_paths(report: dict) -> None:
+    """Keep temporary and source directories off the review link."""
+    files = [report.get("media"), report.get("edit_list")]
+    receipt = report.get("receipt")
+    for rows in (report.get("sources"), receipt.get("inputs") if isinstance(receipt, dict) else []):
+        if isinstance(rows, list):
+            files.extend(rows)
+    for item in files:
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            item["path"] = Path(item["path"]).name
 
 
 def save_version(
@@ -902,14 +938,15 @@ def save_version(
                 if not isinstance(report, dict):
                     raise InputError("qa/report.json", "expected a JSON object")
                 qa["status"] = report.get("status")
+            final_report = final_verification(root, source_ref, media_copy["sha256"])
+            if final_report is not None:
+                target = temporary / "media.verify.json"
+                target.write_text(json.dumps(final_report, indent=2, allow_nan=False) + "\n",
+                                  encoding="utf-8")
+                snapshots["final_verify"] = {"file": target.name, "sha256": sha256_file(target)}
             if project.shape == "horizontal" and source_ref.startswith("final/"):
-                final_receipt = read_receipt(root / "final") or {}
-                bound = (final_receipt.get("status") == "verified"
-                         and any(row.get("path") == source_ref and row.get("sha256") == source_hash
-                                 for row in final_receipt.get("outputs", [])))
-                final_report = final_receipt.get("verify", {}) if bound else {}
-                text = final_report.get("youtube_chapters")
-                report = dict(report if qa else final_report)
+                text = (final_report or {}).get("youtube_chapters")
+                report = dict(report if qa else {"status": (final_report or {}).get("status")})
                 report.pop("youtube_chapters", None)
                 if text:
                     report["youtube_chapters"] = text
@@ -985,14 +1022,19 @@ def _snapshot_json(manifest: VersionManifest, key: str) -> object:
 
 
 def version_report(manifest: VersionManifest) -> dict | None:
-    """Read hash-checked QA and cut reports with a normalized top-level status."""
+    """Use the saved final checks for a final. Keep cut evidence for join navigation."""
     qa = _snapshot_json(manifest, "qa") if manifest.qa is not None else None
-    verify = _snapshot_json(manifest, "verify") if manifest.snapshots.get("verify") else None
-    if qa is None and verify is None:
+    cut = _snapshot_json(manifest, "verify") if manifest.snapshots.get("verify") else None
+    final = (_snapshot_json(manifest, "final_verify")
+             if manifest.snapshots.get("final_verify") else None)
+    if qa is None and cut is None and final is None:
         return None
-    for name, report in (("qa", qa), ("verify", verify)):
+    for name, report in (("qa", qa), ("verify", cut), ("final_verify", final)):
         if report is not None and not isinstance(report, dict):
             raise InputError(str(manifest.path), f"{name} report must be a JSON object")
+        if report is not None:
+            _strip_local_paths(report)
+    verify = final if final is not None else cut
     statuses = {}
     for name, report in (("qa", qa), ("verify", verify)):
         if report is not None:
@@ -1001,9 +1043,14 @@ def version_report(manifest: VersionManifest) -> dict | None:
             statuses[name] = normalized if normalized in {"pass", "warn", "fail"} else None
     valid = [value for value in statuses.values() if value is not None]
     worst = max(valid, key={"pass": 0, "warn": 1, "fail": 2}.__getitem__) if valid else None
-    return {"status": worst if all(statuses.values()) else None, "statuses": statuses,
-            "subject": "render" if manifest.media["source"] == "cut/cut.mp4" else "cut",
-            "qa": qa, "verify": verify}
+    result = {"status": worst if all(statuses.values()) else None, "statuses": statuses,
+              "subject": "render" if manifest.media["source"] == "cut/cut.mp4" else "cut",
+              "qa": qa, "verify": verify}
+    if final is not None:
+        result.update(subject="final", media_sha256=manifest.media["sha256"], cut=cut)
+    elif manifest.media["source"].startswith("final/"):
+        result["status"] = None
+    return result
 
 
 def complete_pending_rollback(project_dir: Path) -> dict | None:
