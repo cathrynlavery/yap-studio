@@ -414,6 +414,8 @@ def test_final_evidence_is_frozen_and_reruns_require_same_checks(project: Path, 
     path = project / "final/receipt.json"
     receipt = json.loads(path.read_bytes())
     check = {"status": "warn", "findings": [{"severity": "warn", "message": "Low caption"}]}
+    check["receipt"] = {"inputs": [{"sha256": sha256_file(final)}, {"sha256": "a" * 64}],
+                        "started_at": "before", "ended_at": "after", "duration_s": 1}
     if shape == "horizontal":
         check["youtube_chapters"] = "0:00 Opening"
     receipt["verify"] = check
@@ -429,6 +431,14 @@ def test_final_evidence_is_frozen_and_reruns_require_same_checks(project: Path, 
     assert approval["report_status"] == "warn"
     state = {"final": version.media["source"]}
     assert _version(project, state) == (True, "v1")
+    check["receipt"].update(started_at="later", ended_at="latest", duration_s=2)
+    _json(path, receipt)
+    assert _version(project, state) == (True, "v1")
+    check["receipt"]["inputs"][1]["sha256"] = "b" * 64
+    _json(path, receipt)
+    with pytest.raises(VersionError, match="checks differ"):
+        _version(project, state)
+    check["receipt"]["inputs"][1]["sha256"] = "a" * 64
     check["findings"][0]["message"] = "Different warning"
     _json(path, receipt)
     with pytest.raises(VersionError, match="checks differ"):

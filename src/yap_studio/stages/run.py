@@ -269,6 +269,15 @@ def save_final(
         return save_version(root, media=final, note=note, layers=layers)
 
 
+def _check_results(report: dict) -> dict:
+    """Ignore only the verifier's wall clock, keeping media duration and input hashes."""
+    record = report.get("receipt")
+    if not isinstance(record, dict):
+        return report
+    timing = {"started_at", "ended_at", "duration_s"}
+    return {**report, "receipt": {k: v for k, v in record.items() if k not in timing}}
+
+
 def _version(root: Path, state: dict[str, Any]) -> tuple[bool, str]:
     """Save the verified final and its layer windows unless it is already the newest version."""
     from yap_studio.covers.options import make_options
@@ -285,7 +294,8 @@ def _version(root: Path, state: dict[str, Any]) -> tuple[bool, str]:
         saved = previous[-1]
         report = version_report(saved)
         current = final_verification(root, state["final"], saved.media["sha256"])
-        if (not report or report["subject"] != "final" or report["verify"] != current):
+        if (not report or report["subject"] != "final" or current is None
+                or _check_results(report["verify"]) != _check_results(current)):
             raise VersionError(
                 f"The video matches {saved.id}, but its final checks differ or are missing.",
                 suggested_action="Compare the assembly receipt with the saved checks. "
