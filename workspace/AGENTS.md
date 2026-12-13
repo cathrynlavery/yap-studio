@@ -327,6 +327,21 @@ the creator supplied, stock clips they approve on a pick sheet when the video's 
 include stock, or generated pictures they approve on a cost sheet after saying yes to imagery
 for this video.
 
+Before story review, check `cut/verify.json` for a `join.words` finding with a measured
+`suggested_offset_s`. Skip protected material, deliberate pauses and edges with an
+explicit offset. On a disposable project copy, try the suggestion once at that edge.
+Set `from.offset_s` for the first word or `to.offset_s` for the last, then rerun
+`yap-studio cut DIR`. Compare the ordered IDs, text and segments in `cut/cut-words.json`
+and both reports. A cleared warning alone proves little. Check the words heard at
+the join in `detail.relisten` and any new `join.listen` advice.
+
+Listen to both joins in random order without labels, including the surrounding sentence.
+Only carry the offset back and recheck if the join sounds cleaner, every syllable and
+word survives, the measured problem clears and checks pass without new issues. If you
+cannot listen or evidence conflicts, keep the original and flag the precise join for
+editor review. In the version note give the time, what you kept and why. Never bypass
+a failed check.
+
 Show the story cut to the creator before building the final. Stop for their review of the
 cut and apply their notes. The review opens in the browser on this Mac; its phone link is
 for watching on a phone. If a note could refer to
