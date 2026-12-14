@@ -234,7 +234,7 @@ projects, exports, workspace zips or feedback reports.
 
 Timeline element kinds include `title`, `chapter`, `graphic`, `insert`, `overlay`,
 `background`, `zoom`, `transition`, `caption_gap`, `music_level`, `moment`,
-`grade_compare` and `sound`. Use `sound` only when the creator asks for a sound at
+`grade_compare`, `sound` and `webcam`. Use `sound` only when the creator asks for a sound at
 a moment. It has an agent lane, a `start` anchor and a soft or extras kit `sound`
 name, with optional `gain_db` from -12 to 6 and `align` set to `start` or `peak`.
 It has no end anchor or hold. See [Sound effects](audio.md#sound-effects).
@@ -442,6 +442,47 @@ and blocks only the final.
 
 After adding or dropping a box, run `yap-studio run DIR` (or `yap-studio assemble DIR`) to
 re-render the final video with the updated blur plan.
+
+## Webcam in a corner
+
+A screen recording can carry a second recording of you from a webcam. The screen fills the
+picture and you sit in a rounded box in a corner. Start the project with both files:
+
+```sh
+python3 new_project.py SCREEN --webcam WEBCAM --shape horizontal
+yap-studio init DIR --take SCREEN --webcam WEBCAM
+```
+
+- The two recordings are lined up by their sound, so both need the same speech on them. If
+  either is silent or they do not match, init stops and says to record with sound on both or
+  to pass `--webcam-offset SECONDS` (webcam time minus screen time).
+- The transcript and the final use whichever recording sounds better. `init` prints the offset
+  and the choice, for example `Webcam: offset +0.700s, sound from webcam`.
+- A webcam project is a `screen_recording` with one take. Horizontal 1920 × 1080 is the usual
+  shape; vertical fits the whole screen in the frame and puts the box in a corner.
+- The box sits bottom right for the whole video unless the timeline says otherwise. Captions in
+  a bottom-corner window move up to clear the box, and cards and titles keep off it.
+
+To change the layout for a stretch, add an agent-lane `webcam` element with `start` and `end`:
+
+```json
+{
+  "schema": "yap-studio/timeline@1",
+  "elements": [
+    {
+      "id": "agent-cam-left", "kind": "webcam", "lane": "agent",
+      "start": {"word": "t1:20"}, "end": {"word": "t1:26"},
+      "layout": "corner", "corner": "top_left"
+    }
+  ]
+}
+```
+
+- `layout` is `corner`, `full` (the webcam fills the picture) or `off` (screen only).
+- `corner` is `bottom_right`, `bottom_left`, `top_right` or `top_left`.
+- Webcam elements cannot overlap. Outside them the box goes back to bottom right.
+- `yap-studio webcam corners DIR` measures how busy each corner of the screen is and suggests
+  the quietest one. Add `--json` for the scores.
 
 ## Assemble and pilot renders
 

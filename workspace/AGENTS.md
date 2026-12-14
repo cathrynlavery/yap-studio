@@ -256,8 +256,9 @@ the creator can change it. If `yap-studio status DIR` says B-roll is not chosen 
 - `screen_recording`: the screen recording is the picture. If it has the creator's voice, it is
   the take: follow Edit this video. Default a computer recording to horizontal and a phone recording to vertical using its display dimensions; the creator can change it. Horizontal screen effects are coming soon; phase 1 uses a plain talking-head cut of the recording. Keys, passwords and other secrets on screen are blurred automatically; to fix a miss run `yap-studio blur add DIR --start 3.2 --end 7 --box 60 790 960 90` (seconds, then x, y, width and height in output pixels), and to undo a wrong one run `yap-studio blur drop DIR ID`. If the voice is
   a separate audio memo, follow Make a voiceover video and cover every frame with the screen
-  recording as inserts, cropped to the part that matters. The creator small in a corner over the
-  screen is not in this version yet. Say so plainly and offer voice only.
+  recording as inserts, cropped to the part that matters. To put the creator in a corner over the
+  screen, run `python3 new_project.py SCREEN --webcam WEBCAM` and follow
+  [Webcam in a corner](https://github.com/cathrynlavery/yap-studio/blob/main/docs/editing.md#webcam-in-a-corner).
 
 B-roll comes only from the video's `broll_sources`, which `yap-studio status DIR` shows: `folder`
 is the inbox or a folder the creator points to, `album` is a Photos album through

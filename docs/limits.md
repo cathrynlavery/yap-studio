@@ -34,6 +34,9 @@ What version 1 does not do yet, and what it never judges.
   Finished horizontal projects support 1280x720 YouTube thumbnails with `yap-studio cover`.
   Style/gallery samples remain vertical. Use the review page for final horizontal playback.
   Standalone `verify` also accepts other shapes and can check their platform rules.
+- A webcam over a screen recording is set up from the command line or by the agent
+  (`--webcam FILE`); the home page does not take a webcam file yet. Faces are not measured
+  while the webcam fills the picture, and only one take can carry a webcam.
 - The word-based filler and restart rules are English only. For other project
   languages, `fillers` proposes pauses only.
 - Person cutout and face detection use macOS Vision and the Xcode command line
