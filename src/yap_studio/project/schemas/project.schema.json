@@ -443,6 +443,14 @@
           },
           "voiceover": {
             "type": "boolean"
+          },
+          "webcam": {
+            "minLength": 1,
+            "pattern": "^[^\\u0000]+$",
+            "type": "string"
+          },
+          "webcam_offset_s": {
+            "type": "number"
           }
         },
         "required": [

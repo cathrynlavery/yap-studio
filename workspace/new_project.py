@@ -169,27 +169,34 @@ def _engine() -> str:
 
 def start(root: Path = ROOT, takes: list[str] | None = None, newest: int = 1, *,
           video_type: str | None = None, broll_sources: list[str] | None = None,
-          shape: str = "vertical") -> Path:
+          shape: str = "vertical", webcam: str | None = None) -> Path:
     """Initialize a fresh project with copied takes and record their identities."""
     with _project_lock(root / "projects"):
         return _start_locked(root, takes, newest,
                              video_type=video_type, broll_sources=broll_sources,
-                             shape=shape)
+                             shape=shape, webcam=webcam)
+
+
+def _resolve_inbox(
+    root: Path, available: list[Path], name: str, *, label: str = "Take"
+) -> Path:
+    by_name = {path.name: path for path in available}
+    source = by_name.get(Path(name).name)
+    named = Path(name)
+    supplied = named if named.is_absolute() else root / named
+    if (source is None or (named.parent != Path(".")
+                          and supplied.resolve() != source.resolve())):
+        names = ", ".join(sorted(by_name)) or "none"
+        raise ValueError(f"{label} {name!r} is not in inbox/. Takes there: {names}.")
+    return source
 
 
 def _select(root: Path, available: list[Path], used: dict,
             takes: list[str] | None, newest: int) -> list[Path]:
     if takes:
-        by_name = {path.name: path for path in available}
         selected = []
         for name in takes:
-            source = by_name.get(Path(name).name)
-            named = Path(name)
-            supplied = named if named.is_absolute() else root / named
-            if (source is None or (named.parent != Path(".")
-                                  and supplied.resolve() != source.resolve())):
-                names = ", ".join(sorted(by_name)) or "none"
-                raise ValueError(f"Take {name!r} is not in inbox/. Takes there: {names}.")
+            source = _resolve_inbox(root, available, name)
             if source in selected:
                 raise ValueError(f"Take {source.name!r} was named twice.")
             selected.append(source)
@@ -208,16 +215,48 @@ def _select(root: Path, available: list[Path], used: dict,
 
 def _start_locked(root: Path, takes: list[str] | None, newest: int, *,
                   video_type: str | None = None, broll_sources: list[str] | None = None,
-                  shape: str = "vertical") -> Path:
+                  shape: str = "vertical", webcam: str | None = None) -> Path:
     if shape not in {"vertical", "horizontal"}:
         raise ValueError("Use --shape vertical or --shape horizontal.")
+    if webcam is not None:
+        if video_type is None:
+            video_type = "screen_recording"
+        elif video_type != "screen_recording":
+            raise ValueError(
+                "A webcam recording needs screen_recording. Use --type screen_recording."
+            )
     if shape == "horizontal":
-        if video_type not in (None, "talking_head"):
-            raise ValueError("Horizontal videos need a talking head. Use --type talking_head.")
+        if video_type not in (None, "talking_head", "screen_recording"):
+            raise ValueError(
+                "Horizontal videos support talking_head or screen_recording. "
+                "Use --type talking_head or --type screen_recording."
+            )
     inbox = root / "inbox"
     used = _used(inbox)
-    selected = _select(root, _inbox_takes(inbox), used, takes, newest)
+    available = _inbox_takes(inbox)
+    webcam_source: Path | None = None
+    if webcam is not None:
+        webcam_source = _resolve_inbox(root, available, webcam, label="Webcam")
+        if _kind(webcam_source) != "take":
+            raise ValueError(f"Webcam {webcam_source.name!r} is not a video file.")
+        if takes:
+            selected = _select(root, available, used, takes, newest)
+            if webcam_source in selected:
+                raise ValueError(f"{webcam_source.name!r} cannot be both a take and --webcam.")
+            if len(selected) != 1:
+                raise ValueError("A webcam recording needs exactly one screen recording take.")
+        else:
+            if newest != 1:
+                raise ValueError("A webcam recording needs exactly one screen recording take.")
+            selected = _select(
+                root, [path for path in available if path != webcam_source], used, None, 1
+            )
+    else:
+        selected = _select(root, available, used, takes, newest)
     kinds = [_kind(source) for source in selected]
+    if webcam_source is not None and "memo" in kinds:
+        raise ValueError("A webcam recording cannot use an audio memo. "
+                         "Use a video take from inbox/.")
     if shape == "horizontal" and "memo" in kinds:
         raise ValueError("Horizontal videos cannot use audio memos. Use video takes from inbox/.")
     if len(set(kinds)) > 1:
@@ -249,7 +288,8 @@ def _start_locked(root: Path, takes: list[str] | None, newest: int, *,
         copies = destination / "takes"
         copies.mkdir()
         identities = []
-        for source in selected:
+        to_copy = [*selected, *([webcam_source] if webcam_source is not None else [])]
+        for source in to_copy:
             before = source.stat()
             shutil.copy2(source, copies / source.name)
             after = source.stat()
@@ -261,8 +301,11 @@ def _start_locked(root: Path, takes: list[str] | None, newest: int, *,
         for source in selected:
             command.extend(["--voiceover" if kinds[0] == "memo" else "--take",
                             str(copies / source.name)])
+        if webcam_source is not None:
+            command.extend(["--webcam", str(copies / webcam_source.name)])
         if shape == "horizontal":
-            command.extend(["--shape", "horizontal", "--video-type", "talking_head",
+            chosen_type = video_type or "talking_head"
+            command.extend(["--shape", "horizontal", "--video-type", chosen_type,
                             "--style", "preset:clean_minimal"])
             for source in broll_sources or ["none"]:
                 command.extend(["--broll", source])
@@ -455,6 +498,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--type", choices=VIDEO_TYPES)
     parser.add_argument("--broll", action="append", choices=BROLL_SOURCES)
     parser.add_argument("--shape", choices=("vertical", "horizontal"), default="vertical")
+    parser.add_argument("--webcam", metavar="NAME")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -464,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("Do not combine --type or --broll with --name or --add.")
         if (args.name or args.add) and args.shape != "vertical":
             raise ValueError("Do not combine --shape horizontal with --name or --add.")
+        if (args.name or args.add) and args.webcam is not None:
+            raise ValueError("Do not combine --webcam with --name or --add.")
         if args.name:
             if args.takes:
                 raise ValueError("Do not pass take names with --name.")
@@ -473,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             destination = start(ROOT, args.takes, args.newest,
                                 video_type=args.type, broll_sources=args.broll,
-                                shape=args.shape)
+                                shape=args.shape, webcam=args.webcam)
         if args.json:
             names = []
             if not args.name:

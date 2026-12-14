@@ -7,7 +7,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 
 | Command | What it does |
 | --- | --- |
-| `init` | Initialize a project from raw takes (`--take`) or a voice memo (`--voiceover`). |
+| `init` | Initialize a project from raw takes (`--take`), a paired webcam (`--webcam`, `--webcam-offset`), or a voice memo (`--voiceover`). |
 | `ingest` | Analyze takes and produce source words. |
 | `words` | Print compact transcripts with word ids. |
 | `words fix DIR --word ID --to TEXT [--json]` | Correct one source word in this video's captions and spoken titles. |

@@ -67,10 +67,13 @@ def require_supported(context: ProjectContext,
     """Check authored visual features even before a cut or timeline receipt exists."""
     if getattr(getattr(context, "project", None), "shape", "vertical") != "horizontal":
         return
-    if context.project.video_type not in (None, "talking_head") or any(
+    if context.project.video_type not in (None, "talking_head", "screen_recording") or any(
         take.voiceover for take in context.project.takes
     ):
-        unsupported("this video type", "Use talking_head with horizontal video takes")
+        unsupported(
+            "this video type",
+            "Use talking_head or screen_recording with horizontal video takes",
+        )
     if context.project.platform not in ("none", "youtube"):
         unsupported(f"platform {context.project.platform}", "Set platform to youtube or none")
     style = context.render_style().data

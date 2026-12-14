@@ -362,6 +362,8 @@ SPECS: dict[str, dict[str, Any]] = {
             "id": _TAKE_ID, "path": _PATH, "crop_x": _num(minimum=0, maximum=1),
             "audio_stream": {"type": "integer", "minimum": 0},
             "voiceover": _BOOL,
+            "webcam": _PATH,
+            "webcam_offset_s": _num(),
         }, ("id", "path")), minItems=1),
         "language": {**_str(minLength=1), "default": "en"},
         "asr": _obj({"engine": _enum(*ASR_ENGINES), "model": _nullable(_TEXT)}),
@@ -550,6 +552,8 @@ class Take:
     crop_x: float = 0.5
     audio_stream: int | None = None
     voiceover: bool = False
+    webcam: str | None = None
+    webcam_offset_s: float | None = None
 
 
 @dataclass(frozen=True)
