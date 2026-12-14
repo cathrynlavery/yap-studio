@@ -15,6 +15,7 @@ from yap_studio.errors import ValidationError
 from yap_studio.feedback.changes import changes_report
 from yap_studio.feedback.release import version_mix, version_rollback
 from yap_studio.media.usage import media_backfill, media_unused, media_used, media_where
+from yap_studio.screen_blur.regions import blur_add, blur_drop, blur_list
 from yap_studio.verify import verify
 
 _EMPTY = inspect.Parameter.empty
@@ -204,6 +205,9 @@ _MEDIA_USED_DOC = inspect.getdoc(media_used) or ""
 _MEDIA_UNUSED_DOC = inspect.getdoc(media_unused) or ""
 _MEDIA_WHERE_DOC = inspect.getdoc(media_where) or ""
 _MEDIA_BACKFILL_DOC = inspect.getdoc(media_backfill) or ""
+_BLUR_LIST_DOC = inspect.getdoc(blur_list) or ""
+_BLUR_ADD_DOC = inspect.getdoc(blur_add) or ""
+_BLUR_DROP_DOC = inspect.getdoc(blur_drop) or ""
 REGISTRY: dict[str, Op] = {
     "verify": Op(
         "verify",
@@ -330,6 +334,27 @@ REGISTRY: dict[str, Op] = {
             "Reads saved project versions. Writes usage to the local media catalog and adds "
             "source files not catalogued yet."
         ),
+    ),
+    "blur_list": Op(
+        "blur_list",
+        blur_list,
+        summary=_BLUR_LIST_DOC.splitlines()[0],
+        side_effects=(
+            "Reads the project and its pictures; reads screen text on this Mac (cached). "
+            "Writes nothing."
+        ),
+    ),
+    "blur_add": Op(
+        "blur_add",
+        blur_add,
+        summary=_BLUR_ADD_DOC.splitlines()[0],
+        side_effects="Writes plans/screen-blur.json.",
+    ),
+    "blur_drop": Op(
+        "blur_drop",
+        blur_drop,
+        summary=_BLUR_DROP_DOC.splitlines()[0],
+        side_effects="Writes plans/screen-blur.json.",
     ),
 }
 

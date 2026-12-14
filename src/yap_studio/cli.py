@@ -2168,6 +2168,9 @@ def _parser() -> argparse.ArgumentParser:
     from yap_studio.brief_command import add_parser as add_brief_parser
 
     add_brief_parser(subparsers)
+    from yap_studio.screen_blur.command import add_parser as add_blur_parser
+
+    add_blur_parser(subparsers)
     from yap_studio.shorts_command import add_parser as add_shorts_parser
 
     add_shorts_parser(subparsers)

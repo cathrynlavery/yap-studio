@@ -31,6 +31,9 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `brief show [DIR] [--json]` | Show the video's brief, what it still needs and the next step. |
 | `brief set [DIR] [--point TEXT] [--audience TEXT] [--hook TEXT] [--ask TEXT] [--platform NAME ...] [--length SECONDS] [--must-say LINE ...] [--notes TEXT] [--from-file FILE] [--from-audio MEMO] [--json]` | Write or change the brief in `plans/brief.json`. Any change makes a new revision that needs approval. |
 | `brief approve [DIR] [--json]` | Approve the brief once the creator agrees. |
+| `blur list [DIR] [--json]` | List detected on-screen secret blurs and manual blur boxes. |
+| `blur add [DIR] --start S --end S --box X Y W H [--json]` | Add a manual output-pixel blur box to `plans/screen-blur.json`. |
+| `blur drop DIR ID [--json]` | Remove a manual blur box (`add-N`) or drop a detected blur region (`sb-...`). |
 | `shorts DIR [--count N] [--force] [--json]`, `shorts DIR --make [--json]` | Write sentence-aligned 30 to 60 s short windows to `shorts/proposals.json`; `--make` builds one 9:16 project in `shorts/ID/` per accepted moment. |
 | `run` | Run every stage, stop at the first failed check, resume on rerun. |
 | `status` | Show stage states and the next action. |
@@ -128,6 +131,7 @@ without copying media and leaving existing short folders alone.
 | `music [DIR] [--json] [--force] [--file TRACK] [--loop] [--yes] [--new] [--dry-run]` | Prepares a supplied track, an approved ElevenLabs bed, or no music after the cut. |
 | `sfx list`, `sfx kit --yes`, `sfx add NAME` | Inspect a kit (`--kit made` needs no account) or generate your ElevenLabs kit. |
 | `assemble [DIR] [--json] [--force] [--allow-violations] [--stills]` | Mixes audio, composites picture and verifies the final delivery. `--stills` writes and checks the stills sheet (`stills/sheet.png`, `stills/stills.json`) without rendering; a final assemble runs the same check first. |
+| `blur list [DIR] [--json]`, `blur add [DIR] --start S --end S --box X Y W H [--json]`, `blur drop DIR ID [--json]` | Lists, adds or drops on-screen secret blur boxes in `plans/screen-blur.json`. See [editing.md](editing.md#secrets-on-screen). |
 | `captions [DIR] [--json] [--force] [--back shadow\|box\|none]` | Renders project captions. Weak phrases get a halo automatically in the final. `--back box` or `shadow` saves a choice for phrases still weak. `none` turns backing off. Choices stay in `project.json`. |
 | `graphics [DIR] [--json] [--force]` | Renders timeline titles and cards using the saved style. |
 | `cover DIR --headline TEXT [--look LOOK] [--frame N] [--json]` | Makes a checked PNG cover for a finished project. See [captions-and-cards.md](captions-and-cards.md#covers). |

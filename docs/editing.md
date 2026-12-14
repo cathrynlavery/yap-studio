@@ -423,6 +423,24 @@ add one only when a review comment asks for it. `timeline check` and `timeline a
 when the style does not allow a look. Replace it with an allowed look or remove it.
 The warning still allows the lane to be saved and the transition to render.
 
+## Secrets on screen
+
+During assembly, Yap Studio reads text on screen in screen recordings and in inserted, overlaid
+or background pictures on this Mac with Apple Vision. Frames never leave your Mac, and cached
+detections store only a hash of each match, never the matched text. Detected API keys,
+passwords, tokens, private keys and credentials in URLs are blurred automatically in the source
+picture before crops, zooms and moves, while captions and cards stay on top.
+
+- `yap-studio blur list DIR` lists detected blur regions and manual boxes with their id, source,
+  kind, video seconds and box.
+- `yap-studio blur add DIR --start S --end S --box X Y W H` adds a manual blur box in output
+  pixels to `plans/screen-blur.json`.
+- `yap-studio blur drop DIR ID` removes a manual box (`add-N`) or drops a false-positive
+  detection (`sb-...`).
+
+After adding or dropping a box, run `yap-studio run DIR` (or `yap-studio assemble DIR`) to
+re-render the final video with the updated blur plan.
+
 ## Assemble and pilot renders
 
 With a grade picked, an agent-lane `grade_compare` timeline element shows the raw

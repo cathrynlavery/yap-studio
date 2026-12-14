@@ -52,6 +52,7 @@ its existing behaviour.
 - the shape, length, resolution and frame rate rules published by YouTube, Shorts, TikTok
   and Reels
 - the video's brief, when the project has one: length, platform, must-say lines, the ask and the hook
+- secrets readable on screen, such as API keys, passwords, private keys and credentials in URLs (on macOS with the text helper)
 
 ## Check a video
 
@@ -139,6 +140,7 @@ Each finding gives the time on the output, the problem and a fix.
 | `layers.hyperframes` | `hyperframes check` on a caption or graphics layer found text over a face, text outside the 9:16 safe areas, or audio the render would lose or play as silence. Yap Studio layers have no video or audio of their own, so this rarely fires today. | Fix the layer HyperFrames names, render it again, and assemble. |
 | `platform.chapters` | The edit has chapters, but the YouTube chapter list breaks a YouTube rule: the first chapter must start at 0:00, there must be at least three, and each must last at least 10 seconds. No list is offered. | Move, merge or add chapters until the list meets those rules, then render again. |
 | `taste.rules` | The finished picture breaks an approved taste rule applied to this render, or its receipt names a different style. Rules that could not be measured have a reason. | Render again with the approved style, or revoke the rule if it no longer holds. |
+| `privacy.secret` | Secrets readable on screen: an API key, password, token, private key or URL credential is readable in the finished picture. Off macOS or without the text helper, coverage records `ran: false` with the reason and no finding. | Blur it with `yap-studio blur add PROJECT --start S --end S --box X Y W H` and render again, or run `yap-studio blur drop PROJECT ID` if it is a false positive. |
 
 ## Brief checks
 
