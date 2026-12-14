@@ -251,7 +251,8 @@ pass the cover image file with `--pin X,Y`. Answers arrive in the next notes bat
    Run `yap-studio edit schema` for the `edit.json` format and an example.
    Before writing `edit.json`, read the whole transcript as a script. List their points in order,
    one line each. If they make the same point more than once, keep the clearest and most complete
-   telling. Leave the others out, even when each is a clean sentence. Their words stay theirs:
+   telling. Compare every take; don't default to the first, because people often repeat a line to
+   fix it. Leave the others out, even when each is a clean sentence. Their words stay theirs:
    choose among their sentences, never rewrite them. Leave out a line that points at something to
    show, such as "this is one I had the other day", unless the video will show it. If the video
    has no B-roll, ask whether they have it.
