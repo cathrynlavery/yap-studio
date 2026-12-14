@@ -194,13 +194,17 @@ def test_captions_stage_lifts_bottom_webcam_and_preserves_no_webcam(
     project_data["shape"] = shape
     project_data["video_type"] = "screen_recording"
     write(root / "project.json", project_data)
-    previous_cut = read_receipt(root / "cut")
-    assert previous_cut is not None
-    with StageRun(root, "cut") as run:
-        for name, digest in cut_inputs(ProjectContext(root)).items():
-            run.record_inputs(name, digest)
-        run.outputs.update({item["path"]: item for item in previous_cut["outputs"]})
-        run.finish(extra={"plan": previous_cut["plan"]})
+
+    def record_cut() -> None:
+        previous_cut = read_receipt(root / "cut")
+        assert previous_cut is not None
+        with StageRun(root, "cut") as run:
+            for name, digest in cut_inputs(ProjectContext(root)).items():
+                run.record_inputs(name, digest)
+            run.outputs.update({item["path"]: item for item in previous_cut["outputs"]})
+            run.finish(extra={"plan": previous_cut["plan"]})
+
+    record_cut()
 
     # Without a webcam: no picture:layouts input, no offsets, byte-identical plan.
     no_cam_snapshot = caption_snapshot(ProjectContext(root))
@@ -218,6 +222,7 @@ def test_captions_stage_lifts_bottom_webcam_and_preserves_no_webcam(
     project_data["takes"][0]["webcam"] = project_data["takes"][0]["path"]
     project_data["takes"][0]["webcam_offset_s"] = 0.0
     write(root / "project.json", project_data)
+    record_cut()
     set_elements(root, {
         "id": "agent-cam-top", "kind": "webcam", "lane": "agent",
         "start": {"time": 1.0}, "end": {"time": 3.0},

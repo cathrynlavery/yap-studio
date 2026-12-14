@@ -345,10 +345,12 @@ def cut_inputs(context: ProjectContext, *, voice_fixes: dict | None = None) -> d
     )
     engine_identity = _edge_engine_identity(context) if needs_engine else {"engine": "not-needed"}
     voice_fixes = projection(context.project_dir) if voice_fixes is None else voice_fixes
+    has_webcam = any(take.webcam for take in context.project.takes if take.id in referenced)
     return {
         "edit.json": hashlib.sha256(edit_bytes).hexdigest(),
         **({"project:shape": projection_sha256(context.project.shape)}
            if context.project.shape != "vertical" else {}),
+        **({"project:fit": projection_sha256("contain")} if has_webcam else {}),
         **({"voice:fixes": projection_sha256(voice_fixes)}
            if voice_fixes != {"consent": None, "approved": []} else {}),
         "removals:applied": projection_sha256(applied),

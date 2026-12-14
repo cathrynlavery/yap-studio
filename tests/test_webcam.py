@@ -581,6 +581,7 @@ def test_timeline_webcam_defaults_violations_and_to_dict(project: Path) -> None:
     data["takes"][0]["webcam"] = "source.mov"
     data["takes"][0]["webcam_offset_s"] = 0.0
     write(project / "project.json", data)
+    publish_cut(project)
     vertical = resolve_timeline(project).require_valid()
     assert vertical.webcam == (1080, 1920)
     assert vertical.to_dict()["webcam"] == [1080, 1920]

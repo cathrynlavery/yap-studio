@@ -459,16 +459,23 @@ def test_assembly_inputs_hash_webcam_file_and_offset(
         "words_sha256": {"t1": receipt.sha256_file(root / "ingest/t1/words.json")},
         "words": [{"id": "t1:0", "text": "Hello", "segment": "s1", "start": 0.1, "end": 0.5}],
     })
-    inputs = cut_inputs(ProjectContext(root))
-    with StageRun(root, "cut") as run:
-        for name, digest in inputs.items():
-            run.record_inputs(name, digest)
-        for name, staged in (
-            ("cut.mp4", picture), ("voice.wav", voice),
-            ("spans.json", spans), ("cut-words.json", words),
-        ):
-            run.replace_output(root / "cut" / name, staged)
-        run.finish(extra={"plan": {"total_frames": 60}})
+    def record_cut() -> None:
+        previous_cut = read_receipt(root / "cut") if (root / "cut/receipt.json").exists() else None
+        inputs = cut_inputs(ProjectContext(root))
+        with StageRun(root, "cut") as run:
+            for name, digest in inputs.items():
+                run.record_inputs(name, digest)
+            if previous_cut is None:
+                for name, staged in (
+                    ("cut.mp4", picture), ("voice.wav", voice),
+                    ("spans.json", spans), ("cut-words.json", words),
+                ):
+                    run.replace_output(root / "cut" / name, staged)
+            else:
+                run.outputs.update({item["path"]: item for item in previous_cut["outputs"]})
+            run.finish(extra={"plan": {"total_frames": 60}})
+
+    record_cut()
 
     # Skip browser captions via full caption_gap so assembly_snapshot needs no browser.
     set_elements(root, {"id": "agent-gap", "kind": "caption_gap",
@@ -480,12 +487,13 @@ def test_assembly_inputs_hash_webcam_file_and_offset(
     plain = assemble_stage.assembly_snapshot(ProjectContext(root))
     assert "project:webcam" not in plain.inputs
 
-    # Attach a webcam file and offset: refresh timeline-dependent stages, then check project:webcam.
+    # Attach a webcam file and offset: refresh cut and timeline-dependent stages, then check hash.
     cam_file = root / "takes/cam.mov"
     cam_file.write_bytes(b"webcam-v1")
     data["takes"][0]["webcam"] = "takes/cam.mov"
     data["takes"][0]["webcam_offset_s"] = 0.25
     write_json(root / "project.json", data)
+    record_cut()
     captions(root)
     graphics(root)
     with_cam = assemble_stage.assembly_snapshot(ProjectContext(root))

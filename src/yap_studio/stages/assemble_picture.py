@@ -842,7 +842,7 @@ def _zoom_inputs(root: Path, timeline: ResolvedTimeline, cut: _Source,
         raise PictureError("Cut spans and the resolved timeline have different frame counts.")
     project = load_project(paths.validate_input(root / "project.json"))
     frame = canvas(project.shape)
-    crops = {take.id: take.crop_x for take in project.takes}
+    takes = {take.id: take for take in project.takes}
     sources: dict[str, _Source] = {}
     result = []
     for item in zooms:
@@ -856,9 +856,11 @@ def _zoom_inputs(root: Path, timeline: ResolvedTimeline, cut: _Source,
             if first >= last:
                 continue
             name = piece.source_id
-            if name is None or spans.sources[name].path is None or name not in crops:
+            if name is None or spans.sources[name].path is None or name not in takes:
                 raise PictureError(f"{item.id}: cut span is missing a project take.")
-            if from_cut:
+            take = takes[name]
+            # Fitted webcam cuts do not cover-crop the source; zoom from the cut to match.
+            if from_cut or take.webcam:
                 source = cut
             else:
                 if name not in sources:
@@ -879,7 +881,7 @@ def _zoom_inputs(root: Path, timeline: ResolvedTimeline, cut: _Source,
                     conversions.append({"input": name, "kind": hdr_kind(source.info),
                                         **selected.describe()})
                     source = sources[name] = _Source(source.path, source.info, selected)
-            result.append((item, piece, source, crops[name]))
+            result.append((item, piece, source, take.crop_x))
     return result
 
 
