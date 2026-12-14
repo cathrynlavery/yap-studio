@@ -17,7 +17,7 @@ from yap_studio.errors import DependencyError, ProcessingError
 
 ALLOWED_TOOLS = frozenset(
     {"node", "npm", "hyperframes", "xcrun", "swiftc", "yap-person-matte", "yap-face-boxes",
-     "face-landmarks",
+     "yap-screen-text", "face-landmarks",
      "elevenlabs-pp-cli", "pexels-pp-cli",
      "wavespeed-pp-cli",
      "osxphotos",
@@ -167,6 +167,15 @@ def _missing_tool(name: str) -> DependencyError:
             suggested_action=(
                 "Run yap-studio faces detect on macOS with the Xcode command line tools "
                 "to build the helper."
+            ),
+        )
+    if name == "yap-screen-text":
+        return DependencyError(
+            "yap-screen-text not found.",
+            error_type="dependency_error",
+            code="yap_screen_text_not_found",
+            suggested_action=(
+                "Install the Xcode command line tools on macOS to build the screen text helper."
             ),
         )
     if name == "face-landmarks":

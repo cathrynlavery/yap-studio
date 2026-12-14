@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 from yap_studio import __version__, paths
 from yap_studio.errors import ValidationError, YapError
 from yap_studio.review.store import data_dir
+from yap_studio.screen_blur.patterns import ASSIGNMENT, LONG_TOKEN, PREFIXED
 from yap_studio.style.library import _config, _save_lock, config_root
 from yap_studio.style.loader import SCHEMA_PATH
 
@@ -72,14 +73,12 @@ def scrub(text: str) -> str:
     text = re.sub(r"(?<![\w:])(?:[0-9a-f]{0,4}:){2,}[0-9a-f:.]*(?:%\w+)?",
                   ipv6, text, flags=re.I)
     text = re.sub(r"(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])", "[ip]", text)
-    text = re.sub(r"\b(?:bearer\s+\S+|(?:api[ _-]?key|token|secret|password)"
-                  r"[\"']?\s*[:=]\s*[\"']?[^\s,;\"'}]+)",
-                  "[secret]", text, flags=re.I)
-    text = re.sub(r"\b(?:sk[-_]|gh[pousr]_|github_pat_|xox[baprs]-|AKIA)[\w-]+",
-                  "[secret]", text, flags=re.I)
-    text = re.sub(r"(?<![\w/+.-])[a-z0-9_/+.-]{32,}={0,2}(?![\w/+.-])",
-                  lambda m: m[0] if m[0].casefold() in STYLE_SETTINGS else "[secret]",
-                  text, flags=re.I)
+    text = ASSIGNMENT.sub("[secret]", text)
+    text = PREFIXED.sub("[secret]", text)
+    text = LONG_TOKEN.sub(
+        lambda m: m[0] if m[0].casefold() in STYLE_SETTINGS else "[secret]",
+        text,
+    )
     public_names = {
         "github.com", "yapstudio.app", "e.g", "i.e",
         "project.json", "edit.json", "removals.json", "cut-words.json", "cut.mp4", "final.mp4",
