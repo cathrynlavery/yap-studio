@@ -711,6 +711,31 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
     if (style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data)
             or any(len(key.split()) > 1 for key in fixes)):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
+    from yap_studio.screen_blur import reader as screen_blur_reader
+    from yap_studio.screen_blur import regions as screen_blur_regions
+
+    blur_plan_file = screen_blur_regions.PLAN_FILE
+    blur_plan: dict[str, Any] | None = None
+    try:
+        small[blur_plan_file] = context.read(blur_plan_file)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            blur_data = json.loads(small[blur_plan_file])
+        except (ValueError, UnicodeError) as exc:
+            raise ValidationError(blur_plan_file, f"cannot read JSON: {exc}") from exc
+        blur_plan = screen_blur_regions._validate_plan(blur_data)
+    if (
+        blur_plan is not None
+        or context.project.video_type == "screen_recording"
+        or any(item.kind in {"insert", "overlay", "background"} for item in timeline.elements)
+    ):
+        inputs["picture:screen_blur"] = projection_sha256({
+            "version": screen_blur_regions.VERSION,
+            "plan": blur_plan,
+            "measured": screen_blur_reader.unavailable_reason() is None,
+        })
     brief_files: dict[str, bytes] = {}
     for relative in _BRIEF_FILE_PATHS:
         try:
