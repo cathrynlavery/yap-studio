@@ -8,7 +8,7 @@ import os
 import re
 import shlex
 import tempfile
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -17,7 +17,7 @@ from typing import Any
 
 import numpy as np
 
-from yap_studio import ffmpeg, letters, paths, receipt
+from yap_studio import ffmpeg, letters, paths, receipt, webcam
 from yap_studio.canvas import Canvas, canvas
 from yap_studio.cards_video import window_rect
 from yap_studio.edl import load_edit_list
@@ -1153,6 +1153,86 @@ def _card_windows(graph: _Graph, base: str, placement: dict,
     return base, seconds
 
 
+def _webcam_mask_filter(width: int, height: int) -> str:
+    """Build a single-frame rounded-rectangle alpha mask for a corner webcam box."""
+    radius = min(float(green_screen.WEBCAM_RADIUS_PX), width / 2, height / 2)
+    dx = f"max(max({radius - 0.5:g}-X,X-({width - 0.5 - radius:g})),0)"
+    dy = f"max(max({radius - 0.5:g}-Y,Y-({height - 0.5 - radius:g})),0)"
+    return (
+        f"nullsrc=s={width}x{height}:r={FPS},format=gray,"
+        f"geq=lum='255*clip({radius + 0.5:g}-sqrt({dx}*{dx}+{dy}*{dy}),0,1)':enable='lt(n,1)',"
+        "trim=end_frame=1"
+    )
+
+
+def _overlay_webcam(
+    graph: _Graph,
+    base: str,
+    cache_root: Path,
+    spans_path: Path,
+    timeline: ResolvedTimeline,
+    frame: Canvas,
+    commands: list[tuple[str, ...]],
+    conversions: list[dict[str, Any]],
+) -> tuple[str, float]:
+    """Composite the rendered webcam cut for every corner and full window."""
+    windows = [
+        (start, end, layout, corner)
+        for start, end, layout, corner in green_screen.webcam_windows(timeline)
+        if layout in {"corner", "full"} and start < end
+    ]
+    if not windows:
+        return base, 0.0
+    cut_path = webcam.webcam_cut(cache_root, spans_path, frame, timeline.total_frames)
+    source = _source(cut_path, commands, conversions, owner="webcam")
+    stream = graph.filter(
+        graph.input(source, owner="webcam"),
+        f"trim=end_frame={timeline.total_frames},settb=1/{FPS},setpts=N,setsar=1",
+    )
+    branches = green_screen._split(graph, stream, len(windows))
+    boxes = [
+        green_screen.webcam_box(corner, (frame.width, frame.height))
+        if layout == "corner" else None
+        for _, _, layout, corner in windows
+    ]
+    mask_counts: dict[tuple[int, int], int] = {}
+    for box in boxes:
+        if box is not None:
+            size = (box.width, box.height)
+            mask_counts[size] = mask_counts.get(size, 0) + 1
+    mask_pads: dict[tuple[int, int], Iterator[str]] = {}
+    for (width, height), count in mask_counts.items():
+        pad = f"webcam_mask{len(graph.filters)}"
+        graph.filters.append(f"{_webcam_mask_filter(width, height)}[{pad}]")
+        mask_pads[(width, height)] = iter(green_screen._split(graph, pad, count))
+    for (start, end, layout, _), branch, box in zip(windows, branches, boxes, strict=True):
+        frames_count = end - start
+        if layout == "corner":
+            assert box is not None
+            clip = graph.filter(
+                branch,
+                f"trim=start_frame={start}:end_frame={end},settb=1/{FPS},setpts=PTS-STARTPTS,"
+                f"scale={box.width}:{box.height}:flags=bicubic,format=rgba",
+            )
+            mask = graph.filter(
+                next(mask_pads[(box.width, box.height)]),
+                f"loop=loop=-1:size=1,trim=end_frame={frames_count},settb=1/{FPS},setpts=N",
+            )
+            layer = graph.filter(
+                f"{clip}][{mask}",
+                f"alphamerge,format=rgba,settb=1/{FPS},setpts=N+{start}",
+            )
+            base = graph.overlay(base, layer, start, end, x=box.x, y=box.y)
+        else:
+            layer = graph.filter(
+                branch,
+                f"trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,"
+                f"settb=1/{FPS},setpts=N+{start}",
+            )
+            base = graph.overlay(base, layer, start, end, x=0, y=0)
+    return base, timeline.total_frames / FPS
+
+
 def _assert_picture(info: ffmpeg.MediaInfo, expected: int, frame: Canvas | None = None) -> None:
     """Refuse to hand audio assembly an incorrectly encoded delivery stream."""
     frame = frame or Canvas(WIDTH, HEIGHT, 70)
@@ -1350,6 +1430,12 @@ def render_picture(
                           crop_x=crop_x, from_cut=from_cut, frame=frame)
             base = graph.overlay(base, layer, first, last)
             decode_seconds += (src_first + last - first) / FPS
+        if getattr(timeline, "webcam", None) is not None:
+            base, webcam_seconds = _overlay_webcam(
+                graph, base, cache_root, root / "cut/spans.json",
+                timeline, frame, commands, conversions,
+            )
+            decode_seconds += webcam_seconds
         for item in timeline.elements:
             if item.kind == "insert":
                 if item.id in layouts:

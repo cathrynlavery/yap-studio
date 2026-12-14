@@ -1,17 +1,24 @@
-"""Sound-based webcam sync, audio quality selection, and remuxing."""
+"""Sound-based webcam sync, audio quality selection, remuxing, and cut rendering."""
 
 from __future__ import annotations
 
 import math
 import os
 import tempfile
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from yap_studio import audio, ffmpeg, paths
-from yap_studio.errors import InputError, ValidationError
+from yap_studio import audio, ffmpeg, paths, receipt
+from yap_studio.canvas import Canvas
+from yap_studio.edl import load_edit_list
+from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.hdr import HdrConversion, conversion
+from yap_studio.plan import Plan, PlanSegment
+from yap_studio.project.model import load_project
+from yap_studio.project.receipts import projection_sha256
 
 # Downsample both recordings for fast cross-correlation without losing speech timing.
 SYNC_RATE = 8000
@@ -201,3 +208,271 @@ def remux_sound(
         os.replace(temporary, target_path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+_WEBCAM_FPS = 30
+_WEBCAM_CUT_VERSION = 1
+
+
+def _timeout(seconds: float) -> float:
+    return max(60.0, 30.0 + 6.0 * seconds)
+
+
+def _webcam_error(message: str, *, code: str, fix: str) -> YapError:
+    return YapError(
+        message,
+        error_type="picture_error",
+        code=code,
+        suggested_action=fix,
+    )
+
+
+def _resolve_webcam_path(project_dir: Path, raw: str) -> Path:
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else project_dir / candidate
+
+
+def _render_webcam_piece(
+    webcam_path: Path,
+    info: ffmpeg.MediaInfo,
+    hdr: HdrConversion | None,
+    piece: PlanSegment,
+    offset_s: float,
+    frame: Canvas,
+    target: Path,
+) -> None:
+    """Conform one webcam cut segment onto the 30 fps canvas, clamping past ends."""
+    start_f = piece.src_f0 + round(offset_s * _WEBCAM_FPS)
+    end_f = start_f + piece.n_frames
+    can_seek = (
+        "mov" in (info.format_name or "").split(",")
+        and info.video_start_s is not None
+        and info.video_first_frame_s == info.video_start_s
+        and info.video_duration_s is not None
+    )
+    seek = max(0, start_f // _WEBCAM_FPS - 1) if can_seek and start_f >= 2 * _WEBCAM_FPS else 0
+    if seek and seek + 2 >= (info.video_duration_s or 0.0):
+        seek = 0
+
+    filters: list[str] = [] if hdr is None else [hdr.filter_prefix]
+    filters.append(
+        f"setpts=PTS-round({info.video_start_s}/TB)" if seek else "setpts=PTS-STARTPTS"
+    )
+    filters.append(f"fps={_WEBCAM_FPS}:start_time={seek}:round=near")
+    if seek:
+        first = start_f - seek * _WEBCAM_FPS
+        last = end_f - seek * _WEBCAM_FPS
+        filters.append(f"tpad=stop_mode=clone:stop={last}")
+        filters.append(f"trim=start_frame={first}:end_frame={last}")
+    elif end_f <= 0:
+        filters.append("trim=start_frame=0:end_frame=1")
+        if piece.n_frames > 1:
+            filters.append(f"tpad=stop_mode=clone:stop={piece.n_frames - 1}")
+        filters.append(f"trim=start_frame=0:end_frame={piece.n_frames}")
+    elif start_f < 0:
+        lead = -start_f
+        filters.append(f"tpad=start={lead}:start_mode=clone:stop={end_f}:stop_mode=clone")
+        filters.append(f"trim=start_frame=0:end_frame={piece.n_frames}")
+    else:
+        filters.append(f"tpad=stop_mode=clone:stop={end_f}")
+        filters.append(f"trim=start_frame={start_f}:end_frame={end_f}")
+
+    scale = (
+        f"scale={frame.width}:{frame.height}:force_original_aspect_ratio=increase:"
+        "force_divisible_by=2:out_range=tv"
+    )
+    if hdr is None and info.color_space in {"bt470bg", "smpte170m"}:
+        scale += ":in_color_matrix=bt601:out_color_matrix=bt709"
+    filters.extend([
+        "setpts=PTS-STARTPTS",
+        scale,
+        f"crop={frame.width}:{frame.height}:x=(iw-ow)/2:y=(ih-oh)/2",
+        "setsar=1",
+        "format=yuv420p",
+    ])
+
+    decode_s = max(
+        info.video_duration_s or info.duration_s or 0.0,
+        max(end_f, piece.n_frames) / _WEBCAM_FPS,
+    )
+    ffmpeg.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            *(hdr.input_args if hdr else []),
+            *(
+                ["-ss", str(seek + info.video_offset_s), "-noaccurate_seek", "-copyts"]
+                if seek else []
+            ),
+            "-i", str(webcam_path),
+            "-map", f"0:{info.video_index}",
+            "-an",
+            "-vf", ",".join(filters),
+            "-frames:v", str(piece.n_frames),
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-bf", "0",
+            "-crf", "14",
+            "-pix_fmt", "yuv420p",
+            "-color_range", "tv",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            str(target),
+        ],
+        timeout_s=_timeout(decode_s),
+    )
+    if ffmpeg.probe(target).video_frames != piece.n_frames:
+        raise _webcam_error(
+            "Webcam segment frame count disagrees with the cut plan.",
+            code="webcam_frame_mismatch",
+            fix="Inspect the webcam recording and cut/spans.json, then re-assemble.",
+        )
+
+
+def webcam_cut(
+    project_dir: Path,
+    spans: Path,
+    frame: Canvas,
+    total_frames: int,
+) -> Path:
+    """Render and cache the canvas-sized webcam stream along cut/spans.json."""
+    root = Path(project_dir).resolve()
+    spans_path = paths.validate_input(spans)
+    edit_list = load_edit_list(spans_path)
+    plan = Plan.build(edit_list, fps=Fraction(_WEBCAM_FPS), sample_rate=48_000)
+    segment_frames = sum(piece.n_frames for piece in plan.segments)
+    if (
+        total_frames <= 0
+        or not plan.segments
+        or plan.total_frames != total_frames
+        or segment_frames != total_frames
+    ):
+        raise _webcam_error(
+            "Cut spans and the resolved timeline have different frame counts.",
+            code="picture_invalid",
+            fix="Re-run cut and assemble so cut/spans.json matches the timeline.",
+        )
+
+    project = load_project(paths.validate_input(root / "project.json"))
+    takes = {take.id: take for take in project.takes}
+    webcam_paths: dict[str, Path] = {}
+    webcam_hashes: dict[str, str] = {}
+    offsets: dict[str, float] = {}
+    for piece in plan.segments:
+        take_id = piece.source_id
+        take = takes.get(take_id) if take_id is not None else None
+        if take_id is None or take is None or not take.webcam:
+            raise _webcam_error(
+                f"Cut span take {take_id or '(gap)'} has no webcam recording.",
+                code="webcam_missing",
+                fix=(
+                    "Add a webcam recording to every take in project.json, "
+                    "or remove the webcam setting and re-assemble."
+                ),
+            )
+        if take_id in webcam_paths:
+            continue
+        raw_offset = take.webcam_offset_s if take.webcam_offset_s is not None else 0.0
+        if (
+            isinstance(raw_offset, bool)
+            or not isinstance(raw_offset, (int, float))
+            or not math.isfinite(raw_offset)
+        ):
+            raise _webcam_error(
+                f"Take {take_id} has an invalid webcam_offset_s.",
+                code="webcam_invalid",
+                fix="Set takes[].webcam_offset_s in project.json to a finite number of seconds.",
+            )
+        resolved = paths.validate_input(_resolve_webcam_path(root, take.webcam))
+        webcam_paths[take_id] = resolved
+        webcam_hashes[take_id] = receipt.sha256_file(resolved)
+        offsets[take_id] = float(raw_offset) + 0.0
+
+    cache = paths.validate_output_dir(root / ".yap/cache/webcam")
+    cache_key = projection_sha256({
+        "version": _WEBCAM_CUT_VERSION,
+        "canvas": [frame.width, frame.height],
+        "total_frames": total_frames,
+        "segments": [
+            [piece.source_id, piece.src_f0, piece.n_frames, piece.out_f0]
+            for piece in plan.segments
+        ],
+        "webcams": {
+            take_id: [webcam_hashes[take_id], offsets[take_id]]
+            for take_id in sorted(webcam_hashes)
+        },
+    })
+    cached = cache / f"{cache_key}.mp4"
+    if cached.is_file():
+        existing = ffmpeg.probe(cached)
+        if (
+            existing.video_frames == total_frames
+            and existing.width == frame.width
+            and existing.height == frame.height
+        ):
+            return cached
+
+    infos: dict[str, ffmpeg.MediaInfo] = {}
+    hdrs: dict[str, HdrConversion | None] = {}
+    for take_id, webcam_path in webcam_paths.items():
+        info = ffmpeg.probe(webcam_path, count_frames=False, first_frame=True)
+        if not info.has_video or not info.width or not info.height:
+            raise _webcam_error(
+                f"Webcam recording {webcam_path.name} has no usable video stream.",
+                code="webcam_invalid",
+                fix="Point project.json takes[].webcam at a video file with a valid video stream.",
+            )
+        infos[take_id] = info
+        hdrs[take_id] = conversion(info)
+
+    with tempfile.TemporaryDirectory(prefix=".webcam-work-", dir=cache) as temp_dir:
+        work = Path(temp_dir)
+        pieces: list[Path] = []
+        for index, piece in enumerate(plan.segments):
+            assert piece.source_id is not None
+            piece_target = work / f"piece-{index:04d}.mp4"
+            _render_webcam_piece(
+                webcam_paths[piece.source_id],
+                infos[piece.source_id],
+                hdrs[piece.source_id],
+                piece,
+                offsets[piece.source_id],
+                frame,
+                piece_target,
+            )
+            pieces.append(piece_target)
+
+        listing = work / "pieces.txt"
+        listing.write_text(
+            "".join(f"file '{piece_path.name}'\n" for piece_path in pieces),
+            encoding="utf-8",
+        )
+        with tempfile.NamedTemporaryFile(
+            prefix=".webcam-out-", suffix=".mp4", dir=cache, delete=False
+        ) as file:
+            temporary = Path(file.name)
+        try:
+            ffmpeg.run(
+                [
+                    "ffmpeg", "-nostdin", "-v", "error", "-y",
+                    "-f", "concat", "-safe", "1", "-i", str(listing),
+                    "-map", "0:v:0", "-an",
+                    "-c:v", "copy",
+                    "-colorspace", "bt709",
+                    "-color_primaries", "bt709",
+                    "-color_trc", "bt709",
+                    "-movflags", "+faststart",
+                    str(temporary),
+                ],
+                timeout_s=_timeout(total_frames / _WEBCAM_FPS),
+            )
+            if ffmpeg.probe(temporary).video_frames != total_frames:
+                raise _webcam_error(
+                    "Concatenated webcam cut frame count disagrees with the timeline.",
+                    code="webcam_frame_mismatch",
+                    fix="Inspect the webcam recording and cut/spans.json, then re-assemble.",
+                )
+            os.replace(temporary, cached)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return cached
