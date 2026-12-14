@@ -1,0 +1,722 @@
+"""Match on-screen secrets, merge regions over time, manage screen-blur plans and operations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+import shlex
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from yap_studio import ffmpeg, paths
+from yap_studio.cache import cache_dir
+from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.screen_blur import patterns, reader
+
+if TYPE_CHECKING:
+    from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
+
+VERSION = 1
+DEFAULT_EVERY = 0.5
+FPS = 30.0
+PLAN_FILE = "plans/screen-blur.json"
+PLAN_SCHEMA = "yap-studio/screen-blur@1"
+_CACHE_SCHEMA = "yap-studio/screen-text-cache@1"
+_CHUNK_SIZE = 1024 * 1024
+_PICTURE_KINDS = frozenset({"insert", "overlay", "background"})
+_IMAGE_SUFFIXES = frozenset(
+    {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
+)
+_ADD_ID_RE = re.compile(r"^add-[1-9][0-9]*$")
+_SB_ID_RE = re.compile(r"^sb-[0-9a-f]{8}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+@dataclass(frozen=True)
+class Region:
+    """One detected secret region in a source's normalized pixels and seconds."""
+
+    id: str
+    source: str
+    kind: str
+    text_sha256: str
+    start_s: float | None
+    end_s: float | None
+    box: tuple[float, float, float, float]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-ready dictionary representation."""
+        return {
+            "id": self.id,
+            "source": self.source,
+            "kind": self.kind,
+            "text_sha256": self.text_sha256,
+            "start_s": self.start_s,
+            "end_s": self.end_s,
+            "box": list(self.box),
+        }
+
+
+def region_id(source_sha256: str, text_sha256: str, start_s: float | None) -> str:
+    """Build a stable region id from the source digest, match digest, and start time."""
+    start = 0.0 if start_s is None else float(start_s)
+    payload = f"{source_sha256}|{text_sha256}|{start:.2f}".encode()
+    return "sb-" + hashlib.sha256(payload).hexdigest()[:8]
+
+
+@dataclass
+class _Group:
+    kind: str
+    text_sha256: str
+    first_t: float
+    last_t: float
+    x1: float
+    y1: float
+    x2: float
+    y2: float
+
+
+def _pad_and_clamp(
+    box: tuple[float, float, float, float], width: int, height: int
+) -> tuple[float, float, float, float]:
+    x, y, w, h = box
+    pad = max(6.0, 0.3 * h)
+    x1 = min(max(0.0, x - pad), float(width))
+    y1 = min(max(0.0, y - pad), float(height))
+    x2 = min(max(0.0, x + w + pad), float(width))
+    y2 = min(max(0.0, y + h + pad), float(height))
+    return (x1, y1, x2, y2)
+
+
+def _intersects(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def merge(
+    samples: Sequence[
+        tuple[float, Sequence[tuple[str, str, tuple[float, float, float, float]]]]
+    ],
+    *,
+    every: float = DEFAULT_EVERY,
+    duration_s: float | None,
+    width: int,
+    height: int,
+) -> list[dict[str, Any]]:
+    """Pad, clamp, and merge overlapping secret matches across sampled frames."""
+    if not math.isfinite(every) or every <= 0:
+        raise ValueError("every must be a finite number > 0")
+    if width <= 0 or height <= 0:
+        raise ValueError("width and height must be positive")
+    if duration_s is not None and (not math.isfinite(duration_s) or duration_s < 0):
+        raise ValueError("duration_s must be None or a finite number >= 0")
+
+    groups: list[_Group] = []
+    for sample_t, matches in sorted(samples, key=lambda item: item[0]):
+        t = float(sample_t)
+        for kind, digest, pixel_box in matches:
+            padded = _pad_and_clamp(pixel_box, width, height)
+            target = next(
+                (
+                    group
+                    for group in groups
+                    if group.last_t + 1e-9 >= t - 2 * every
+                    and _intersects((group.x1, group.y1, group.x2, group.y2), padded)
+                ),
+                None,
+            )
+            if target is None:
+                groups.append(_Group(kind, digest, t, t, *padded))
+            else:
+                target.last_t = max(target.last_t, t)
+                target.x1 = min(target.x1, padded[0])
+                target.y1 = min(target.y1, padded[1])
+                target.x2 = max(target.x2, padded[2])
+                target.y2 = max(target.y2, padded[3])
+
+    results: list[dict[str, Any]] = []
+    for group in groups:
+        if duration_s is None:
+            start_s: float | None = None
+            end_s: float | None = None
+        else:
+            start_s = round(min(float(duration_s), max(0.0, group.first_t - every)), 6)
+            end_s = round(min(float(duration_s), max(start_s, group.last_t + every)), 6)
+        results.append(
+            {
+                "kind": group.kind,
+                "text_sha256": group.text_sha256,
+                "start_s": start_s,
+                "end_s": end_s,
+                "box": [
+                    group.x1 / width,
+                    group.y1 / height,
+                    (group.x2 - group.x1) / width,
+                    (group.y2 - group.y1) / height,
+                ],
+            }
+        )
+    return results
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(_CHUNK_SIZE), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _probe_media(path: Path) -> tuple[bool, float | None]:
+    try:
+        info = ffmpeg.probe(path, count_frames=False)
+    except YapError:
+        return path.suffix.lower() in _IMAGE_SUFFIXES, None
+    return reader._is_still(info, path), reader._duration(info)
+
+
+def _cache_path(
+    helper_digest: str,
+    source_sha256: str,
+    start_s: float,
+    end_s: float | None,
+    every: float,
+) -> Path:
+    key_parts = [
+        helper_digest,
+        source_sha256,
+        round(float(start_s), 6),
+        None if end_s is None else round(float(end_s), 6),
+        round(float(every), 6),
+        VERSION,
+    ]
+    key = hashlib.sha256(
+        json.dumps(key_parts, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return cache_dir("screen-text") / f"{key}.json"
+
+
+def _read_cache(target: Path) -> list[dict[str, Any]] | None:
+    try:
+        data = json.loads(target.read_bytes())
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != _CACHE_SCHEMA
+        or data.get("version") != VERSION
+        or not isinstance(data.get("regions"), list)
+    ):
+        return None
+    return data["regions"]
+
+
+def _write_cache(target: Path, regions: list[dict[str, Any]]) -> None:
+    payload = {"schema": _CACHE_SCHEMA, "version": VERSION, "regions": regions}
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.stem}-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(payload, handle, separators=(",", ":"))
+        os.replace(temporary, target)
+    except OSError:
+        pass
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def detect_source(
+    path: Path | str,
+    *,
+    start_s: float = 0.0,
+    end_s: float | None = None,
+    every: float = DEFAULT_EVERY,
+) -> list[dict[str, Any]]:
+    """Detect and merge secret regions for one media file, cached without raw text."""
+    source = paths.validate_input(path)
+    source_sha256 = _sha256_file(source)
+    helper_digest = hashlib.sha256(reader.helper_source().read_bytes()).hexdigest()
+    cache_file = _cache_path(helper_digest, source_sha256, start_s, end_s, every)
+    cached = _read_cache(cache_file)
+    if cached is not None:
+        return [dict(item, box=list(item["box"])) for item in cached]
+
+    frames = reader.read_video(source, start_s=start_s, end_s=end_s, every=every)
+    if not frames:
+        _write_cache(cache_file, [])
+        return []
+
+    width = frames[0][1].width
+    height = frames[0][1].height
+    matched_samples: list[
+        tuple[float, list[tuple[str, str, tuple[float, float, float, float]]]]
+    ] = []
+    for sample_t, image_text in frames:
+        frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
+        for line in image_text.lines:
+            hits = patterns.find_secrets(line.text)
+            if not hits:
+                continue
+            nx, ny, nw, nh = line.box
+            pixel_box = (
+                nx * image_text.width,
+                ny * image_text.height,
+                nw * image_text.width,
+                nh * image_text.height,
+            )
+            for kind, span_start, span_end in hits:
+                digest = patterns.text_sha256(line.text[span_start:span_end])
+                frame_matches.append((kind, digest, pixel_box))
+        matched_samples.append((sample_t, frame_matches))
+
+    is_still, probed_duration = _probe_media(source)
+    if is_still:
+        duration_s: float | None = None
+    elif end_s is not None:
+        duration_s = (
+            min(float(end_s), probed_duration) if probed_duration is not None else float(end_s)
+        )
+    elif probed_duration is not None:
+        duration_s = probed_duration
+    else:
+        duration_s = max(t for t, _ in frames) + every
+
+    merged = merge(
+        matched_samples,
+        every=every,
+        duration_s=duration_s,
+        width=width,
+        height=height,
+    )
+    results = [
+        {
+            "id": region_id(source_sha256, item["text_sha256"], item["start_s"]),
+            **item,
+        }
+        for item in merged
+    ]
+    _write_cache(cache_file, results)
+    return results
+
+
+def _empty_plan() -> dict[str, Any]:
+    return {"schema": PLAN_SCHEMA, "added": [], "dropped": []}
+
+
+def _finite_number(value: Any, field: str) -> float:
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValidationError(field, "must be a finite number")
+    return float(value)
+
+
+def _validate_plan(data: Any) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise ValidationError("plan", "expected a JSON object")
+    extra = sorted(set(data) - {"schema", "added", "dropped"})
+    if extra:
+        raise ValidationError(extra[0], "unknown field")
+    if data.get("schema") != PLAN_SCHEMA:
+        raise ValidationError("schema", f"expected {PLAN_SCHEMA!r}")
+
+    raw_added = data.get("added")
+    if not isinstance(raw_added, list):
+        raise ValidationError("added", "expected a list")
+    added: list[dict[str, Any]] = []
+    seen_added: set[str] = set()
+    for index, item in enumerate(raw_added):
+        prefix = f"added[{index}]"
+        if not isinstance(item, dict):
+            raise ValidationError(prefix, "expected an object")
+        item_extra = sorted(set(item) - {"id", "start_s", "end_s", "box"})
+        if item_extra:
+            raise ValidationError(f"{prefix}.{item_extra[0]}", "unknown field")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or _ADD_ID_RE.fullmatch(item_id) is None:
+            raise ValidationError(f"{prefix}.id", "expected 'add-N' with positive integer N")
+        if item_id in seen_added:
+            raise ValidationError(f"{prefix}.id", f"duplicate id {item_id!r}")
+        seen_added.add(item_id)
+        start_s = _finite_number(item.get("start_s"), f"{prefix}.start_s")
+        if start_s < 0:
+            raise ValidationError(f"{prefix}.start_s", "must be >= 0")
+        end_s = _finite_number(item.get("end_s"), f"{prefix}.end_s")
+        if end_s <= start_s:
+            raise ValidationError(f"{prefix}.end_s", "must be greater than start_s")
+        box = item.get("box")
+        if not isinstance(box, list) or len(box) != 4:
+            raise ValidationError(f"{prefix}.box", "expected [x, y, w, h]")
+        if any(type(coord) is not int for coord in box):
+            raise ValidationError(f"{prefix}.box", "coordinates must be integers")
+        x, y, w, h = box
+        if x < 0 or y < 0:
+            raise ValidationError(f"{prefix}.box", "x and y must be >= 0")
+        if w < 8 or h < 8:
+            raise ValidationError(f"{prefix}.box", "width and height must be >= 8")
+        added.append({"id": item_id, "start_s": start_s, "end_s": end_s, "box": [x, y, w, h]})
+
+    raw_dropped = data.get("dropped")
+    if not isinstance(raw_dropped, list):
+        raise ValidationError("dropped", "expected a list")
+    dropped: list[dict[str, str]] = []
+    seen_dropped: set[str] = set()
+    for index, item in enumerate(raw_dropped):
+        prefix = f"dropped[{index}]"
+        if not isinstance(item, dict):
+            raise ValidationError(prefix, "expected an object")
+        item_extra = sorted(set(item) - {"id", "text_sha256"})
+        if item_extra:
+            raise ValidationError(f"{prefix}.{item_extra[0]}", "unknown field")
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or _SB_ID_RE.fullmatch(item_id) is None:
+            raise ValidationError(f"{prefix}.id", "expected 'sb-' followed by 8 hex characters")
+        if item_id in seen_dropped:
+            raise ValidationError(f"{prefix}.id", f"duplicate id {item_id!r}")
+        seen_dropped.add(item_id)
+        digest = item.get("text_sha256")
+        if not isinstance(digest, str) or _HEX64_RE.fullmatch(digest) is None:
+            raise ValidationError(
+                f"{prefix}.text_sha256", "expected a 64-character lowercase hex sha256"
+            )
+        dropped.append({"id": item_id, "text_sha256": digest})
+
+    return {"schema": PLAN_SCHEMA, "added": added, "dropped": dropped}
+
+
+def load_plan(root: Path | str) -> dict[str, Any]:
+    """Read and strictly validate plans/screen-blur.json, or return an empty plan when missing."""
+    target = Path(root) / PLAN_FILE
+    try:
+        raw = target.read_bytes()
+    except FileNotFoundError:
+        return _empty_plan()
+    except OSError as exc:
+        raise ValidationError(PLAN_FILE, f"cannot read JSON: {exc}") from exc
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ValidationError(PLAN_FILE, f"cannot read JSON: {exc}") from exc
+    return _validate_plan(data)
+
+
+def _write_plan(root: Path, plan: Mapping[str, Any]) -> dict[str, Any]:
+    validated = _validate_plan(dict(plan))
+    target = root / PLAN_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(validated, indent=2, ensure_ascii=False) + "\n"
+    paths.atomic_write_text(target, payload)
+    return validated
+
+
+def save_plan(root: Path | str, plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and atomically write plans/screen-blur.json under the project lock."""
+    from yap_studio.project.lock import project_lock
+
+    project_root = Path(root)
+    validated = _validate_plan(dict(plan))
+    with project_lock(project_root):
+        return _write_plan(project_root, validated)
+
+
+def _scan_sources(
+    root: Path, timeline: ResolvedTimeline, *, cut: Path
+) -> tuple[bool, str | None, list[Region], dict[str, Any]]:
+    plan = load_plan(root)
+    reason = reader.unavailable_reason()
+    if reason is not None:
+        return False, reason, [], plan
+
+    from yap_studio.project.model import load_project
+
+    project = load_project(root / "project.json")
+    found: list[Region] = []
+
+    if project.video_type == "screen_recording":
+        for item in detect_source(cut, start_s=0.0, end_s=None):
+            found.append(
+                Region(
+                    id=item["id"],
+                    source="cut",
+                    kind=item["kind"],
+                    text_sha256=item["text_sha256"],
+                    start_s=item["start_s"],
+                    end_s=item["end_s"],
+                    box=tuple(item["box"]),
+                )
+            )
+
+    for element in timeline.elements:
+        if element.kind not in _PICTURE_KINDS:
+            continue
+        media = element.payload["media"]
+        source_path = root / media["path"]
+        is_still, _ = _probe_media(source_path)
+        if is_still:
+            start_s = 0.0
+            end_s: float | None = None
+        else:
+            in_s = float(media.get("in_s", 0.0))
+            speed = float(media.get("speed", 1.0))
+            start_s = in_s
+            end_s = in_s + (element.end_frame - element.start_frame) / FPS * speed
+        for item in detect_source(source_path, start_s=start_s, end_s=end_s):
+            found.append(
+                Region(
+                    id=item["id"],
+                    source=element.id,
+                    kind=item["kind"],
+                    text_sha256=item["text_sha256"],
+                    start_s=item["start_s"],
+                    end_s=item["end_s"],
+                    box=tuple(item["box"]),
+                )
+            )
+
+    return True, None, found, plan
+
+
+def picture_regions(
+    root: Path | str,
+    timeline: ResolvedTimeline,
+    *,
+    cut: Path | str,
+) -> dict[str, Any]:
+    """Return active detected regions and plan boxes for picture-stage rendering."""
+    project_root = Path(root)
+    measured, reason, found, plan = _scan_sources(project_root, timeline, cut=Path(cut))
+    added = list(plan["added"])
+    if not measured:
+        return {
+            "measured": False,
+            "reason": reason,
+            "regions": [],
+            "added": added,
+            "dropped": [],
+        }
+
+    dropped_ids_set = {entry["id"] for entry in plan["dropped"]}
+    dropped_sha_set = {entry["text_sha256"] for entry in plan["dropped"]}
+    active: list[Region] = []
+    dropped: list[str] = []
+    seen_dropped: set[str] = set()
+    for region in found:
+        if region.id in dropped_ids_set or region.text_sha256 in dropped_sha_set:
+            if region.id not in seen_dropped:
+                seen_dropped.add(region.id)
+                dropped.append(region.id)
+        else:
+            active.append(region)
+
+    return {
+        "measured": True,
+        "reason": None,
+        "regions": active,
+        "added": added,
+        "dropped": dropped,
+    }
+
+
+def _project_root(project: str) -> Path:
+    try:
+        root = Path(project).expanduser().resolve()
+    except (OSError, ValueError) as exc:
+        raise InputError(str(project), "no project.json here; run yap-studio init first") from exc
+    if not (root / "project.json").is_file():
+        raise InputError(str(project), "no project.json here; run yap-studio init first")
+    return root
+
+
+def _video_window(
+    region: Region,
+    elements_by_id: Mapping[str, ResolvedElement],
+    total_frames: int,
+) -> list[float]:
+    if region.source == "cut":
+        start = 0.0 if region.start_s is None else region.start_s
+        end = round(total_frames / FPS, 6) if region.end_s is None else region.end_s
+        return [round(start, 6), round(end, 6)]
+    element = elements_by_id[region.source]
+    el_start = element.start_frame / FPS
+    el_end = element.end_frame / FPS
+    if region.start_s is None or region.end_s is None:
+        return [round(el_start, 6), round(el_end, 6)]
+    media = element.payload["media"]
+    in_s = float(media.get("in_s", 0.0))
+    speed = float(media.get("speed", 1.0))
+    v_start = min(max(el_start + (region.start_s - in_s) / speed, el_start), el_end)
+    v_end = min(max(el_start + (region.end_s - in_s) / speed, el_start), el_end)
+    return [round(v_start, 6), round(v_end, 6)]
+
+
+def _next_render_hint(project: str) -> str:
+    return f"Run yap-studio run {shlex.quote(str(project))} to render with the change."
+
+
+def blur_list(project: str) -> dict[str, Any]:
+    """List detected screen-blur regions and manually added blur boxes for a project.
+
+    Args:
+        project: Path to the project folder containing project.json.
+    """
+    from yap_studio.project.status import ProjectContext
+
+    with paths.operation():
+        root = _project_root(project)
+        context = ProjectContext(root)
+        timeline = context.resolved_timeline()
+        cut = root / "cut/cut.mp4"
+        measured, reason, found, plan = _scan_sources(root, timeline, cut=cut)
+        dropped_ids_set = {entry["id"] for entry in plan["dropped"]}
+        dropped_sha_set = {entry["text_sha256"] for entry in plan["dropped"]}
+        elements_by_id = {item.id: item for item in timeline.elements}
+
+        regions = [
+            {
+                **region.to_dict(),
+                "dropped": (
+                    region.id in dropped_ids_set or region.text_sha256 in dropped_sha_set
+                ),
+                "video_s": _video_window(region, elements_by_id, timeline.total_frames),
+            }
+            for region in found
+        ]
+        return {
+            "schema": "yap-studio/screen-blur-list@1",
+            "path": PLAN_FILE,
+            "measured": measured,
+            "reason": reason,
+            "regions": regions,
+            "added": list(plan["added"]),
+            "dropped": list(plan["dropped"]),
+        }
+
+
+def blur_add(
+    project: str,
+    start_s: float,
+    end_s: float,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+) -> dict[str, Any]:
+    """Add a manual output-pixel blur box to plans/screen-blur.json.
+
+    Args:
+        project: Path to the project folder containing project.json.
+        start_s: Output start time in seconds, at least 0.
+        end_s: Output end time in seconds, greater than start_s.
+        x: Left edge of the blur box in output pixels.
+        y: Top edge of the blur box in output pixels.
+        width: Width of the blur box in output pixels, at least 8.
+        height: Height of the blur box in output pixels, at least 8.
+    """
+    from yap_studio.canvas import canvas
+    from yap_studio.project.lock import project_lock
+    from yap_studio.project.model import load_project
+
+    with paths.operation():
+        root = _project_root(project)
+        start = _finite_number(start_s, "start_s")
+        if start < 0:
+            raise ValidationError("start_s", "must be >= 0")
+        end = _finite_number(end_s, "end_s")
+        if end <= start:
+            raise ValidationError("end_s", "must be greater than start_s")
+        for name, value in (("x", x), ("y", y), ("width", width), ("height", height)):
+            if type(value) is not int:
+                raise ValidationError(name, "must be an integer")
+        if x < 0:
+            raise ValidationError("x", "must be >= 0")
+        if y < 0:
+            raise ValidationError("y", "must be >= 0")
+        if width < 8:
+            raise ValidationError("width", "must be >= 8")
+        if height < 8:
+            raise ValidationError("height", "must be >= 8")
+
+        frame = canvas(load_project(root / "project.json").shape)
+        if x + width > frame.width:
+            raise ValidationError(
+                "width", f"x + width ({x + width}) exceeds canvas width ({frame.width})"
+            )
+        if y + height > frame.height:
+            raise ValidationError(
+                "height", f"y + height ({y + height}) exceeds canvas height ({frame.height})"
+            )
+
+        with project_lock(root):
+            plan = load_plan(root)
+            max_n = max(
+                (int(item["id"].removeprefix("add-")) for item in plan["added"]),
+                default=0,
+            )
+            plan["added"].append(
+                {
+                    "id": f"add-{max_n + 1}",
+                    "start_s": start,
+                    "end_s": end,
+                    "box": [x, y, width, height],
+                }
+            )
+            saved = _write_plan(root, plan)
+        return {**saved, "next": _next_render_hint(project)}
+
+
+def blur_drop(project: str, id: str) -> dict[str, Any]:
+    """Remove a manual blur box or drop a detected screen-blur region by id.
+
+    Args:
+        project: Path to the project folder containing project.json.
+        id: Blur id to remove ('add-N') or drop ('sb-...').
+    """
+    from yap_studio.project.lock import project_lock
+
+    with paths.operation():
+        root = _project_root(project)
+        if not isinstance(id, str) or not id:
+            raise ValidationError("id", "expected a blur id such as 'sb-...' or 'add-1'")
+
+        if id.startswith("add-"):
+            with project_lock(root):
+                plan = load_plan(root)
+                remaining = [item for item in plan["added"] if item["id"] != id]
+                if len(remaining) == len(plan["added"]):
+                    raise ValidationError("id", f"unknown blur id {id!r}")
+                plan["added"] = remaining
+                saved = _write_plan(root, plan)
+            return {**saved, "next": _next_render_hint(project)}
+
+        if id.startswith("sb-"):
+            listed = blur_list(project)
+            match = next((item for item in listed["regions"] if item["id"] == id), None)
+            if match is None:
+                detail = f"unknown blur id {id!r}"
+                if not listed["measured"] and listed["reason"]:
+                    detail += f" ({listed['reason']})"
+                raise ValidationError("id", detail)
+            with project_lock(root):
+                plan = load_plan(root)
+                if not any(item["id"] == id for item in plan["dropped"]):
+                    plan["dropped"].append(
+                        {"id": match["id"], "text_sha256": match["text_sha256"]}
+                    )
+                saved = _write_plan(root, plan)
+            return {**saved, "next": _next_render_hint(project)}
+
+        raise ValidationError("id", f"unknown blur id {id!r}")

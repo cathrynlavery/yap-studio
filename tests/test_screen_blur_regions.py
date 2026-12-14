@@ -1,0 +1,665 @@
+"""Screen-blur region merging, caching, plan validation, picture regions, and operations."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shlex
+import subprocess
+import sys
+from dataclasses import FrozenInstanceError
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from yap_studio.errors import InputError, ValidationError
+from yap_studio.project.model import Project, Take
+from yap_studio.registry import Op
+from yap_studio.screen_blur import patterns, reader, regions
+from yap_studio.screen_blur.reader import ImageText, TextLine
+from yap_studio.screen_blur.regions import (
+    PLAN_FILE,
+    PLAN_SCHEMA,
+    Region,
+    blur_add,
+    blur_drop,
+    blur_list,
+    detect_source,
+    load_plan,
+    merge,
+    picture_regions,
+    region_id,
+    save_plan,
+)
+from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
+
+
+def _fake_key(tag: str = "0") -> str:
+    return "s" + "k-test-FAKE" + (tag * 24)[:24]
+
+
+def _write_project(
+    root: Path,
+    *,
+    video_type: str | None = "talking_head",
+    shape: str = "vertical",
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    take = root / "take1.mp4"
+    if not take.exists():
+        take.write_bytes(b"fake-take")
+    project = Project(
+        name="demo",
+        takes=(Take(id="t1", path="take1.mp4"),),
+        video_type=video_type,
+        shape=shape,
+    )
+    (root / "project.json").write_text(
+        json.dumps(project.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    return root
+
+
+def _media_element(
+    element_id: str,
+    kind: str,
+    path: Path | str,
+    *,
+    start_frame: int = 30,
+    end_frame: int = 120,
+    in_s: float = 0.0,
+    speed: float = 1.0,
+) -> ResolvedElement:
+    return ResolvedElement(
+        id=element_id,
+        kind=kind,
+        lane="broll",
+        start_frame=start_frame,
+        end_frame=end_frame,
+        layer="front",
+        payload={
+            "media": {
+                "path": str(path),
+                "sha256": "a" * 64,
+                "in_s": in_s,
+                "speed": speed,
+            }
+        },
+    )
+
+
+def test_region_frozen_and_to_dict() -> None:
+    digest = patterns.text_sha256(_fake_key())
+    item = Region(
+        id="sb-12345678",
+        source="cut",
+        kind="key",
+        text_sha256=digest,
+        start_s=1.0,
+        end_s=2.5,
+        box=(0.1, 0.2, 0.3, 0.05),
+    )
+    with pytest.raises(FrozenInstanceError):
+        item.source = "other"  # type: ignore[misc]
+    assert item.to_dict() == {
+        "id": "sb-12345678",
+        "source": "cut",
+        "kind": "key",
+        "text_sha256": digest,
+        "start_s": 1.0,
+        "end_s": 2.5,
+        "box": [0.1, 0.2, 0.3, 0.05],
+    }
+
+
+def test_merge_consecutive_samples_and_union_box() -> None:
+    d1 = patterns.text_sha256(_fake_key("1"))
+    d2 = patterns.text_sha256(_fake_key("2"))
+    samples = [
+        (1.0, [("key", d1, (100.0, 200.0, 200.0, 40.0))]),
+        (1.5, [("assignment", d2, (110.0, 204.0, 210.0, 40.0))]),
+        (2.0, [("key", d1, (105.0, 198.0, 205.0, 40.0))]),
+    ]
+    merged = merge(samples, every=0.5, duration_s=10.0, width=1000, height=500)
+    assert len(merged) == 1
+    region = merged[0]
+    assert region["kind"] == "key"
+    assert region["text_sha256"] == d1
+    assert region["start_s"] == 0.5
+    assert region["end_s"] == 2.5
+    # Height is 40 -> pad = max(6, 12) = 12 on every side.
+    # Union: x1=100-12=88, y1=198-12=186, x2=320+12=332, y2=244+12=256.
+    assert region["box"] == pytest.approx([88 / 1000, 186 / 500, 244 / 1000, 70 / 500])
+
+
+def test_merge_one_missed_sample_bridges_and_two_sample_gap_splits() -> None:
+    digest = patterns.text_sha256(_fake_key("3"))
+    box = (200.0, 100.0, 150.0, 20.0)
+    # 0.5 is missed (1-sample gap) -> bridges 0.0 and 1.0 into [0.0, 1.5].
+    # 1.5 and 2.0 are missed (2-sample gap) -> 2.5 starts a new group [2.0, 3.0].
+    samples = [
+        (0.0, [("key", digest, box)]),
+        (0.5, []),
+        (1.0, [("key", digest, box)]),
+        (1.5, []),
+        (2.0, []),
+        (2.5, [("key", digest, box)]),
+    ]
+    merged = merge(samples, every=0.5, duration_s=10.0, width=1000, height=500)
+    assert len(merged) == 2
+    assert (merged[0]["start_s"], merged[0]["end_s"]) == (0.0, 1.5)
+    assert (merged[1]["start_s"], merged[1]["end_s"]) == (2.0, 3.0)
+
+
+def test_merge_non_overlapping_boxes_stay_apart() -> None:
+    d1 = patterns.text_sha256(_fake_key("a"))
+    d2 = patterns.text_sha256(_fake_key("b"))
+    samples = [
+        (
+            1.0,
+            [
+                ("key", d1, (50.0, 50.0, 100.0, 20.0)),
+                ("assignment", d2, (600.0, 350.0, 120.0, 20.0)),
+            ],
+        ),
+        (
+            1.5,
+            [
+                ("key", d1, (50.0, 50.0, 100.0, 20.0)),
+                ("assignment", d2, (600.0, 350.0, 120.0, 20.0)),
+            ],
+        ),
+    ]
+    merged = merge(samples, every=0.5, duration_s=5.0, width=1000, height=500)
+    assert len(merged) == 2
+    assert [item["kind"] for item in merged] == ["key", "assignment"]
+    assert [item["text_sha256"] for item in merged] == [d1, d2]
+
+
+def test_merge_padding_and_clamping_at_frame_and_time_bounds() -> None:
+    digest = patterns.text_sha256(_fake_key("c"))
+    # Small height (10 px -> 0.3*10=3 < 6) uses minimum 6 px pad; top-left clamps to 0.
+    # Tall height (50 px -> 0.3*50=15 > 6) uses 15 px pad; bottom-right clamps to (width, height).
+    samples = [
+        (0.2, [("key", digest, (2.0, 3.0, 50.0, 10.0))]),
+        (1.8, [("key", digest, (960.0, 460.0, 38.0, 50.0))]),
+    ]
+    merged = merge(samples, every=0.5, duration_s=2.0, width=1000, height=500)
+    assert len(merged) == 2
+    assert (merged[0]["start_s"], merged[0]["end_s"]) == (0.0, 0.7)
+    assert merged[0]["box"] == pytest.approx([0.0, 0.0, 58.0 / 1000, 19.0 / 500])
+    assert (merged[1]["start_s"], merged[1]["end_s"]) == (1.3, 2.0)
+    assert merged[1]["box"] == pytest.approx([945.0 / 1000, 445.0 / 500, 55.0 / 1000, 55.0 / 500])
+
+
+def test_merge_still_image_returns_none_times() -> None:
+    digest = patterns.text_sha256(_fake_key("s"))
+    samples = [(0.0, [("key", digest, (100.0, 100.0, 200.0, 30.0))])]
+    merged = merge(samples, every=0.5, duration_s=None, width=1000, height=500)
+    assert len(merged) == 1
+    assert merged[0]["start_s"] is None
+    assert merged[0]["end_s"] is None
+    # Height 30 -> pad = 9 px on every side.
+    assert merged[0]["box"] == pytest.approx([91.0 / 1000, 91.0 / 500, 218.0 / 1000, 48.0 / 500])
+
+
+def test_region_id_stability() -> None:
+    source_sha = hashlib.sha256(b"video-bytes").hexdigest()
+    text_sha = patterns.text_sha256(_fake_key("id"))
+    expected = "sb-" + hashlib.sha256(f"{source_sha}|{text_sha}|1.50".encode()).hexdigest()[:8]
+    assert region_id(source_sha, text_sha, 1.5) == expected
+    assert region_id(source_sha, text_sha, 1.5001) == expected
+    assert region_id(source_sha, text_sha, 2.0) != expected
+    still_expected = (
+        "sb-" + hashlib.sha256(f"{source_sha}|{text_sha}|0.00".encode()).hexdigest()[:8]
+    )
+    assert region_id(source_sha, text_sha, None) == still_expected
+
+
+def test_detect_source_caches_without_raw_text_and_handles_stills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(cache_root))
+    secret = _fake_key("9")
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"fake-video-content")
+    still = tmp_path / "shot.png"
+    still.write_bytes(b"fake-still-content")
+
+    calls: list[tuple[Path, float, float | None]] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        p = Path(path)
+        calls.append((p, start_s, end_s))
+        line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
+        if p.suffix == ".png":
+            return [(0.0, ImageText(1000, 500, (line,)))]
+        return [
+            (1.0, ImageText(1000, 500, (line,))),
+            (1.5, ImageText(1000, 500, (line,))),
+        ]
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    first = detect_source(clip, start_s=1.0, end_s=3.0)
+    second = detect_source(clip, start_s=1.0, end_s=3.0)
+    assert first == second
+    assert len(calls) == 1
+    assert len(first) == 1
+    assert first[0]["id"].startswith("sb-")
+    assert first[0]["kind"] == "assignment"
+    assert first[0]["start_s"] == 0.5
+    assert first[0]["end_s"] == 2.0
+
+    # Cache files must never hold the raw matched secret text.
+    cache_files = list((cache_root / "screen-text").glob("*.json"))
+    assert len(cache_files) == 1
+    raw_cache = cache_files[0].read_text(encoding="utf-8")
+    assert secret not in raw_cache
+    assert "API_KEY" not in raw_cache
+
+    # Changing the file content invalidates the cache.
+    clip.write_bytes(b"updated-video-content")
+    third = detect_source(clip, start_s=1.0, end_s=3.0)
+    assert len(calls) == 2
+    assert third[0]["id"] != first[0]["id"]
+
+    # Changing VERSION invalidates the cache.
+    monkeypatch.setattr(regions, "VERSION", regions.VERSION + 1)
+    fourth = detect_source(clip, start_s=1.0, end_s=3.0)
+    assert len(calls) == 3
+    assert fourth == third
+
+    # Still image yields None start/end times.
+    still_regions = detect_source(still, start_s=0.0, end_s=None)
+    assert len(still_regions) == 1
+    assert still_regions[0]["start_s"] is None
+    assert still_regions[0]["end_s"] is None
+
+
+def test_plan_load_save_and_strict_validation(tmp_path: Path) -> None:
+    root = _write_project(tmp_path / "proj")
+    assert load_plan(root) == {"schema": PLAN_SCHEMA, "added": [], "dropped": []}
+
+    valid_plan = {
+        "schema": PLAN_SCHEMA,
+        "added": [{"id": "add-1", "start_s": 1.0, "end_s": 3.5, "box": [10, 20, 100, 40]}],
+        "dropped": [{"id": "sb-0123abcd", "text_sha256": "f" * 64}],
+    }
+    saved = save_plan(root, valid_plan)
+    assert saved == valid_plan
+    assert load_plan(root) == valid_plan
+    assert (root / PLAN_FILE).is_file()
+
+    # Corrupt JSON fails naming the file.
+    (root / PLAN_FILE).write_text("{bad json", encoding="utf-8")
+    with pytest.raises(ValidationError) as caught:
+        load_plan(root)
+    assert PLAN_FILE in caught.value.parameter
+
+    bad_cases: list[tuple[dict[str, Any], str]] = [
+        ({**valid_plan, "schema": "yap-studio/wrong@1"}, "schema"),
+        ({**valid_plan, "extra": 1}, "extra"),
+        ({**valid_plan, "added": "nope"}, "added"),
+        ({**valid_plan, "dropped": {}}, "dropped"),
+        (
+            {
+                **valid_plan,
+                "added": [{"id": "add-0", "start_s": 0, "end_s": 1, "box": [0, 0, 10, 10]}],
+            },
+            "added[0].id",
+        ),
+        (
+            {
+                **valid_plan,
+                "added": [
+                    {"id": "add-1", "start_s": 0, "end_s": 1, "box": [0, 0, 10, 10]},
+                    {"id": "add-1", "start_s": 2, "end_s": 3, "box": [0, 0, 10, 10]},
+                ],
+            },
+            "added[1].id",
+        ),
+        (
+            {
+                **valid_plan,
+                "added": [{"id": "add-1", "start_s": -1, "end_s": 1, "box": [0, 0, 10, 10]}],
+            },
+            "added[0].start_s",
+        ),
+        (
+            {
+                **valid_plan,
+                "added": [{"id": "add-1", "start_s": 2, "end_s": 2, "box": [0, 0, 10, 10]}],
+            },
+            "added[0].end_s",
+        ),
+        (
+            {
+                **valid_plan,
+                "added": [{"id": "add-1", "start_s": 0, "end_s": 1, "box": [0, 0, 7, 10]}],
+            },
+            "added[0].box",
+        ),
+        (
+            {
+                **valid_plan,
+                "added": [{"id": "add-1", "start_s": 0, "end_s": 1, "box": [True, 0, 10, 10]}],
+            },
+            "added[0].box",
+        ),
+        (
+            {**valid_plan, "dropped": [{"id": "bad-id", "text_sha256": "a" * 64}]},
+            "dropped[0].id",
+        ),
+        (
+            {**valid_plan, "dropped": [{"id": "sb-0123abcd", "text_sha256": "not-hex"}]},
+            "dropped[0].text_sha256",
+        ),
+        (
+            {
+                **valid_plan,
+                "dropped": [
+                    {"id": "sb-0123abcd", "text_sha256": "a" * 64},
+                    {"id": "sb-0123abcd", "text_sha256": "b" * 64},
+                ],
+            },
+            "dropped[1].id",
+        ),
+    ]
+    for bad_plan, expected_field in bad_cases:
+        (root / PLAN_FILE).write_text(json.dumps(bad_plan), encoding="utf-8")
+        with pytest.raises(ValidationError) as err:
+            load_plan(root)
+        assert err.value.parameter == expected_field
+
+
+def test_picture_regions_unavailable_returns_measured_false(tmp_path: Path) -> None:
+    root = _write_project(tmp_path / "proj", video_type="screen_recording")
+    added_entry = {"id": "add-1", "start_s": 0.5, "end_s": 2.0, "box": [20, 30, 100, 40]}
+    save_plan(root, {"schema": PLAN_SCHEMA, "added": [added_entry], "dropped": []})
+    timeline = ResolvedTimeline((), (), (), 120, 0)
+
+    # Default conftest fixture patches reader.unavailable_reason().
+    result = picture_regions(root, timeline, cut=root / "cut/cut.mp4")
+    assert result == {
+        "measured": False,
+        "reason": "screen text is not read in tests",
+        "regions": [],
+        "added": [added_entry],
+        "dropped": [],
+    }
+
+
+def test_picture_regions_scans_sources_respects_video_type_and_skips_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = _write_project(tmp_path / "proj", video_type="screen_recording")
+    cut = root / "cut/cut.mp4"
+    cut.parent.mkdir(parents=True, exist_ok=True)
+    cut.write_bytes(b"cut-video")
+    rel_vid = root / "broll/demo.mp4"
+    rel_vid.parent.mkdir(parents=True, exist_ok=True)
+    rel_vid.write_bytes(b"insert-video")
+    abs_img = tmp_path / "retained/slide.png"
+    abs_img.parent.mkdir(parents=True, exist_ok=True)
+    abs_img.write_bytes(b"overlay-image")
+
+    cut_secret = _fake_key("c")
+    vid_secret = _fake_key("v")
+    img_secret = _fake_key("i")
+
+    seen_calls: list[tuple[str, float, float | None]] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        p = Path(path)
+        seen_calls.append((p.name, start_s, end_s))
+        if p.name == "cut.mp4":
+            line = TextLine(cut_secret, 0.99, (0.1, 0.1, 0.4, 0.04))
+            return [(1.0, ImageText(1080, 1920, (line,)))]
+        if p.name == "demo.mp4":
+            line = TextLine(vid_secret, 0.99, (0.2, 0.2, 0.3, 0.05))
+            return [(3.0, ImageText(1920, 1080, (line,)))]
+        if p.name == "slide.png":
+            line = TextLine(img_secret, 0.99, (0.1, 0.5, 0.5, 0.06))
+            return [(0.0, ImageText(1200, 800, (line,)))]
+        return []
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    elements = (
+        _media_element(
+            "ins-1",
+            "insert",
+            "broll/demo.mp4",
+            start_frame=60,
+            end_frame=120,
+            in_s=2.0,
+            speed=1.5,
+        ),
+        _media_element("ovl-1", "overlay", abs_img, start_frame=120, end_frame=180),
+        ResolvedElement("tit-1", "title", "agent", 0, 60, "front", {"lines": ["Hello"]}),
+    )
+    timeline = ResolvedTimeline(elements, (), (), 240, 0)
+
+    first = picture_regions(root, timeline, cut=cut)
+    assert first["measured"] is True
+    assert first["reason"] is None
+    assert [r.source for r in first["regions"]] == ["cut", "ins-1", "ovl-1"]
+    assert all(isinstance(r, Region) for r in first["regions"])
+    # Used windows: cut whole, ins-1 [2.0, 2.0 + 2*1.5 = 5.0], ovl-1 still whole.
+    assert seen_calls == [
+        ("cut.mp4", 0.0, None),
+        ("demo.mp4", 2.0, 5.0),
+        ("slide.png", 0.0, None),
+    ]
+
+    # Drop cut region by id, and overlay region by text_sha256 (with a different id).
+    cut_region, ins_region, img_region = first["regions"]
+    save_plan(
+        root,
+        {
+            "schema": PLAN_SCHEMA,
+            "added": [],
+            "dropped": [
+                {"id": cut_region.id, "text_sha256": "0" * 64},
+                {"id": "sb-deadbeef", "text_sha256": img_region.text_sha256},
+            ],
+        },
+    )
+    filtered = picture_regions(root, timeline, cut=cut)
+    assert [r.id for r in filtered["regions"]] == [ins_region.id]
+    assert filtered["dropped"] == [cut_region.id, img_region.id]
+
+    # When video_type is not screen_recording, the cut is skipped.
+    _write_project(root, video_type="talking_head")
+    save_plan(root, {"schema": PLAN_SCHEMA, "added": [], "dropped": []})
+    talking = picture_regions(root, timeline, cut=cut)
+    assert [r.source for r in talking["regions"]] == ["ins-1", "ovl-1"]
+
+
+def test_blur_list_add_and_drop_operations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = _write_project(tmp_path / "proj", video_type="screen_recording", shape="vertical")
+    cut = root / "cut/cut.mp4"
+    cut.parent.mkdir(parents=True, exist_ok=True)
+    cut.write_bytes(b"cut-video")
+    clip = root / "broll/clip.mp4"
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(b"broll-video")
+    still = root / "broll/page.png"
+    still.write_bytes(b"broll-image")
+
+    cut_secret = _fake_key("x")
+    clip_secret = _fake_key("y")
+    still_secret = _fake_key("z")
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del start_s, end_s, every
+        name = Path(path).name
+        if name == "cut.mp4":
+            line = TextLine(cut_secret, 0.99, (0.1, 0.1, 0.3, 0.04))
+            return [(1.0, ImageText(1080, 1920, (line,)))]
+        if name == "clip.mp4":
+            # Clip is used at [10.0, 16.0] with speed=2.0 on output [3.0, 6.0].
+            # Match at t=10.0 merges to [9.5, 10.5]; mapped -> clamped [3.0, 3.25].
+            line = TextLine(clip_secret, 0.99, (0.2, 0.2, 0.3, 0.05))
+            return [(10.0, ImageText(1920, 1080, (line,)))]
+        if name == "page.png":
+            line = TextLine(still_secret, 0.99, (0.1, 0.2, 0.4, 0.05))
+            return [(0.0, ImageText(1000, 1000, (line,)))]
+        return []
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    timeline = ResolvedTimeline(
+        elements=(
+            _media_element(
+                "ins-1",
+                "insert",
+                "broll/clip.mp4",
+                start_frame=90,
+                end_frame=180,
+                in_s=10.0,
+                speed=2.0,
+            ),
+            _media_element("bg-1", "background", "broll/page.png", start_frame=180, end_frame=240),
+        ),
+        findings=(),
+        snapped_anchors=(),
+        total_frames=300,
+        end_hold_frames=0,
+    )
+    monkeypatch.setattr(
+        "yap_studio.project.status.ProjectContext.resolved_timeline",
+        lambda self, **kwargs: timeline,
+    )
+
+    listed = blur_list(str(root))
+    assert listed["measured"] is True
+    assert listed["reason"] is None
+    assert listed["added"] == []
+    by_source = {item["source"]: item for item in listed["regions"]}
+    assert set(by_source) == {"cut", "ins-1", "bg-1"}
+    assert by_source["cut"]["video_s"] == [0.5, 1.5]
+    assert by_source["ins-1"]["video_s"] == [3.0, 3.25]
+    assert by_source["bg-1"]["video_s"] == [6.0, 8.0]
+    assert all(item["dropped"] is False for item in listed["regions"])
+
+    # Add two manual blur boxes and verify next hint & monotonic ids.
+    expected_next = f"Run yap-studio run {shlex.quote(str(root))} to render with the change."
+    added1 = blur_add(str(root), 1.0, 3.0, 100, 200, 300, 80)
+    assert added1["next"] == expected_next
+    assert added1["added"] == [
+        {"id": "add-1", "start_s": 1.0, "end_s": 3.0, "box": [100, 200, 300, 80]}
+    ]
+    added2 = blur_add(str(root), 4.0, 5.5, 0, 0, 1080, 1920)
+    assert [item["id"] for item in added2["added"]] == ["add-1", "add-2"]
+
+    # Drop add-1; next add gets add-3 (no id reuse collision).
+    dropped_add = blur_drop(str(root), "add-1")
+    assert dropped_add["next"] == expected_next
+    assert [item["id"] for item in dropped_add["added"]] == ["add-2"]
+    added3 = blur_add(str(root), 0.0, 1.0, 10, 10, 8, 8)
+    assert [item["id"] for item in added3["added"]] == ["add-2", "add-3"]
+
+    # Drop a detected region by sb- id; records {id, text_sha256} and marks dropped=True.
+    target = by_source["cut"]
+    dropped_sb = blur_drop(str(root), target["id"])
+    assert dropped_sb["next"] == expected_next
+    assert dropped_sb["dropped"] == [
+        {"id": target["id"], "text_sha256": target["text_sha256"]}
+    ]
+    # Dropping the same sb- id a second time is idempotent.
+    dropped_again = blur_drop(str(root), target["id"])
+    assert len(dropped_again["dropped"]) == 1
+
+    listed_after = blur_list(str(root))
+    by_source_after = {item["source"]: item for item in listed_after["regions"]}
+    assert by_source_after["cut"]["dropped"] is True
+    assert by_source_after["ins-1"]["dropped"] is False
+    assert [item["id"] for item in listed_after["added"]] == ["add-2", "add-3"]
+
+    # Unknown ids raise ValidationError.
+    for unknown in ("add-99", "sb-00000000", "other", ""):
+        with pytest.raises(ValidationError) as err:
+            blur_drop(str(root), unknown)
+        assert err.value.parameter == "id"
+
+
+def test_blur_add_validation_for_vertical_and_horizontal_canvas(tmp_path: Path) -> None:
+    vert = _write_project(tmp_path / "vert", shape="vertical")
+    horiz = _write_project(tmp_path / "horiz", shape="horizontal")
+
+    bad_vertical = [
+        (-0.1, 1.0, 0, 0, 10, 10, "start_s"),
+        (float("nan"), 1.0, 0, 0, 10, 10, "start_s"),
+        (2.0, 2.0, 0, 0, 10, 10, "end_s"),
+        (3.0, 2.0, 0, 0, 10, 10, "end_s"),
+        (0.0, 1.0, -1, 0, 10, 10, "x"),
+        (0.0, 1.0, 0, -1, 10, 10, "y"),
+        (0.0, 1.0, 0, 0, 7, 10, "width"),
+        (0.0, 1.0, 0, 0, 10, 7, "height"),
+        (0.0, 1.0, True, 0, 10, 10, "x"),
+        (0.0, 1.0, 1075, 0, 8, 10, "width"),
+        (0.0, 1.0, 0, 1915, 10, 8, "height"),
+    ]
+    for start_s, end_s, x, y, w, h, field in bad_vertical:
+        with pytest.raises(ValidationError) as err:
+            blur_add(str(vert), start_s, end_s, x, y, w, h)
+        assert err.value.parameter == field
+
+    # Horizontal canvas is 1920x1080: x=1500+200 fits, y=1000+100 overflows.
+    ok = blur_add(str(horiz), 0.0, 1.0, 1500, 900, 200, 100)
+    assert ok["added"][0]["box"] == [1500, 900, 200, 100]
+    with pytest.raises(ValidationError) as err:
+        blur_add(str(horiz), 0.0, 1.0, 0, 1000, 100, 100)
+    assert err.value.parameter == "height"
+
+    with pytest.raises(InputError):
+        blur_add(str(tmp_path / "missing-project"), 0.0, 1.0, 0, 0, 10, 10)
+
+
+def test_operations_are_registry_ready_and_imports_stay_light() -> None:
+    for name, fn in (
+        ("blur_list", blur_list),
+        ("blur_add", blur_add),
+        ("blur_drop", blur_drop),
+    ):
+        op = Op(name, fn, summary=name, side_effects="test")
+        schema = op.input_schema()
+        assert schema["type"] == "object"
+        assert "project" in schema["properties"]
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "import yap_studio.screen_blur.regions\n"
+            "for forbidden in ('numpy', 'yap_studio.stages', 'yap_studio.feedback', "
+            "'yap_studio.project'):\n"
+            "    assert forbidden not in sys.modules, forbidden\n",
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
