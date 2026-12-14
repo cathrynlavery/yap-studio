@@ -52,6 +52,7 @@ CHECK_IDS: tuple[str, ...] = (
     "platform.safe_area",
     "platform.chapters",
     "taste.rules",
+    "privacy.secret",
 )
 
 PILOT_CHECK_IDS: tuple[str, ...] = (

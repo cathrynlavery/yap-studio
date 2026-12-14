@@ -560,6 +560,146 @@ def _loudness_notes(structure: StructureResult, thresholds: Thresholds) -> list[
     return notes
 
 
+def _allowed_screen_text(
+    media_path: Path, allowed_text: frozenset[str] | None,
+) -> frozenset[str]:
+    if allowed_text is not None:
+        return frozenset(allowed_text)
+    from yap_studio.checks.brief_checks import _project_root_for
+    from yap_studio.errors import YapError
+    from yap_studio.screen_blur import regions
+
+    root = _project_root_for(media_path)
+    if root is None:
+        return frozenset()
+    try:
+        plan = regions.load_plan(root)
+    except (YapError, OSError, ValueError):
+        return frozenset()
+    return frozenset(entry["text_sha256"] for entry in plan["dropped"])
+
+
+def _seconds_arg(value: float) -> str:
+    text = f"{max(0.0, value):.2f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _pixel_box(
+    normalized: Sequence[float], width: int, height: int,
+) -> list[int]:
+    nx, ny, nw, nh = normalized
+    x = max(0, min(width, round(nx * width)))
+    y = max(0, min(height, round(ny * height)))
+    x2 = max(0, min(width, round((nx + nw) * width)))
+    y2 = max(0, min(height, round((ny + nh) * height)))
+    w = max(1, x2 - x)
+    h = max(1, y2 - y)
+    if width >= 8 and w < 8:
+        w = 8
+        x = min(x, width - w)
+    if height >= 8 and h < 8:
+        h = 8
+        y = min(y, height - h)
+    return [x, y, w, h]
+
+
+def _check_privacy_secret(
+    media_path: Path,
+    info: ffmpeg.MediaInfo,
+    *,
+    allowed_text: frozenset[str] | None = None,
+) -> tuple[list[Finding], dict[str, object]]:
+    from yap_studio.screen_blur import patterns, reader, regions
+
+    reason = reader.unavailable_reason()
+    if reason is not None:
+        return [], {"ran": False, "reason": f"screen text not read: {reason}"}
+
+    every = regions.DEFAULT_EVERY
+    frames = reader.read_video(media_path, every=every)
+    coverage: dict[str, object] = {"ran": True, "reason": None}
+    if not frames:
+        return [], coverage
+
+    allowed = _allowed_screen_text(media_path, allowed_text)
+    width = frames[0][1].width
+    height = frames[0][1].height
+    matched_samples: list[
+        tuple[float, list[tuple[str, str, tuple[float, float, float, float]]]]
+    ] = []
+    for sample_t, image_text in frames:
+        frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
+        for line in image_text.lines:
+            hits = patterns.find_secrets(line.text)
+            if not hits:
+                continue
+            hashed_hits = [
+                (kind, span_start, span_end, patterns.text_sha256(line.text[span_start:span_end]))
+                for kind, span_start, span_end in hits
+            ]
+            allowed_spans = [
+                (span_start, span_end)
+                for _, span_start, span_end, digest in hashed_hits
+                if digest in allowed
+            ]
+            nx, ny, nw, nh = line.box
+            pixel_box = (
+                nx * image_text.width,
+                ny * image_text.height,
+                nw * image_text.width,
+                nh * image_text.height,
+            )
+            for kind, span_start, span_end, digest in hashed_hits:
+                if digest in allowed or any(
+                    span_start < a_end and a_start < span_end
+                    for a_start, a_end in allowed_spans
+                ):
+                    continue
+                frame_matches.append((kind, digest, pixel_box))
+        matched_samples.append((sample_t, frame_matches))
+
+    duration_s = info.video_duration_s or info.duration_s
+    if duration_s is None and info.video_frames and info.fps and info.fps > 0:
+        duration_s = float(info.video_frames / info.fps)
+    if duration_s is None or duration_s <= 0:
+        duration_s = max(t for t, _ in frames) + every
+
+    merged = regions.merge(
+        matched_samples,
+        every=every,
+        duration_s=duration_s,
+        width=width,
+        height=height,
+    )
+    findings: list[Finding] = []
+    for group in merged:
+        kind = group["kind"]
+        start_s = float(group["start_s"])
+        end_s = float(group["end_s"])
+        x, y, w, h = _pixel_box(group["box"], width, height)
+        findings.append(
+            Finding(
+                "privacy.secret",
+                "fail",
+                f"Readable secret ({kind}) on screen from "
+                f"{format_time(start_s)} to {format_time(end_s)}.",
+                time_s=start_s,
+                suggested_action=(
+                    f"Blur it: yap-studio blur add PROJECT "
+                    f"--start {_seconds_arg(start_s)} --end {_seconds_arg(end_s)} "
+                    f"--box {x} {y} {w} {h}, then run again."
+                ),
+                evidence={
+                    "kind": kind,
+                    "start_s": start_s,
+                    "end_s": end_s,
+                    "box": [x, y, w, h],
+                },
+            )
+        )
+    return findings, coverage
+
+
 def verify(
     media: str,
     edl: str | None = None,
@@ -617,6 +757,7 @@ def _verify(
     click_audio: str | Path | None = None,
     words_audio: str | Path | None = None,
     project_dir: str | Path | None = None,
+    allowed_text: frozenset[str] | None = None,
 ) -> dict:
     """Verify internal transition windows while retaining every audio join check."""
     del strict  # Exit policy belongs to report.exit_code; keep this public parameter.
@@ -1000,6 +1141,11 @@ def _verify(
                     taste_check = check_taste(media_path, taste_record)
                     findings.extend(taste_check.findings)
                     coverage["taste.rules"] = taste_check.coverage
+
+            privacy_findings, coverage["privacy.secret"] = _check_privacy_secret(
+                media_path, info, allowed_text=allowed_text,
+            )
+            findings.extend(privacy_findings)
 
             youtube_text = None
             coverage["platform.chapters"] = {"ran": False, "reason": "no chapters in this video"}
