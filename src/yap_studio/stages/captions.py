@@ -75,6 +75,8 @@ from yap_studio.stages.green_screen import (
     caption_breaks,
     clip_layout_phrases,
     layout_windows,
+    webcam_box,
+    webcam_windows,
 )
 from yap_studio.style import ResolvedStyle
 from yap_studio.style.loader import _contrast
@@ -664,6 +666,49 @@ def caption_offsets(
                            **({"controls_blocked": True} if blocked else {}),
                            "offset_px": offset, "reason": reason})
     return placements
+
+
+_BOTTOM_WEBCAM_CORNERS = frozenset({"bottom_right", "bottom_left"})
+
+
+def apply_webcam_offsets(
+    placements: Sequence[Mapping[str, Any]],
+    plan: LayerPlan,
+    timeline: ResolvedTimeline,
+    style: ResolvedStyle | Mapping[str, Any],
+) -> list[dict]:
+    """Lift phrases overlapping bottom-corner webcam windows above the box top."""
+    size = getattr(timeline, "webcam", None)
+    if size is None:
+        return [dict(item) for item in placements]
+    bottom_windows = [
+        (start, end, webcam_box(corner, size))
+        for start, end, layout, corner in webcam_windows(timeline)
+        if layout == "corner" and corner in _BOTTOM_WEBCAM_CORNERS
+    ]
+    if not bottom_windows:
+        return [dict(item) for item in placements]
+    data = style.data if isinstance(style, ResolvedStyle) else style
+    clearance = face_clearance_px(data)
+    fps = int(plan.variables["fps"])
+    slots = json.loads(plan.variables["phrases"])
+    band_bottom = plan.y + plan.height
+    lifted = []
+    for item, phrase in zip(placements, slots, strict=True):
+        entry = dict(item)
+        phrase_start = plan.start_frame + math.ceil(round(phrase["start"] * fps, 6))
+        phrase_end = plan.start_frame + math.ceil(round(phrase["end"] * fps, 6))
+        tops = [
+            box.y for start, end, box in bottom_windows
+            if max(phrase_start, start) < min(phrase_end, end)
+        ]
+        if tops:
+            needed = math.floor(min(tops) - clearance - band_bottom)
+            if needed < entry["offset_px"]:
+                entry["offset_px"] = needed
+                entry["reason"] = "raised for webcam box"
+        lifted.append(entry)
+    return lifted
 
 
 def caption_shrink(checks: Mapping[str, Any] | None, plan: LayerPlan) -> dict[str, Any]:
@@ -1724,6 +1769,7 @@ def captions(project_dir: Path, *, force: bool = False,
                                          text_hook_end_frame=text_hook[1] if text_hook else None,
                                          splits=[(start, end, layout.seam_y)
                                                  for start, end, layout in splits])
+            placements = apply_webcam_offsets(placements, plan, timeline, style)
             if any(item.get("controls_blocked") for item in placements):
                 result["warnings"].append(
                     "Some captions cannot clear the app controls without covering a face "

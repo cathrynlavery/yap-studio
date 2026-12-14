@@ -19,8 +19,9 @@ from test_timeline import project as project
 
 from yap_studio import audio, cli, ffmpeg, paths, webcam
 from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.faces.clearance import head_box
 from yap_studio.faces.mapping import map_cut_faces, map_picture_faces
-from yap_studio.faces.model import Box, FaceBox
+from yap_studio.faces.model import Box
 from yap_studio.feedback.changes import _element_kind_name
 from yap_studio.project import init_project
 from yap_studio.project.model import (
@@ -464,11 +465,26 @@ def test_map_cut_faces_handles_webcam_corner_full_and_off() -> None:
         ),
         (), (), 90, 0, webcam=(1920, 1080),
     )
+    raw, _ = map_cut_faces(
+        cut, total_frames=90, end_hold_frames=0, zooms=(), inserts=(),
+        video=cut.video, layouts=green.layout_windows(timeline),
+    )
     mapped, sources = map_picture_faces(cut, timeline, zooms=(), video=cut.video)
     expected_box = green.webcam_box("bottom_right", (1920, 1080))
-    expected_face = (FaceBox(Box(*expected_box), 1.0, "detected"),)
     for frame in (*range(0, 20), *range(60, 90)):
-        assert mapped.frames[frame] == expected_face
+        assert len(raw.frames[frame]) == 1
+        raw_face = raw.frames[frame][0]
+        assert raw_face.confidence == 1.0 and raw_face.source == "detected"
+        raw_head = head_box(raw_face.box)
+        assert (raw_head.x, raw_head.y, raw_head.w, raw_head.h) == pytest.approx(
+            tuple(expected_box), abs=1e-6,
+        )
+        assert len(mapped.frames[frame]) == 1
+        face = mapped.frames[frame][0]
+        assert face.confidence == 1.0 and face.source == "detected"
+        head = head_box(face.box)
+        assert (head.y, head.h) == pytest.approx((expected_box.y, expected_box.height), abs=1e-6)
+        assert (head.x, head.w) == pytest.approx((expected_box.x, expected_box.width), abs=0.02)
     for frame in range(20, 40):
         assert mapped.frames[frame] == ()
     for frame in range(40, 60):

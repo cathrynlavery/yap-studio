@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from yap_studio.faces.clearance import DEFAULT_HAIR
 from yap_studio.faces.detect import find_gaps
 from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
 from yap_studio.stages.green_screen import WebcamBox, layout_windows
@@ -169,9 +170,12 @@ def map_cut_faces(
                     if box == WebcamBox(0, 0, video.width, video.height):
                         faces, source = (), "webcam_full"
                     else:
-                        faces = (
-                            FaceBox(Box(box.x, box.y, box.width, box.height), 1.0, "detected"),
-                        )
+                        # Invert head_box so clearance hair expansion recovers the exact webcam box.
+                        w = box.width / (1 + 2 * DEFAULT_HAIR.sides)
+                        x = box.x + DEFAULT_HAIR.sides * w
+                        h = box.height / (1 + DEFAULT_HAIR.above)
+                        y = box.y + DEFAULT_HAIR.above * h
+                        faces = (FaceBox(Box(x, y, w, h), 1.0, "detected"),)
                         source = "webcam_box"
                 else:
                     bx, by, width, _ = box
