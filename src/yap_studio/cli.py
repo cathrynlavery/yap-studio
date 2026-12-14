@@ -2188,6 +2188,9 @@ def _parser() -> argparse.ArgumentParser:
     from yap_studio.video_type_command import add_parser as add_video_type_parser
 
     add_video_type_parser(subparsers)
+    from yap_studio.webcam_command import add_parser as add_webcam_parser
+
+    add_webcam_parser(subparsers)
     from yap_studio.brief_command import add_parser as add_brief_parser
 
     add_brief_parser(subparsers)

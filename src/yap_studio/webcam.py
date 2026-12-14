@@ -32,6 +32,12 @@ SOUND_FLOOR_DB = -50
 SYNC_MIN = 0.2
 # Measure speech-to-noise dynamics across 50 ms frames.
 QUALITY_FRAME_S = 0.05
+# Sample up to eight frames per window when measuring corner screen activity.
+CORNER_SAMPLES = 8
+# Keep bottom_right unless another corner is quieter by more than this margin.
+CORNER_TOLERANCE = 4.0
+
+_CORNERS = ("bottom_right", "bottom_left", "top_right", "top_left")
 
 _SYNC_FIX = (
     "Record with sound on both, or pass --webcam-offset SECONDS "
@@ -476,3 +482,75 @@ def webcam_cut(
         finally:
             temporary.unlink(missing_ok=True)
     return cached
+
+
+def corner_scores(
+    cut: Path, start: int, end: int, size: tuple[int, int]
+) -> dict[str, float]:
+    """Measure corner screen motion plus edge gradient over a half-open frame window."""
+    from yap_studio.stages.green_screen import webcam_box
+
+    if isinstance(start, bool) or isinstance(end, bool) or start < 0 or end <= start:
+        raise ValidationError("window", "must have 0 <= start < end")
+    canvas_w, canvas_h = size
+    if canvas_w <= 0 or canvas_h <= 0:
+        raise ValidationError("size", "must be positive width and height")
+    cut_path = paths.validate_input(cut)
+    frames = end - start
+    picks = sorted({
+        start + round(i * (frames - 1) / (CORNER_SAMPLES - 1))
+        for i in range(CORNER_SAMPLES)
+    })
+    quarter_w = max(1, round(canvas_w / 4))
+    quarter_h = max(1, round(canvas_h / 4))
+    select = "+".join(f"eq(n,{frame})" for frame in picks)
+    result = ffmpeg.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error",
+            "-i", str(cut_path),
+            "-an",
+            "-vf", f"select='{select}',scale={quarter_w}:{quarter_h}:flags=area,format=gray",
+            "-fps_mode", "passthrough",
+            "-frames:v", str(len(picks)),
+            "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1",
+        ],
+        binary=True,
+        timeout_s=_timeout(end / _WEBCAM_FPS),
+    )
+    frame_bytes = quarter_w * quarter_h
+    if len(result.stdout) != len(picks) * frame_bytes:
+        raise InputError(
+            str(cut_path),
+            f"expected {len(picks)} sampled frames for {start}-{end}, got "
+            f"{len(result.stdout) // frame_bytes}",
+        )
+    samples = np.frombuffer(result.stdout, dtype=np.uint8).reshape(
+        len(picks), quarter_h, quarter_w
+    )
+    scores: dict[str, float] = {}
+    for corner in _CORNERS:
+        box = webcam_box(corner, size)
+        x0 = max(0, min(quarter_w - 1, round(box.x / 4)))
+        y0 = max(0, min(quarter_h - 1, round(box.y / 4)))
+        x1 = max(x0 + 1, min(quarter_w, round((box.x + box.width) / 4)))
+        y1 = max(y0 + 1, min(quarter_h, round((box.y + box.height) / 4)))
+        region = samples[:, y0:y1, x0:x1].astype(np.float64)
+        motion = float(np.mean(np.abs(np.diff(region, axis=0)))) if region.shape[0] > 1 else 0.0
+        grad_x = float(np.mean(np.abs(np.diff(region, axis=2)))) if region.shape[2] > 1 else 0.0
+        grad_y = float(np.mean(np.abs(np.diff(region, axis=1)))) if region.shape[1] > 1 else 0.0
+        scores[corner] = round(motion + grad_x + grad_y, 2)
+    return scores
+
+
+def quiet_corner(scores: dict[str, float]) -> str:
+    """Keep bottom_right unless another corner scores lower by more than CORNER_TOLERANCE."""
+    if not scores:
+        raise ValidationError("scores", "must contain at least one corner score")
+    ordered = [corner for corner in _CORNERS if corner in scores]
+    ordered.extend(corner for corner in scores if corner not in ordered)
+    best = min(ordered, key=lambda corner: scores[corner])
+    if "bottom_right" not in scores:
+        return best
+    if round(scores["bottom_right"] - scores[best], 9) > CORNER_TOLERANCE:
+        return best
+    return "bottom_right"

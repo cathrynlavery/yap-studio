@@ -26,6 +26,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `voice` | Propose and review a fix for a misspoken word in your own voice. |
 | `assemble` | Render and verify the final video. |
 | `grade show`, `grade set`, `grade sample` | Inspect, sample or override the picture grade. |
+| `webcam corners DIR [--json]` | Score each screen corner for corner webcam windows and suggest the quietest corner. |
 | `video-type show [DIR] [--json]` | Show the saved default, this video's choices and the questions. |
 | `video-type set [DIR] [--type TYPE] [--broll SOURCE ...] [--default] [--json]` | Record a video's type and B-roll sources, or save the default without DIR. |
 | `brief show [DIR] [--json]` | Show the video's brief, what it still needs and the next step. |
