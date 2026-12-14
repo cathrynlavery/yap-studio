@@ -41,8 +41,17 @@ def _sync_error(path: str | os.PathLike[str], message: str) -> InputError:
 
 def sound(path: str | os.PathLike[str]) -> np.ndarray | None:
     """Decode mono 8 kHz sound up to SYNC_SECONDS, or return None when unusable."""
+    info = ffmpeg.probe(path, count_frames=False)
+    if not info.has_audio:
+        return None
+    duration = info.audio_duration_s if info.audio_duration_s is not None else info.duration_s
+    limit = (
+        SYNC_SECONDS
+        if duration is None or duration + max(0.0, info.audio_offset_s) > SYNC_SECONDS
+        else None
+    )
     try:
-        _, samples = audio.decode(path, sr=SYNC_RATE)
+        _, samples = audio.decode(path, sr=SYNC_RATE, dur_s=limit)
     except InputError as exc:
         if exc.reason == "no audio stream":
             return None
@@ -180,7 +189,8 @@ def remux_sound(
     try:
         ffmpeg.run(
             [
-                "ffmpeg", "-y", "-i", str(screen_path), "-i", str(webcam_path),
+                "ffmpeg", "-nostdin", "-v", "error", "-y",
+                "-i", str(screen_path), "-i", str(webcam_path),
                 "-filter_complex", audio_graph,
                 "-map", "0:v:0", "-map", "[a]",
                 "-c:v", "copy", "-c:a", "pcm_s16le", "-ar", "48000",

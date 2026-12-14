@@ -214,10 +214,17 @@ _ELEMENT_FIELDS = {
         "color_pop", "background_blur", "spotlight", "sticker_freeze", "outline",
         "clone_flash",
     )},
+    "webcam": {
+        "layout": {**_enum("corner", "full", "off"), "default": "corner"},
+        "corner": {
+            **_enum("bottom_right", "bottom_left", "top_right", "top_left"),
+            "default": "bottom_right",
+        },
+    },
 }
 _ELEMENT_FIELDS = {kind: {**fields, "sfx": {"oneOf": [
     {"const": False}, _obj({"shift_s": _num(minimum=-1, maximum=1)}, ("shift_s",)),
-]}} if kind not in {"grade_compare", "sound"} else fields
+]}} if kind not in {"grade_compare", "sound", "webcam"} else fields
                    for kind, fields in _ELEMENT_FIELDS.items()}
 _ELEMENT_REQUIRED = {
     "chapter": ("title",),
@@ -228,6 +235,7 @@ _ELEMENT_REQUIRED = {
     "sound": ("sound",),
     "grade_compare": (),
     "moment": ("style",),
+    "webcam": (),
 }
 
 
@@ -285,7 +293,7 @@ def _element(kind: str) -> dict[str, Any]:
         }]
     return _obj({
         "id": _ID, "kind": {"const": kind},
-        "lane": {"const": "agent"} if kind in {"moment", "grade_compare", "chapter"}
+        "lane": {"const": "agent"} if kind in {"moment", "grade_compare", "chapter", "webcam"}
         else _enum("agent", "broll"),
         "start": _ANCHOR, "end": _ANCHOR, "hold_s": _POSITIVE,
         **_ELEMENT_FIELDS[kind],

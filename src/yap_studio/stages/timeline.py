@@ -192,6 +192,7 @@ class ResolvedTimeline:
     beat_snaps: tuple[dict[str, Any], ...] = ()
     steps: dict[str, Any] | None = None
     camera_3d: bool = False
+    webcam: tuple[int, int] | None = None
 
     @property
     def valid(self) -> bool:
@@ -212,6 +213,7 @@ class ResolvedTimeline:
                 "end_hold_frames": self.end_hold_frames, "valid": self.valid,
                 **({"steps": copy.deepcopy(self.steps)} if self.steps is not None else {}),
                 **({"camera_3d": True} if self.camera_3d else {}),
+                **({"webcam": list(self.webcam)} if self.webcam is not None else {}),
                 "elements": [item.to_dict() for item in self.elements],
                 "findings": [item.to_dict() for item in self.findings],
                 "snapped_anchors": copy.deepcopy(list(self.snapped_anchors)),
@@ -667,6 +669,9 @@ def _resolve(context: ProjectContext, lanes: dict[str, TimelineLane]) -> Resolve
                 if element.kind == "background":
                     payload["box_px"] = [0, 0, CANVAS_WIDTH_PX, CANVAS_HEIGHT_PX]
                     green_screen.resolve_payload(payload, style)
+                if element.kind == "webcam":
+                    payload.setdefault("layout", "corner")
+                    payload.setdefault("corner", "bottom_right")
                 if element.kind == "transition":
                     point = resolve_anchor(element.start, cut_words, sources, edit)
                     joined = joins.get((point.word, point.segment))
@@ -1263,12 +1268,28 @@ def _resolve(context: ProjectContext, lanes: dict[str, TimelineLane]) -> Resolve
         item.kind == "moment" and item.payload["style"] == "clone_flash" for item in resolved
     ) else None)
     check_moments(resolved, style, finding, keyed_screen=keyed_screen)
+    has_webcam = any(bool(take.webcam) for take in context.project.takes)
+    webcams = [item for item in resolved if item.kind == "webcam"]
+    for index, item in enumerate(webcams):
+        if not has_webcam:
+            finding(
+                "webcam_missing",
+                "webcam element requires a webcam recording",
+                item,
+                suggested_action="Remove the webcam element, or start the project with a webcam "
+                "recording (--webcam).",
+            )
+        for other in webcams[:index]:
+            if item.start_frame < other.end_frame and other.start_frame < item.end_frame:
+                finding("webcam_overlap", "webcam elements cannot overlap", other, item)
     if camera_3d:
         findings.extend(camera_findings(resolved, style["moves"]))
+    webcam_size = (delivery.width, delivery.height) if has_webcam else None
     return ResolvedTimeline(tuple(sorted([*resolved, *framing],
                                         key=lambda item: (item.start_frame, item.id))),
                             tuple(findings), tuple(snaps), total_frames, hold_frames,
-                            beat_snaps=tuple(beat_snaps), steps=steps, camera_3d=camera_3d)
+                            beat_snaps=tuple(beat_snaps), steps=steps, camera_3d=camera_3d,
+                            webcam=webcam_size)
 
 
 def _broll_facts(

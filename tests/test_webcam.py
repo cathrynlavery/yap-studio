@@ -6,15 +6,31 @@ import importlib.util
 import json
 import subprocess
 import wave
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
+import jsonschema
 import numpy as np
 import pytest
+from test_faces_mapping import _cut
+from test_timeline import add, publish_cut, write
+from test_timeline import project as project
 
 from yap_studio import audio, cli, ffmpeg, paths, webcam
 from yap_studio.errors import InputError, ValidationError, YapError
+from yap_studio.faces.mapping import map_cut_faces, map_picture_faces
+from yap_studio.faces.model import Box, FaceBox
+from yap_studio.feedback.changes import _element_kind_name
 from yap_studio.project import init_project
-from yap_studio.project.model import load_project
+from yap_studio.project.model import (
+    ProjectFileError,
+    json_schema,
+    load_project,
+    parse_document,
+)
+from yap_studio.stages import green_screen as green
+from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline, resolve_timeline
 
 ROOT = Path(__file__).parents[1]
 RATE = 48_000
@@ -339,3 +355,245 @@ def test_new_project_webcam_copies_both_and_passes_flags(
     assert "Do not combine" in capsys.readouterr().err
     assert module.main(["--add", "DIR", "--webcam", "cam.mov"]) == 1
     assert "Do not combine" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("size", [(1080, 1920), (1920, 1080)])
+@pytest.mark.parametrize("corner", ["bottom_right", "bottom_left", "top_right", "top_left"])
+def test_webcam_box_corners_margins_and_even_pixels(
+    size: tuple[int, int], corner: str,
+) -> None:
+    canvas_w, canvas_h = size
+    box = green.webcam_box(corner, size)
+    assert isinstance(box, green.WebcamBox)
+    assert (box.width, box.height) == (
+        round(canvas_w * green.WEBCAM_SCALE),
+        round(canvas_h * green.WEBCAM_SCALE),
+    )
+    assert all(value % 2 == 0 for value in box)
+    if corner.endswith("right"):
+        assert box.x + box.width == canvas_w - green.WEBCAM_MARGIN_PX
+    else:
+        assert box.x == green.WEBCAM_MARGIN_PX
+    if corner.startswith("bottom"):
+        assert box.y + box.height == canvas_h - green.WEBCAM_MARGIN_PX
+    else:
+        assert box.y == green.WEBCAM_MARGIN_PX
+
+
+def test_webcam_box_rounds_odd_quarter_dimensions_to_even_pixels() -> None:
+    box = green.webcam_box("top_left", (1004, 1004))
+    assert box.width % 2 == 0 and box.height % 2 == 0
+    assert (box.width, box.height) == (252, 252)
+
+
+def test_webcam_windows_and_layout_windows() -> None:
+    bg = ResolvedElement("broll-bg", "background", "broll", 5, 25, "front", {"layout": "bottom"})
+    no_webcam = ResolvedTimeline((bg,), (), (), 120, 0)
+    assert green.webcam_windows(no_webcam) == []
+    assert green.layout_windows(no_webcam) == [(5, 25, green.person_box("bottom"), 0)]
+
+    double = SimpleNamespace(elements=(bg,), total_frames=120)
+    assert green.layout_windows(double) == [(5, 25, green.person_box("bottom"), 0)]
+
+    default_only = ResolvedTimeline((), (), (), 120, 0, webcam=(1920, 1080))
+    assert green.webcam_windows(default_only) == [(0, 120, "corner", "bottom_right")]
+    assert green.layout_windows(default_only) == [
+        (0, 120, green.webcam_box("bottom_right", (1920, 1080)), 0),
+    ]
+
+    explicit = ResolvedTimeline(
+        (
+            ResolvedElement(
+                "agent-cam-1", "webcam", "agent", 10, 30, "front",
+                {"layout": "corner", "corner": "top_left"},
+            ),
+            ResolvedElement(
+                "agent-cam-2", "webcam", "agent", 30, 50, "front",
+                {"layout": "full", "corner": "bottom_right"},
+            ),
+            ResolvedElement(
+                "agent-cam-3", "webcam", "agent", 70, 90, "front",
+                {"layout": "off", "corner": "bottom_right"},
+            ),
+        ),
+        (), (), 120, 0, webcam=(1920, 1080),
+    )
+    assert green.webcam_windows(explicit) == [
+        (0, 10, "corner", "bottom_right"),
+        (10, 30, "corner", "top_left"),
+        (30, 50, "full", "bottom_right"),
+        (50, 70, "corner", "bottom_right"),
+        (70, 90, "off", "bottom_right"),
+        (90, 120, "corner", "bottom_right"),
+    ]
+    assert green.layout_windows(explicit) == [
+        (0, 10, green.webcam_box("bottom_right", (1920, 1080)), 0),
+        (10, 30, green.webcam_box("top_left", (1920, 1080)), 0),
+        (30, 50, green.WebcamBox(0, 0, 1920, 1080), 0),
+        (50, 70, green.webcam_box("bottom_right", (1920, 1080)), 0),
+        (90, 120, green.webcam_box("bottom_right", (1920, 1080)), 0),
+    ]
+
+    flush = ResolvedTimeline(
+        (
+            ResolvedElement("agent-a", "webcam", "agent", 0, 30, "front", {"layout": "full"}),
+            ResolvedElement("agent-b", "webcam", "agent", 30, 60, "front", {"layout": "off"}),
+        ),
+        (), (), 60, 0, webcam=(1080, 1920),
+    )
+    assert green.webcam_windows(flush) == [
+        (0, 30, "full", "bottom_right"),
+        (30, 60, "off", "bottom_right"),
+    ]
+    assert green.layout_windows(flush) == [(0, 30, green.WebcamBox(0, 0, 1080, 1920), 0)]
+
+
+def test_map_cut_faces_handles_webcam_corner_full_and_off() -> None:
+    cut = _cut(90)
+    cut = replace(cut, video=replace(cut.video, width=1920, height=1080))
+    timeline = ResolvedTimeline(
+        (
+            ResolvedElement(
+                "agent-full", "webcam", "agent", 20, 40, "front",
+                {"layout": "full", "corner": "bottom_right"},
+            ),
+            ResolvedElement(
+                "agent-off", "webcam", "agent", 40, 60, "front",
+                {"layout": "off", "corner": "bottom_right"},
+            ),
+        ),
+        (), (), 90, 0, webcam=(1920, 1080),
+    )
+    mapped, sources = map_picture_faces(cut, timeline, zooms=(), video=cut.video)
+    expected_box = green.webcam_box("bottom_right", (1920, 1080))
+    expected_face = (FaceBox(Box(*expected_box), 1.0, "detected"),)
+    for frame in (*range(0, 20), *range(60, 90)):
+        assert mapped.frames[frame] == expected_face
+    for frame in range(20, 40):
+        assert mapped.frames[frame] == ()
+    for frame in range(40, 60):
+        assert mapped.frames[frame] == cut.frames[frame]
+    assert sources == [
+        {"start_frame": 0, "end_frame": 20, "source": "webcam_box"},
+        {"start_frame": 20, "end_frame": 40, "source": "webcam_full"},
+        {"start_frame": 40, "end_frame": 60, "source": "cut"},
+        {"start_frame": 60, "end_frame": 90, "source": "webcam_box"},
+    ]
+
+
+def test_captions_keep_off_webcam_box() -> None:
+    from test_captions_render import _phrases, _style
+
+    from yap_studio.stages.captions import (
+        caption_band_geometry,
+        caption_layer_plan,
+        caption_offsets,
+    )
+
+    style = _style(placement="avoid_face", entry_ms=0, background_mode="none")
+    geometry = caption_band_geometry(style.data["captions"], safe_bottom_px=1740)
+    cut = _cut(90)
+    clear_face = replace(cut.frames[0][0], box=Box(100, 100, 120, 120))
+    cut = replace(cut, frames=((clear_face,),) * 90)
+    slots = json.loads(caption_layer_plan(_phrases(style), style, frames=90).variables["phrases"])
+    box = green.webcam_box("bottom_right", (1080, 1920))
+    mapped, _ = map_cut_faces(
+        cut, total_frames=90, end_hold_frames=0, zooms=(), inserts=(),
+        video=cut.video, layouts=[(0, 90, box, 0)],
+    )
+    assert caption_offsets(slots, geometry, cut, style)[0]["offset_px"] == 0
+    assert caption_offsets(slots, geometry, mapped, style)[0]["offset_px"] != 0
+
+
+@pytest.mark.parametrize("name", ["timeline", "timeline-fragment"])
+def test_webcam_element_schema_and_validation(name: str) -> None:
+    item = {
+        "id": "agent-cam", "kind": "webcam", "lane": "agent",
+        "start": {"time": 1}, "hold_s": 2,
+    }
+    data: dict[str, object] = {"schema": "yap-studio/timeline@1", "elements": [item]}
+    if name == "timeline":
+        data["words_sha256"] = {}
+    jsonschema.validate(data, json_schema(name))
+    parsed = parse_document(name, data, lane="agent")
+    assert parsed.elements[0].kind == "webcam"
+
+    for bad in (
+        {"layout": "side"},
+        {"corner": "center"},
+        {"lane": "broll"},
+        {"sfx": False},
+        {"end": {"time": 3}, "hold_s": 2},
+    ):
+        broken = {**item, **bad}
+        payload = {**data, "elements": [broken]}
+        with pytest.raises(ProjectFileError):
+            parse_document(name, payload, lane="agent")
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(payload, json_schema(name))
+
+    missing_end = {k: v for k, v in item.items() if k != "hold_s"}
+    payload = {**data, "elements": [missing_end]}
+    with pytest.raises(ProjectFileError):
+        parse_document(name, payload, lane="agent")
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(payload, json_schema(name))
+
+
+def test_timeline_webcam_defaults_violations_and_to_dict(project: Path) -> None:
+    assert _element_kind_name("webcam") == "webcam"
+
+    # Without a webcam take: to_dict omits "webcam" and webcam_missing fires.
+    plain = resolve_timeline(project).require_valid()
+    assert plain.webcam is None
+    assert "webcam" not in plain.to_dict()
+
+    missing = add(project, {
+        "id": "agent-cam-1", "kind": "webcam", "lane": "agent",
+        "start": {"time": 1}, "end": {"time": 3},
+    }, lane="agent")
+    assert not missing.valid
+    missing_findings = [f for f in missing.findings if f.rule == "webcam_missing"]
+    assert len(missing_findings) == 1
+    assert missing_findings[0].suggested_action == (
+        "Remove the webcam element, or start the project with a webcam recording (--webcam)."
+    )
+
+    # Enable a webcam take on the vertical project first: to_dict()["webcam"] == [1080, 1920].
+    data = json.loads((project / "project.json").read_bytes())
+    data["video_type"] = "screen_recording"
+    data["takes"][0]["webcam"] = "source.mov"
+    data["takes"][0]["webcam_offset_s"] = 0.0
+    write(project / "project.json", data)
+    vertical = resolve_timeline(project).require_valid()
+    assert vertical.webcam == (1080, 1920)
+    assert vertical.to_dict()["webcam"] == [1080, 1920]
+
+    # Switch to horizontal screen_recording and refresh cut receipt.
+    data["shape"] = "horizontal"
+    write(project / "project.json", data)
+    publish_cut(project)
+
+    # Defaults filled, horizontal allowed, to_dict()["webcam"] == [1920, 1080].
+    resolved = add(project, {
+        "id": "agent-cam-1", "kind": "webcam", "lane": "agent",
+        "start": {"time": 1}, "end": {"time": 3},
+    }, lane="agent").require_valid()
+    assert resolved.webcam == (1920, 1080)
+    assert resolved.to_dict()["webcam"] == [1920, 1080]
+    assert resolved.elements[0].payload == {"layout": "corner", "corner": "bottom_right"}
+
+    # Adjacent half-open webcam element is valid.
+    adjacent = add(project, {
+        "id": "agent-cam-2", "kind": "webcam", "lane": "agent",
+        "start": {"time": 3}, "hold_s": 2, "layout": "full",
+    }, lane="agent").require_valid()
+    assert [item.payload["layout"] for item in adjacent.elements] == ["corner", "full"]
+
+    # Overlapping webcam element fires webcam_overlap.
+    overlap = add(project, {
+        "id": "agent-cam-3", "kind": "webcam", "lane": "agent",
+        "start": {"time": 2}, "end": {"time": 4}, "layout": "off",
+    }, lane="agent")
+    assert not overlap.valid
+    assert any(f.rule == "webcam_overlap" for f in overlap.findings)

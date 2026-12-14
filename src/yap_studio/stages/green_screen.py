@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
@@ -46,6 +46,66 @@ MASK_RULE = 3
 LAYOUT_RULE = 3
 # Allow slow look filters enough time on a busy machine.
 LOOK_DECODE_FACTOR = 8
+# Size the corner webcam picture-in-picture at a quarter of the canvas.
+WEBCAM_SCALE = 0.25
+# Inset the corner webcam frame cleanly from the two canvas edges.
+WEBCAM_MARGIN_PX = 32
+# Round the corner webcam frame corners in pixels.
+WEBCAM_RADIUS_PX = 24
+
+
+class WebcamBox(NamedTuple):
+    """Canvas rectangle occupied by the webcam picture."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def webcam_box(corner: str, size: tuple[int, int]) -> WebcamBox:
+    """Return the even-pixel corner webcam frame inset from the canvas edges."""
+    canvas_w, canvas_h = size
+    width = max(2, round(canvas_w * WEBCAM_SCALE / 2) * 2)
+    height = max(2, round(canvas_h * WEBCAM_SCALE / 2) * 2)
+    margin = WEBCAM_MARGIN_PX
+    positions = {
+        "bottom_right": (canvas_w - margin - width, canvas_h - margin - height),
+        "bottom_left": (margin, canvas_h - margin - height),
+        "top_right": (canvas_w - margin - width, margin),
+        "top_left": (margin, margin),
+    }
+    x, y = positions[corner]
+    return WebcamBox(x, y, width, height)
+
+
+def webcam_windows(timeline: ResolvedTimeline) -> list[tuple[int, int, str, str]]:
+    """Partition the timeline into half-open webcam layout windows with default fill."""
+    if getattr(timeline, "webcam", None) is None or timeline.total_frames <= 0:
+        return []
+    explicit = sorted(
+        (item for item in timeline.elements if item.kind == "webcam"),
+        key=lambda item: (item.start_frame, item.end_frame, item.id),
+    )
+    windows: list[tuple[int, int, str, str]] = []
+    cursor = 0
+    for item in explicit:
+        start = max(cursor, item.start_frame)
+        end = min(timeline.total_frames, item.end_frame)
+        if start >= end:
+            continue
+        if start > cursor:
+            windows.append((cursor, start, "corner", "bottom_right"))
+        windows.append((
+            start,
+            end,
+            item.payload.get("layout", "corner"),
+            item.payload.get("corner", "bottom_right"),
+        ))
+        cursor = end
+    if cursor < timeline.total_frames:
+        windows.append((cursor, timeline.total_frames, "corner", "bottom_right"))
+    return windows
 
 
 def person_box(layout: str) -> tuple[int, int, int, int]:
@@ -78,15 +138,27 @@ def decode_seconds(item: ResolvedElement) -> float:
 
 def layout_windows(timeline: ResolvedTimeline) -> list[tuple[int, int, tuple, int]]:
     """Share half-open speaker layout windows with every face consumer."""
-    return [(item.start_frame, item.end_frame, person_box(item.payload["layout"]),
-             item.payload.get("wipe_frames", WIPE_FRAMES
-                              if item.payload.get("enter") == "wipe" else 0))
-            for item in timeline.elements if item.kind == "background"
-            and item.payload.get("layout", "full") != "full"] + [
-                (item.start_frame, item.end_frame, SHRINK_BOX_PX, 0)
-                for item in timeline.elements if item.kind == "overlay"
-                and item.payload.get("placement") == "tall_behind"
-                and chosen_framing(item.payload) == "shrink"]
+    windows: list[tuple[int, int, tuple, int]] = [
+        (item.start_frame, item.end_frame, person_box(item.payload["layout"]),
+         item.payload.get("wipe_frames", WIPE_FRAMES
+                          if item.payload.get("enter") == "wipe" else 0))
+        for item in timeline.elements if item.kind == "background"
+        and item.payload.get("layout", "full") != "full"
+    ] + [
+        (item.start_frame, item.end_frame, SHRINK_BOX_PX, 0)
+        for item in timeline.elements if item.kind == "overlay"
+        and item.payload.get("placement") == "tall_behind"
+        and chosen_framing(item.payload) == "shrink"
+    ]
+    size = getattr(timeline, "webcam", None)
+    if size is not None:
+        w, h = size
+        for start, end, layout, corner in webcam_windows(timeline):
+            if layout == "corner":
+                windows.append((start, end, webcam_box(corner, size), 0))
+            elif layout == "full":
+                windows.append((start, end, WebcamBox(0, 0, w, h), 0))
+    return windows
 
 
 def caption_breaks(words: Sequence[CutWord],
