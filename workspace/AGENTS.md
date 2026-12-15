@@ -254,7 +254,7 @@ the creator can change it. If `yap-studio status DIR` says B-roll is not chosen 
   `green_screen`, the B-roll plan writes the background for you, and the style's
   `green_screen_layout` sets where the creator sits: full, bottom, or a corner.
 - `screen_recording`: the screen recording is the picture. If it has the creator's voice, it is
-  the take: follow Edit this video. Default a computer recording to horizontal and a phone recording to vertical using its display dimensions; the creator can change it. Horizontal screen effects are coming soon; phase 1 uses a plain talking-head cut of the recording. Keys, passwords and other secrets on screen are blurred automatically; to fix a miss run `yap-studio blur add`, to undo a wrong one `yap-studio blur drop`. If the voice is
+  the take: follow Edit this video. Default a computer recording to horizontal and a phone recording to vertical using its display dimensions; the creator can change it. Horizontal screen effects are coming soon; phase 1 uses a plain talking-head cut of the recording. Keys, passwords and other secrets on screen are blurred automatically; to fix a miss run `yap-studio blur add DIR --start 3.2 --end 7 --box 60 790 960 90` (seconds, then x, y, width and height in output pixels), and to undo a wrong one run `yap-studio blur drop DIR ID`. If the voice is
   a separate audio memo, follow Make a voiceover video and cover every frame with the screen
   recording as inserts, cropped to the part that matters. The creator small in a corner over the
   screen is not in this version yet. Say so plainly and offer voice only.
