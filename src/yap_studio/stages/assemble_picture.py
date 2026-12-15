@@ -1170,6 +1170,7 @@ def _webcam_mask_filter(width: int, height: int) -> str:
 def _overlay_webcam(
     graph: _Graph,
     base: str,
+    project_root: Path,
     cache_root: Path,
     spans_path: Path,
     timeline: ResolvedTimeline,
@@ -1185,7 +1186,13 @@ def _overlay_webcam(
     ]
     if not windows:
         return base, 0.0
-    cut_path = webcam.webcam_cut(cache_root, spans_path, frame, timeline.total_frames)
+    cut_path = webcam.webcam_cut(
+        project_root,
+        spans_path,
+        frame,
+        timeline.total_frames,
+        cache_dir=cache_root / ".yap/cache/webcam",
+    )
     source = _source(cut_path, commands, conversions, owner="webcam")
     stream = graph.filter(
         graph.input(source, owner="webcam"),
@@ -1434,7 +1441,7 @@ def render_picture(
             decode_seconds += (src_first + last - first) / FPS
         if getattr(timeline, "webcam", None) is not None:
             base, webcam_seconds = _overlay_webcam(
-                graph, base, cache_root, root / "cut/spans.json",
+                graph, base, root, cache_root, root / "cut/spans.json",
                 timeline, frame, commands, conversions,
             )
             decode_seconds += webcam_seconds

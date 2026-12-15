@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -414,9 +416,10 @@ def test_verification_edl_includes_webcam_regions(tmp_path: Path, shape: str) ->
     assert assemble_stage.verification_edl(no_cam, base=tmp_path)["overlays"] == []
 
 
-def test_assembly_inputs_hash_webcam_file_and_offset(
+def _screen_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+) -> tuple[Path, dict[str, Any], Callable[[], None]]:
+    """Build a verified screen_recording project ready for assembly_snapshot."""
     monkeypatch.setattr(detect, "unavailable_reason", lambda: "Synthetic fixture")
     source = synth.loudness_master(tmp_path / "master.mov", frames=60)
     root = make_project(tmp_path / "proj", [source], word_rows=[[("Hello", 0.1, 0.5)]])
@@ -459,6 +462,7 @@ def test_assembly_inputs_hash_webcam_file_and_offset(
         "words_sha256": {"t1": receipt.sha256_file(root / "ingest/t1/words.json")},
         "words": [{"id": "t1:0", "text": "Hello", "segment": "s1", "start": 0.1, "end": 0.5}],
     })
+
     def record_cut() -> None:
         previous_cut = read_receipt(root / "cut") if (root / "cut/receipt.json").exists() else None
         inputs = cut_inputs(ProjectContext(root))
@@ -483,6 +487,13 @@ def test_assembly_inputs_hash_webcam_file_and_offset(
     captions(root)
     graphics(root)
     music(root)
+    return root, data, record_cut
+
+
+def test_assembly_inputs_hash_webcam_file_and_offset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, data, record_cut = _screen_project(tmp_path, monkeypatch)
 
     plain = assemble_stage.assembly_snapshot(ProjectContext(root))
     assert "project:webcam" not in plain.inputs
@@ -499,6 +510,8 @@ def test_assembly_inputs_hash_webcam_file_and_offset(
     with_cam = assemble_stage.assembly_snapshot(ProjectContext(root))
     expected_v1 = projection_sha256({"t1": [receipt.sha256_file(cam_file), 0.25]})
     assert with_cam.inputs["project:webcam"] == expected_v1
+    assert with_cam.media["webcam/t1.mov"] == cam_file.resolve()
+    assert with_cam.inputs["media:webcam/t1.mov"] == receipt.sha256_file(cam_file)
 
     # Changing webcam_offset_s changes project:webcam.
     data["takes"][0]["webcam_offset_s"] = -0.5
@@ -513,3 +526,86 @@ def test_assembly_inputs_hash_webcam_file_and_offset(
     assert updated.inputs["project:webcam"] == projection_sha256(
         {"t1": [receipt.sha256_file(cam_file), -0.5]}
     )
+
+
+def test_render_picture_uses_retained_webcam_snapshot_not_live_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, data, record_cut = _screen_project(tmp_path, monkeypatch)
+    # Use an external absolute webcam path to prove retained project.json rewrites it too.
+    cam_file = _banded_webcam(tmp_path / "external-cam.mov")
+    sha_v1 = receipt.sha256_file(cam_file)
+    data["takes"][0]["webcam"] = str(cam_file)
+    data["takes"][0]["webcam_offset_s"] = 1.0  # offset A: frames 0..30 land on green band
+    write_json(root / "project.json", data)
+    record_cut()
+    captions(root)
+    graphics(root)
+
+    snapshot = assemble_stage.assembly_snapshot(ProjectContext(root))
+    assert snapshot.webcams == {"t1": "webcam/t1.mov"}
+    assert snapshot.inputs["media:webcam/t1.mov"] == sha_v1
+    assert snapshot.inputs["project:webcam"] == projection_sha256({"t1": [sha_v1, 1.0]})
+
+    # Mutate live project.json to offset B before _retained and render_picture consume snapshot.
+    data["takes"][0]["webcam_offset_s"] = 0.0  # offset B: would land on red band
+    write_json(root / "project.json", data)
+
+    work = root / ".yap/work/retained-webcam-test"
+    retained = work / "snapshot"
+    timeline = assemble_stage._retained(snapshot, retained)
+    assert receipt.sha256_file(retained / "webcam/t1.mov") == sha_v1
+    assert json.loads((retained / "project.json").read_bytes())["takes"][0]["webcam"] == (
+        "webcam/t1.mov"
+    )
+
+    # Replace the live webcam file bytes before rendering; a fresh copy from snapshot refuses.
+    _bt709_clip(cam_file, "color=c=0xf08010:s=320x240:r=30", 90)
+    assert receipt.sha256_file(cam_file) != sha_v1
+    with pytest.raises(assemble_stage.AssemblyError, match="webcam/t1.mov changed while"):
+        assemble_stage._retained(snapshot, work / "tampered")
+
+    seen: list[tuple[Path, float]] = []
+    real_piece = webcam._render_webcam_piece
+
+    def record_piece(
+        webcam_path: Path,
+        info: ffmpeg.MediaInfo,
+        hdr: Any,
+        piece: Any,
+        offset_s: float,
+        frame: Any,
+        target: Path,
+    ) -> None:
+        seen.append((webcam_path, offset_s))
+        real_piece(webcam_path, info, hdr, piece, offset_s, frame, target)
+
+    monkeypatch.setattr(webcam, "_render_webcam_piece", record_piece)
+
+    out = work / "picture.mp4"
+    assemble_picture.render_picture(
+        retained,
+        out,
+        work_dir=work,
+        timeline=timeline,
+        title_layers=snapshot.title_layers,
+        caption_layer=snapshot.caption_layer,
+        matte_project_dir=root,
+    )
+
+    # Render read the retained webcam copy with offset A and cached under the live project.
+    assert seen == [((retained / "webcam/t1.mov").resolve(), 1.0)]
+    assert receipt.sha256_file(seen[0][0]) == sha_v1
+    assert list((root / ".yap/cache/webcam").glob("*.mp4"))
+    assert not (retained / ".yap/cache/webcam").exists()
+
+    # Corner webcam pixels match green (v1 @ offset A=1.0), never red (B=0.0) or orange (live v2).
+    box = green_screen.webcam_box("bottom_right", (1080, 1920))
+    cx, cy = box.x + box.width // 2, box.y + box.height // 2
+    rendered = _sample_frames(out, [10], 1080, 1920)
+    _assert_rgb(rendered[10][cy - 8 : cy + 8, cx - 8 : cx + 8], GREEN)
+
+    # The mutated live project makes a receipt written from snapshot stale.
+    later = assemble_stage.assembly_snapshot(ProjectContext(root))
+    assert later.inputs["project:webcam"] != snapshot.inputs["project:webcam"]
+    assert later.inputs["media:webcam/t1.mov"] != snapshot.inputs["media:webcam/t1.mov"]

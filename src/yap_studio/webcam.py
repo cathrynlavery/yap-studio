@@ -362,6 +362,8 @@ def webcam_cut(
     spans: Path,
     frame: Canvas,
     total_frames: int,
+    *,
+    cache_dir: Path | None = None,
 ) -> Path:
     """Render and cache the canvas-sized webcam stream along cut/spans.json."""
     root = Path(project_dir).resolve()
@@ -416,7 +418,9 @@ def webcam_cut(
         webcam_hashes[take_id] = receipt.sha256_file(resolved)
         offsets[take_id] = float(raw_offset) + 0.0
 
-    cache = paths.validate_output_dir(root / ".yap/cache/webcam")
+    cache = paths.validate_output_dir(
+        cache_dir if cache_dir is not None else root / ".yap/cache/webcam"
+    ).resolve()
     cache_key = projection_sha256({
         "version": _WEBCAM_CUT_VERSION,
         "canvas": [frame.width, frame.height],
