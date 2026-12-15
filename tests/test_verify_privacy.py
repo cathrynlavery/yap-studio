@@ -851,3 +851,141 @@ def test_verify_uses_hash_matched_final_receipt_ranges_and_reads_whole_file_othe
         "status": "pass",
         "reason": None,
     }
+
+
+def test_edge_fragment_fails_when_touching_edge_and_passes_when_interior(
+    short_render: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fragment = "C3d4E5f6" + "G7h8I9j0" + "K1l2M3n"
+    assert len(fragment) == 23
+    assert patterns.find_secrets(fragment) == []
+
+    edge_line = TextLine(fragment, 0.99, (0.0, 0.3, 0.5, 0.04))
+    interior_line = TextLine(fragment, 0.99, (0.2, 0.3, 0.5, 0.04))
+    empty = ImageText(1080, 1920, ())
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1080, 1920, (edge_line,))),
+            (1.0, empty),
+        ],
+    )
+
+    failed = verify(str(short_render), asr="none", loudness="note", screen_text=True)
+    assert failed["status"] == "fail"
+    assert failed["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "fail",
+        "reason": None,
+    }
+    findings = [row for row in failed["findings"] if row["check"] == "privacy.secret"]
+    assert len(findings) == 1
+    assert findings[0]["evidence"]["kind"] == "edge_fragment"
+    serialized = json.dumps(failed)
+    assert fragment not in serialized
+    assert patterns.text_sha256(fragment) not in serialized
+
+    # Allowed hash still suppresses edge_fragment.
+    allowed = _verify(
+        str(short_render),
+        asr="none",
+        loudness="note",
+        screen_text=True,
+        allowed_text=frozenset({patterns.text_sha256(fragment)}),
+    )
+    assert allowed["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "pass",
+        "reason": None,
+    }
+
+    # The exact same fragment away from every frame edge passes.
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1080, 1920, (interior_line,))),
+            (1.0, empty),
+        ],
+    )
+    passed = verify(str(short_render), asr="none", loudness="note", screen_text=True)
+    assert passed["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "pass",
+        "reason": None,
+    }
+    assert [row for row in passed["findings"] if row["check"] == "privacy.secret"] == []
+
+
+@pytest.mark.helpers
+@_REAL_HELPER
+def test_real_helper_fails_on_cropped_vertical_token_tail(tmp_path: Path) -> None:
+    assert reader.unavailable_reason() is None
+    secret = "s" + "k-test-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    line_text = "API_KEY=" + secret
+    frame = tmp_path / "landscape.png"
+    swift_env = {**os.environ, "SWIFT_MODULECACHE_PATH": str(tmp_path / "swift-cache")}
+    subprocess.run(
+        [
+            "swift",
+            str(Path(__file__).parent / "fixtures/text_frame.swift"),
+            str(frame),
+            "1920",
+            "1080",
+            "120",
+            "300",
+            "44",
+            line_text,
+        ],
+        check=True,
+        capture_output=True,
+        env=swift_env,
+    )
+
+    cropped = tmp_path / "cropped.mp4"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-loop",
+            "1",
+            "-framerate",
+            "30",
+            "-t",
+            "1.0",
+            "-i",
+            str(frame),
+            "-vf",
+            (
+                "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2,"
+                "crop=1080:1920:x=(iw-ow)*0.5:y=(ih-oh)/2"
+            ),
+            "-frames:v",
+            "30",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(cropped),
+        ],
+        timeout_s=30,
+    )
+
+    failed = verify(str(cropped), asr="none", loudness="note", screen_text=True)
+    assert failed["status"] == "fail"
+    assert failed["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "fail",
+        "reason": None,
+    }
+    findings = [row for row in failed["findings"] if row["check"] == "privacy.secret"]
+    assert len(findings) >= 1
+    serialized = json.dumps(failed)
+    assert secret not in serialized
+    assert "API_KEY" not in serialized

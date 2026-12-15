@@ -22,11 +22,12 @@ from yap_studio.screen_blur import patterns, reader
 if TYPE_CHECKING:
     from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 
-VERSION = 2
+VERSION = 3
 DEFAULT_EVERY = 0.5
 FPS = 30.0
 _MAX_BRIDGE_S = 0.5
 _FRAME_PAD_S = 1.0 / FPS
+_EDGE_MARGIN = 0.01
 PLAN_FILE = "plans/screen-blur.json"
 PLAN_SCHEMA = "yap-studio/screen-blur@1"
 _CACHE_SCHEMA = "yap-studio/screen-text-cache@1"
@@ -121,6 +122,16 @@ def _collapse_line_hits(
     return [hit for _, hit in kept]
 
 
+def _touches_frame_edge(box: tuple[float, float, float, float]) -> bool:
+    nx, ny, nw, nh = box
+    return (
+        nx <= _EDGE_MARGIN
+        or nx + nw >= 1.0 - _EDGE_MARGIN
+        or ny <= _EDGE_MARGIN
+        or ny + nh >= 1.0 - _EDGE_MARGIN
+    )
+
+
 def match_frames(
     frames: Sequence[tuple[float, reader.ImageText]],
     *,
@@ -134,6 +145,11 @@ def match_frames(
         frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
         for line in image_text.lines:
             hits = patterns.find_secrets(line.text)
+            if not hits and _touches_frame_edge(line.box):
+                hits = [
+                    ("edge_fragment", span_start, span_end)
+                    for span_start, span_end in patterns.edge_token_spans(line.text)
+                ]
             if not hits:
                 continue
             hashed_hits = [
@@ -561,6 +577,110 @@ def save_plan(root: Path | str, plan: Mapping[str, Any]) -> dict[str, Any]:
         return _write_plan(project_root, validated)
 
 
+def _map_take_box_to_canvas(
+    box: Sequence[float],
+    src_w: int,
+    src_h: int,
+    dst_w: int,
+    dst_h: int,
+    crop_x: float,
+) -> tuple[float, float, float, float] | None:
+    bx, by, bw, bh = box
+    scale = max(dst_w / src_w, dst_h / src_h)
+    scaled_w = src_w * scale
+    scaled_h = src_h * scale
+    x0 = (scaled_w - dst_w) * crop_x
+    y0 = (scaled_h - dst_h) / 2.0
+    x1 = max(0.0, min(float(dst_w), bx * scaled_w - x0))
+    y1 = max(0.0, min(float(dst_h), by * scaled_h - y0))
+    x2 = max(0.0, min(float(dst_w), (bx + bw) * scaled_w - x0))
+    y2 = max(0.0, min(float(dst_h), (by + bh) * scaled_h - y0))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (x1 / dst_w, y1 / dst_h, (x2 - x1) / dst_w, (y2 - y1) / dst_h)
+
+
+def _scan_screen_recording_takes(
+    root: Path,
+    timeline: ResolvedTimeline,
+    project: Any,
+) -> list[Region] | None:
+    from fractions import Fraction
+
+    from yap_studio.canvas import canvas
+    from yap_studio.edl import load_edit_list
+    from yap_studio.plan import Plan
+
+    try:
+        spans_path = paths.validate_input(root / "cut/spans.json")
+        spans = load_edit_list(spans_path)
+        plan = Plan.build(spans, fps=Fraction(int(FPS)), sample_rate=48_000)
+    except (YapError, OSError, ValueError):
+        return None
+
+    if plan.total_frames != timeline.total_frames or not plan.segments:
+        return None
+
+    frame = canvas(project.shape)
+    crops = {take.id: float(take.crop_x) for take in project.takes}
+    take_sources: dict[str, tuple[Path, int, int, str]] = {}
+    for piece in plan.segments:
+        source_id = piece.source_id
+        if (
+            source_id is None
+            or source_id not in spans.sources
+            or spans.sources[source_id].path is None
+            or source_id not in crops
+        ):
+            return None
+        if source_id not in take_sources:
+            raw_path = spans.sources[source_id].path
+            assert raw_path is not None
+            try:
+                take_path = paths.validate_input(raw_path)
+                info = ffmpeg.probe(take_path, count_frames=False)
+                take_sha = _sha256_file(take_path)
+            except (YapError, OSError, ValueError):
+                return None
+            if not info.has_video or not info.width or not info.height:
+                return None
+            take_sources[source_id] = (take_path, info.width, info.height, take_sha)
+
+    mapped: list[Region] = []
+    for piece in plan.segments:
+        assert piece.source_id is not None
+        take_path, sw, sh, take_sha = take_sources[piece.source_id]
+        crop_x = crops[piece.source_id]
+        src_start_s = piece.src_f0 / FPS
+        src_end_s = piece.src_f1 / FPS
+        for item in detect_source(take_path, start_s=src_start_s, end_s=src_end_s):
+            box = _map_take_box_to_canvas(
+                item["box"], sw, sh, frame.width, frame.height, crop_x
+            )
+            if box is None:
+                continue
+            raw_start = src_start_s if item["start_s"] is None else float(item["start_s"])
+            raw_end = src_end_s if item["end_s"] is None else float(item["end_s"])
+            clamped_start = min(max(raw_start, src_start_s), src_end_s)
+            clamped_end = min(max(raw_end, src_start_s), src_end_s)
+            if clamped_end <= clamped_start:
+                continue
+            out_start_s = round((piece.out_f0 + (clamped_start * FPS - piece.src_f0)) / FPS, 6)
+            out_end_s = round((piece.out_f0 + (clamped_end * FPS - piece.src_f0)) / FPS, 6)
+            mapped.append(
+                Region(
+                    id=region_id(take_sha, item["text_sha256"], out_start_s),
+                    source="cut",
+                    kind=item["kind"],
+                    text_sha256=item["text_sha256"],
+                    start_s=out_start_s,
+                    end_s=out_end_s,
+                    box=box,
+                )
+            )
+    return mapped
+
+
 def _scan_sources(
     root: Path, timeline: ResolvedTimeline, *, cut: Path
 ) -> tuple[bool, str | None, list[Region], dict[str, Any]]:
@@ -575,18 +695,22 @@ def _scan_sources(
     found: list[Region] = []
 
     if project.video_type == "screen_recording":
-        for item in detect_source(cut, start_s=0.0, end_s=None):
-            found.append(
-                Region(
-                    id=item["id"],
-                    source="cut",
-                    kind=item["kind"],
-                    text_sha256=item["text_sha256"],
-                    start_s=item["start_s"],
-                    end_s=item["end_s"],
-                    box=tuple(item["box"]),
+        take_regions = _scan_screen_recording_takes(root, timeline, project)
+        if take_regions is not None:
+            found.extend(take_regions)
+        else:
+            for item in detect_source(cut, start_s=0.0, end_s=None):
+                found.append(
+                    Region(
+                        id=item["id"],
+                        source="cut",
+                        kind=item["kind"],
+                        text_sha256=item["text_sha256"],
+                        start_s=item["start_s"],
+                        end_s=item["end_s"],
+                        box=tuple(item["box"]),
+                    )
                 )
-            )
 
     for element in timeline.elements:
         if element.kind not in _PICTURE_KINDS:

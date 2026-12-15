@@ -974,3 +974,156 @@ def test_detection_and_screen_ranges_read_all_picture_elements_regardless_of_cat
     _write_project(root, video_type="screen_recording")
     sr_timeline = ResolvedTimeline((), (), (), total_frames=180, end_hold_frames=30)
     assert screen_ranges(root, sr_timeline) == [(0.0, 7.0)]
+
+
+def test_edge_token_spans_finds_token_fragments_and_ignores_benign_text() -> None:
+    fragment = "C3d4E5f6" + "G7h8I9j0" + "K1l2M3n"
+    assert len(fragment) == 23
+    assert patterns.find_secrets(fragment) == []
+    assert patterns.edge_token_spans(fragment) == [(0, 23)]
+    assert patterns.edge_token_spans(f"  {fragment}  ") == [(2, 25)]
+
+    # Ordinary words, paths, short runs, and low-entropy strings are ignored.
+    assert patterns.edge_token_spans("internationalization configuration_value") == []
+    assert patterns.edge_token_spans("hello world 1234567890") == []
+    assert patterns.edge_token_spans("/var/data/Documents/file2026") == []
+    assert patterns.edge_token_spans("src/yap_studio/v2/report") == []
+    assert patterns.edge_token_spans("foo/bar/baz/qux123") == []
+    assert patterns.edge_token_spans("A1b2C3d4E5f6G7h") == []
+    assert patterns.edge_token_spans("a1111111111111111111") == []
+
+
+def test_screen_recording_reads_take_before_crop_maps_box_and_times(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from yap_studio import ffmpeg
+
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = tmp_path / "sr-proj"
+    (root / "takes").mkdir(parents=True)
+    (root / "cut").mkdir(parents=True)
+
+    take = root / "takes/t1.mov"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1920x1080:r=30:d=5",
+            "-frames:v",
+            "150",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(take),
+        ],
+        timeout_s=30,
+    )
+    cut = root / "cut/cut.mp4"
+    cut.write_bytes(b"cut-video-placeholder")
+
+    project = Project(
+        name="demo",
+        takes=(Take(id="t1", path="takes/t1.mov", crop_x=0.5),),
+        video_type="screen_recording",
+        shape="vertical",
+    )
+    (root / "project.json").write_text(
+        json.dumps(project.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    # Piece 1: source [0, 1] -> output [0, 1] (out_f0=0, 30 frames).
+    # Piece 2: source [2, 5] -> output [1, 4] (src_f0=60, out_f0=30, 90 frames).
+    (root / "cut/spans.json").write_text(
+        json.dumps(
+            {
+                "sources": {"t1": "../takes/t1.mov"},
+                "fps": "30/1",
+                "segments": [
+                    {"source": "t1", "start": "0", "end": "1"},
+                    {"source": "t1", "start": "2", "end": "5"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    secret = "s" + "k-test-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    crossing_line = TextLine(
+        f"API_KEY={secret}",
+        0.99,
+        (120 / 1920, 300 / 1080, 900 / 1920, 44 / 1080),
+    )
+    offscreen_line = TextLine(
+        f"SECRET={secret}",
+        0.99,
+        (10 / 1920, 100 / 1080, 150 / 1920, 40 / 1080),
+    )
+    calls: list[tuple[Path, float, float | None]] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        p = Path(path).resolve()
+        calls.append((p, start_s, end_s))
+        if p == take.resolve():
+            if start_s == 0.0:
+                return [
+                    (0.0, ImageText(1920, 1080, (offscreen_line,))),
+                    (0.5, ImageText(1920, 1080, ())),
+                ]
+            return [
+                (2.0, ImageText(1920, 1080, ())),
+                (2.5, ImageText(1920, 1080, (crossing_line, offscreen_line))),
+                (3.0, ImageText(1920, 1080, (crossing_line,))),
+                (3.5, ImageText(1920, 1080, (crossing_line,))),
+                (4.0, ImageText(1920, 1080, ())),
+            ]
+        return [(0.0, ImageText(1080, 1920, ()))]
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    timeline = ResolvedTimeline((), (), (), 120, 0)
+    result = picture_regions(root, timeline, cut=cut)
+    assert result["measured"] is True
+    assert calls == [
+        (take.resolve(), 0.0, 1.0),
+        (take.resolve(), 2.0, 5.0),
+    ]
+    assert all(p != cut.resolve() for p, _, _ in calls)
+
+    # Offscreen line is dropped; crossing line is mapped and clipped to [0, 1080] x [0, 1920].
+    assert len(result["regions"]) == 1
+    region = result["regions"][0]
+    assert region.source == "cut"
+    assert region.kind == "assignment"
+
+    # Expected box math: pad = max(6.0, 0.3 * 44) = 13.2 in source px.
+    scale = 1920 / 1080
+    x0 = (1920 * scale - 1080) * 0.5
+    pad = 13.2
+    expected_right_px = (120 + 900 + pad) * scale - x0
+    expected_top_px = (300 - pad) * scale
+    expected_bottom_px = (300 + 44 + pad) * scale
+    assert region.box[0] == 0.0
+    assert region.box[1] == pytest.approx(expected_top_px / 1920, abs=1e-6)
+    assert region.box[2] == pytest.approx(expected_right_px / 1080, abs=1e-6)
+    assert region.box[3] == pytest.approx((expected_bottom_px - expected_top_px) / 1920, abs=1e-6)
+
+    # Expected times: source [2.5 - 1/30, 4.0 + 1/30] mapped with src_f0=60, out_f0=30 -> -1.0 s.
+    assert region.start_s == pytest.approx(1.5 - 1 / 30, abs=1e-5)
+    assert region.end_s == pytest.approx(3.0 + 1 / 30, abs=1e-5)
+
+    # Mismatched timeline frame count falls back to reading cut.mp4.
+    calls.clear()
+    fallback = picture_regions(root, ResolvedTimeline((), (), (), 90, 0), cut=cut)
+    assert fallback["measured"] is True
+    assert calls == [(cut.resolve(), 0.0, None)]

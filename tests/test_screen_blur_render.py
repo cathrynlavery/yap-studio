@@ -67,26 +67,26 @@ def test_delogo_clamping_and_enable_text() -> None:
     assert stage._delogo([(0.0, None, 2, 2, 96, 76)], 100, 80) == "delogo=x=2:y=2:w=96:h=76"
     # Boxes touching any frame edge (x<=1, y<=1, x+w>=W-1, y+h>=H-1) pad by 2 px and shift +2,+2.
     assert stage._delogo([(0.0, None, 0, 0, 20, 15)], 100, 80) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=2:w=20:h=15,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y=2:w=20:h=15,crop=iw-4:ih-4:2:2"
     )
     assert stage._delogo([(0.0, None, 1, 10, 20, 15)], 100, 80) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=3:y=12:w=20:h=15,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=3:y=12:w=20:h=15,crop=iw-4:ih-4:2:2"
     )
     assert stage._delogo([(0.0, None, 80, 60, 25, 25)], 100, 80) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=82:y=62:w=20:h=20,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=82:y=62:w=20:h=20,crop=iw-4:ih-4:2:2"
     )
     assert stage._delogo([(0.0, None, 79, 20, 20, 15)], 100, 80) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=81:y=22:w=20:h=15,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=81:y=22:w=20:h=15,crop=iw-4:ih-4:2:2"
     )
     assert stage._delogo([(0.0, None, 0, 0, 100, 80)], 100, 80) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=2:w=100:h=80,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y=2:w=100:h=80,crop=iw-4:ih-4:2:2"
     )
     assert stage._delogo([(0.0, None, -5, 10, 20, 15)], 100, 80) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=12:w=15:h=15,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y=12:w=15:h=15,crop=iw-4:ih-4:2:2"
     )
     # 4 px after clipping is kept; anything smaller is skipped without triggering padding.
     assert stage._delogo([(0.0, None, 0, 0, 4, 4)], 4, 4) == (
-        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=2:w=4:h=4,crop=iw-4:ih-4:2:2"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y=2:w=4:h=4,crop=iw-4:ih-4:2:2"
     )
     assert stage._delogo(
         [
@@ -110,7 +110,7 @@ def test_delogo_clamping_and_enable_text() -> None:
         100,
         80,
     ) == (
-        "pad=iw+4:ih+4:2:2:color=black,"
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,"
         "delogo=x=2:y=12:w=20:h=10:enable='between(t,0.500000,1.500000)',"
         "delogo=x=52:y=32:w=30:h=20,"
         "crop=iw-4:ih-4:2:2"
@@ -125,7 +125,7 @@ def test_prefix_includes_delogo_only_with_blur(pictures: dict[str, Path]) -> Non
 
     timed = replace(source, blur=((0.5, 1.5, 0, 10, 60, 30),))
     assert stage._prefix(timed) == (
-        f"{plain},pad=iw+4:ih+4:2:2:color=black,"
+        f"{plain},pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,"
         "delogo=x=2:y=12:w=60:h=30:enable='between(t,0.500000,1.500000)',"
         "crop=iw-4:ih-4:2:2"
     )
@@ -521,7 +521,12 @@ def test_right_edge_blur_box_leaves_no_bright_streak_at_frame_edge(
         **pictures,
         "cut": synth.picture_source(
             tmp_path / "edge-cut.mov",
-            "color=c=blue:s=1080x1920:r=30,drawbox=x=860:y=600:w=220:h=120:c=yellow:t=fill",
+            (
+                "color=c=blue:s=1080x1920:r=30,"
+                "drawbox=x=860:y=600:w=218:h=120:c=yellow:t=fill,"
+                "drawbox=x=0:y=100:w=1080:h=240:c=white:t=fill,"
+                "drawbox=x=12:y=160:w=300:h=80:c=black:t=fill"
+            ),
             60,
         ),
     }
@@ -529,24 +534,29 @@ def test_right_edge_blur_box_leaves_no_bright_streak_at_frame_edge(
     layers(root, pictures, monkeypatch, titles=[])
     monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
 
-    # Box reaches x = W = 1080 over the yellow bar during [0.5, 1.5] s (frames 15..45).
+    # Right box reaches x = W = 1080 over the yellow bar; left box touches x = 0 on the white band.
     regions.blur_add(str(root), 0.5, 1.5, 840, 580, 240, 160)
+    regions.blur_add(str(root), 0.5, 1.5, 0, 140, 400, 120)
     out, _ = render(root)
 
     graph = (root / "work/picture.ffgraph").read_text(encoding="utf-8")
-    assert "pad=iw+4:ih+4:2:2:color=black," in graph
+    assert "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear," in graph
     assert "crop=iw-4:ih-4:2:2" in graph
 
-    # Inside the box window (frame 30): rightmost column x = W - 1 has no yellow streak.
+    # Inside the box window (frame 30): rightmost column x = W - 1 has no yellow streak,
+    # and the left-edge blur box on the white band stays close to white (no dark pad gradient).
     inside = synth.picture_pixels(out, 30)
     edge_col = inside[610:710, -1]
     assert int(edge_col[:, 0].max()) < 30
     assert int(edge_col[:, 1].max()) < 30
     assert int(inside[610:710, 870:, 0].max()) < 30
+    assert float(inside[150:250, :4].mean()) >= 200
+    assert float(inside[170:230, 30:290].mean()) >= 200
 
-    # Outside the box window (frame 5): yellow bar still reaches the right edge.
+    # Outside the box window (frame 5): yellow bar and dark bar stay intact.
     outside = synth.picture_pixels(out, 5)
-    assert_colour(outside[610:710, -5:], (255, 255, 0))
+    assert_colour(outside[610:710, -10:-4], (255, 255, 0))
+    assert_colour(outside[170:230, 30:290], (0, 0, 0))
 
 
 def test_split_broll_over_screen_recording_cut_blurs_bottom_half_in_window(
@@ -842,3 +852,83 @@ def test_catalog_clip_demo_mp4_is_detected_blurred_and_range_verified(
         "status": "pass",
         "reason": None,
     }
+
+
+def test_screen_recording_cropped_take_secret_delogo_on_cut_base(
+    tmp_path: Path, pictures: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(stage, "CRF", 0)
+    monkeypatch.setattr(stage, "PRESET", "ultrafast")
+
+    # 1920x1080 landscape screen take cropped to 1080x1920 vertical cut.
+    # A line at x=120..1020, y=300..344 in 1920x1080 maps (with 13.2px pad) to x=0..670, y=510..635
+    # in the 1080x1920 cut. Put a dark bar on a white frame inside that mapped region.
+    custom = {
+        **pictures,
+        "cut": synth.picture_source(
+            tmp_path / "cropped-screen-cut.mov",
+            "color=c=white:s=1080x1920:r=30,drawbox=x=8:y=540:w=592:h=60:c=black:t=fill",
+            90,
+        ),
+        "take": synth.picture_source(
+            tmp_path / "landscape-screen-take.mov",
+            "color=c=black:s=1920x1080:r=30",
+            90,
+        ),
+    }
+    root = project(tmp_path / "project", custom, frames=90, hold_frames=0)
+    data = json.loads((root / "project.json").read_bytes())
+    data["video_type"] = "screen_recording"
+    write_json(root / "project.json", data)
+    layers(root, pictures, monkeypatch, titles=[])
+    monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
+
+    secret = "s" + "k-test-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+    line = TextLine(f"API_KEY={secret}", 0.99, (120 / 1920, 300 / 1080, 900 / 1920, 44 / 1080))
+    empty = ImageText(1920, 1080, ())
+    seen: list[str] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del start_s, end_s, every
+        name = Path(path).name
+        seen.append(name)
+        assert name == "t1.mov"
+        return [
+            (0.0, empty),
+            (0.5, empty),
+            (1.0, ImageText(1920, 1080, (line,))),
+            (1.5, ImageText(1920, 1080, (line,))),
+            (2.0, empty),
+            (2.5, empty),
+        ]
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    out, result = render(root)
+
+    assert seen == ["t1.mov"]
+    graph = (root / "work/picture.ffgraph").read_text(encoding="utf-8")
+    assert (
+        "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y="
+        in graph
+    )
+    assert "crop=iw-4:ih-4:2:2" in graph
+
+    sb = result.to_dict()["screen_blur"]
+    assert sb["measured"] is True
+    assert len(sb["regions"]) == 1
+    assert sb["regions"][0]["source"] == "cut"
+    assert sb["regions"][0]["box"][0] == 0.0
+
+    # Frame 45 (1.5 s, inside [1.0, 2.0] window): mapped left-edge box smears the dark bar to white
+    # and keeps the left edge columns close to white without a dark pad gradient.
+    inside = synth.picture_pixels(out, 45)
+    assert float(inside[545:595, :4].mean()) >= 200
+    assert_colour(inside[545:595, 20:560], (255, 255, 255))
+    # Frame 10 (0.33 s, outside blur window): dark bar stays visible.
+    outside = synth.picture_pixels(out, 10)
+    assert_colour(outside[545:595, 20:560], (0, 0, 0))

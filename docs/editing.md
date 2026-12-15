@@ -429,7 +429,9 @@ During assembly, Yap Studio reads text on screen in screen recordings and in ins
 or background pictures on this Mac with Apple Vision. Frames never leave your Mac, and cached
 detections store only a hash of each match, never the matched text. Detected API keys,
 passwords, tokens, private keys and credentials in URLs are blurred automatically in the source
-picture before crops, zooms and moves, while captions and cards stay on top. Every distinct frame
+picture before crops, zooms and moves, while captions and cards stay on top. Screen recordings
+are read from their source takes before the crop so secrets partly cut off by the frame are
+still caught and blurred. Every distinct frame
 is read so briefly shown keys are caught too; the verification check is advisory on the story cut
 and blocks only the final.
 
