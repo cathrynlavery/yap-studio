@@ -143,6 +143,7 @@ class PictureResult:
     cutout: dict[str, Any] | None = None
     green_screen: tuple[dict[str, Any], ...] = ()
     moments: tuple[dict[str, Any], ...] = ()
+    screen_blur: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return JSON-compatible receipt fields; total_frames includes the hold."""
@@ -169,6 +170,8 @@ class PictureResult:
             result["green_screen"] = list(self.green_screen)
         if self.moments:
             result["moments"] = list(self.moments)
+        if self.screen_blur is not None:
+            result["screen_blur"] = self.screen_blur
         return result
 
 
@@ -184,6 +187,7 @@ class _Source:
     image: bool = False
     params: str | None = None
     hdr_converted: bool = False
+    blur: tuple[tuple[float, float | None, int, int, int, int], ...] = ()
 
 
 class _Graph:
@@ -428,6 +432,87 @@ def _prepare_still(source: _Source, project_dir: Path, commands: list[tuple[str,
                    hdr_converted=source.hdr is not None or source.hdr_converted)
 
 
+def _delogo(
+    boxes: Iterable[tuple[float, float | None, int, int, int, int]],
+    width: int,
+    height: int,
+) -> str:
+    """Build comma-joined delogo filters, padding when a box touches a frame edge."""
+    clipped: list[tuple[float, float | None, int, int, int, int]] = []
+    for start, end, x, y, w, h in boxes:
+        left = max(0, int(x))
+        top = max(0, int(y))
+        right = min(width, int(x) + int(w))
+        bottom = min(height, int(y) + int(h))
+        clamped_w, clamped_h = right - left, bottom - top
+        if clamped_w < 4 or clamped_h < 4:
+            continue
+        clipped.append((start, end, left, top, clamped_w, clamped_h))
+    if not clipped:
+        return ""
+    padded = any(
+        x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1
+        for _, _, x, y, w, h in clipped
+    )
+    shift = 2 if padded else 0
+    bound_w, bound_h = width + 2 * shift, height + 2 * shift
+    filters: list[str] = []
+    for start, end, x, y, w, h in clipped:
+        left = max(1, x + shift)
+        top = max(1, y + shift)
+        right = min(bound_w - 1, x + w + shift)
+        bottom = min(bound_h - 1, y + h + shift)
+        clamped_w, clamped_h = right - left, bottom - top
+        if clamped_w < 4 or clamped_h < 4:
+            continue
+        expression = f"delogo=x={left}:y={top}:w={clamped_w}:h={clamped_h}"
+        if end is not None:
+            start_s = 0.0 if start is None else float(start)
+            expression += f":enable='between(t,{start_s:.6f},{float(end):.6f})'"
+        filters.append(expression)
+    if not filters:
+        return ""
+    chain = ",".join(filters)
+    if padded:
+        return f"pad=iw+4:ih+4:2:2:color=black,{chain},crop=iw-4:ih-4:2:2"
+    return chain
+
+
+def _region_blur(
+    region: Any, width: int, height: int,
+) -> tuple[float, float | None, int, int, int, int]:
+    """Convert one normalized secret region to source display pixels and seconds."""
+    nx, ny, nw, nh = region.box
+    x = round(nx * width)
+    y = round(ny * height)
+    w = round((nx + nw) * width) - x
+    h = round((ny + nh) * height) - y
+    start = 0.0 if region.start_s is None else float(region.start_s)
+    end = None if region.end_s is None else float(region.end_s)
+    return (start, end, x, y, w, h)
+
+
+def _screen_blur_record(blur_plan: Mapping[str, Any]) -> dict[str, Any]:
+    """Serialize screen-blur metadata for PictureResult without secret text or hashes."""
+    return {
+        "measured": bool(blur_plan["measured"]),
+        "reason": blur_plan["reason"],
+        "regions": [
+            {
+                "id": region.id,
+                "source": region.source,
+                "kind": region.kind,
+                "start_s": region.start_s,
+                "end_s": region.end_s,
+                "box": list(region.box),
+            }
+            for region in blur_plan["regions"]
+        ],
+        "added": [dict(item, box=list(item["box"])) for item in blur_plan["added"]],
+        "dropped": list(blur_plan["dropped"]),
+    }
+
+
 def _prefix(source: _Source) -> str:
     """Convert tagged source colour before compositing on the BT.709 cut."""
     prefix = source.hdr.filter_prefix + "," if source.hdr else ""
@@ -440,7 +525,12 @@ def _prefix(source: _Source) -> str:
         if matrix not in {None, "unknown", "unspecified"}:
             options.extend([f"in_color_matrix={matrix}", "out_color_matrix=bt709"])
         prefix += "scale=" + ":".join(options) + ","
-    return prefix + "setpts=PTS-STARTPTS"
+    result = prefix + "setpts=PTS-STARTPTS"
+    if source.blur and source.info.width and source.info.height:
+        blur = _delogo(source.blur, source.info.width, source.info.height)
+        if blur:
+            result += "," + blur
+    return result
 
 
 def _cover(size: tuple[int, int] = (WIDTH, HEIGHT)) -> str:
@@ -740,7 +830,8 @@ def _insert_inputs(root: Path, timeline: ResolvedTimeline, commands: list[tuple[
 
 def _zoom_inputs(root: Path, timeline: ResolvedTimeline, cut: _Source,
                  commands: list[tuple[str, ...]], conversions: list[dict[str, Any]],
-                 warnings: list[str]) -> list[tuple[ResolvedElement, PlanSegment, _Source, float]]:
+                 warnings: list[str], *, from_cut: bool = False
+                 ) -> list[tuple[ResolvedElement, PlanSegment, _Source, float]]:
     """Map zoom windows across every retained source range, including repeated takes."""
     zooms = [item for item in timeline.elements if item.kind == "zoom"]
     if not zooms:
@@ -767,23 +858,27 @@ def _zoom_inputs(root: Path, timeline: ResolvedTimeline, cut: _Source,
             name = piece.source_id
             if name is None or spans.sources[name].path is None or name not in crops:
                 raise PictureError(f"{item.id}: cut span is missing a project take.")
-            if name not in sources:
-                sources[name] = _source(spans.sources[name].path, commands, conversions,
-                                        owner=name, convert_hdr=False)
-            source = sources[name]
-            assert source.info.width is not None and source.info.height is not None
-            # The axis that limits the cover crop determines whether native pixels remain.
-            enough = min(source.info.width / frame.width, source.info.height / frame.height) > 1
-            if not enough:
-                warnings.append(f"{item.id}: take {name} is not larger than the canvas in the "
-                                "cropped axis; rendering zoom from the cut.")
+            if from_cut:
                 source = cut
-            elif hdr_kind(source.info) and source.hdr is None:
-                selected = conversion(source.info, commands=commands)
-                assert selected is not None
-                conversions.append({"input": name, "kind": hdr_kind(source.info),
-                                    **selected.describe()})
-                source = sources[name] = _Source(source.path, source.info, selected)
+            else:
+                if name not in sources:
+                    sources[name] = _source(spans.sources[name].path, commands, conversions,
+                                            owner=name, convert_hdr=False)
+                source = sources[name]
+                assert source.info.width is not None and source.info.height is not None
+                # The axis that limits the cover crop determines whether native pixels remain.
+                enough = min(source.info.width / frame.width,
+                             source.info.height / frame.height) > 1
+                if not enough:
+                    warnings.append(f"{item.id}: take {name} is not larger than the canvas in the "
+                                    "cropped axis; rendering zoom from the cut.")
+                    source = cut
+                elif hdr_kind(source.info) and source.hdr is None:
+                    selected = conversion(source.info, commands=commands)
+                    assert selected is not None
+                    conversions.append({"input": name, "kind": hdr_kind(source.info),
+                                        **selected.describe()})
+                    source = sources[name] = _Source(source.path, source.info, selected)
             result.append((item, piece, source, crops[name]))
     return result
 
@@ -1159,7 +1254,30 @@ def render_picture(
             elif (entry := prepared[digest][1]) is not None:
                 stills.append({**entry, "input": item.id, "reused": True})
             inserts[item.id] = prepared[digest][0]
-        zooms = _zoom_inputs(root, timeline, cut, commands, conversions, warnings)
+        from yap_studio.screen_blur import regions as screen_blur_regions
+
+        blur_plan = screen_blur_regions.picture_regions(root, timeline, cut=cut.path)
+        cut_regions: list[Any] = []
+        insert_regions: dict[str, list[Any]] = {}
+        for region in blur_plan["regions"]:
+            if region.source == "cut":
+                cut_regions.append(region)
+            elif region.source in inserts:
+                insert_regions.setdefault(region.source, []).append(region)
+        if cut_regions:
+            assert cut.info.width is not None and cut.info.height is not None
+            cut = replace(cut, blur=tuple(
+                _region_blur(region, cut.info.width, cut.info.height) for region in cut_regions
+            ))
+        for item_id, source_regions in insert_regions.items():
+            source = inserts[item_id]
+            assert source.info.width is not None and source.info.height is not None
+            inserts[item_id] = replace(source, blur=tuple(
+                _region_blur(region, source.info.width, source.info.height)
+                for region in source_regions
+            ))
+        zooms = _zoom_inputs(root, timeline, cut, commands, conversions, warnings,
+                             from_cut=bool(cut.blur))
         target = paths.validate_output(out, allowed_existing_suffixes=frozenset())
         work = paths.validate_output_dir(work_dir)
         cube = write_cube(grade, work) if grade is not None and grade.active else None
@@ -1219,6 +1337,10 @@ def render_picture(
             start = placement["start_frame"]
             base = graph.overlay(base, layer, start, start + placement["frames"])
             decode_seconds += placement["frames"] / FPS
+        if cut.blur:
+            cut_delogo = _delogo(cut.blur, frame.width, frame.height)
+            if cut_delogo:
+                base = graph.filter(base, cut_delogo)
         for item, piece, source, crop_x in zooms:
             first = max(item.start_frame, piece.out_f0)
             last = min(item.end_frame, piece.out_f0 + piece.n_frames)
@@ -1410,6 +1532,14 @@ def render_picture(
                 base = graph.overlay(base, layer,
                                      item.start_frame, item.end_frame, x=x, y=y)
                 decode_seconds += inserts[item.id].info.video_duration_s or 0
+        added_boxes = tuple(
+            (float(item["start_s"]), float(item["end_s"]), *item["box"])
+            for item in blur_plan["added"]
+        )
+        if added_boxes:
+            added_delogo = _delogo(added_boxes, frame.width, frame.height)
+            if added_delogo:
+                base = graph.filter(base, added_delogo)
         for placement in [*ordered, caption_layer]:
             if placement is None:
                 continue
@@ -1465,4 +1595,5 @@ def render_picture(
                              broll_match=tuple(match_records),
                              cutout=cutout_info,
                              green_screen=green_measurements,
-                             moments=tuple(moment_records))
+                             moments=tuple(moment_records),
+                             screen_blur=_screen_blur_record(blur_plan))

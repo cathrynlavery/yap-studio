@@ -113,6 +113,7 @@ _CHECK_LABELS = {
     "platform.safe_area": "Cards, captions and pictures inside the 9:16 safe areas",
     "platform.chapters": "YouTube chapters",
     "taste.rules": "Approved taste rules",
+    "privacy.secret": "Secrets readable on screen",
 }
 
 

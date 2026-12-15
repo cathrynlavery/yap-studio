@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from fractions import Fraction
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import numpy as np
@@ -560,6 +561,230 @@ def _loudness_notes(structure: StructureResult, thresholds: Thresholds) -> list[
     return notes
 
 
+def _allowed_screen_text(
+    media_path: Path, allowed_text: frozenset[str] | None,
+) -> frozenset[str]:
+    if allowed_text is not None:
+        return frozenset(allowed_text)
+    from yap_studio.checks.brief_checks import _project_root_for
+    from yap_studio.errors import YapError
+    from yap_studio.screen_blur import regions
+
+    root = _project_root_for(media_path)
+    if root is None:
+        return frozenset()
+    try:
+        plan = regions.load_plan(root)
+    except (YapError, OSError, ValueError):
+        return frozenset()
+    return frozenset(entry["text_sha256"] for entry in plan["dropped"])
+
+
+def _seconds_arg(value: float) -> str:
+    text = f"{max(0.0, value):.2f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _pixel_box(
+    normalized: Sequence[float], width: int, height: int,
+) -> list[int]:
+    nx, ny, nw, nh = normalized
+    x = max(0, min(width, round(nx * width)))
+    y = max(0, min(height, round(ny * height)))
+    x2 = max(0, min(width, round((nx + nw) * width)))
+    y2 = max(0, min(height, round((ny + nh) * height)))
+    w = max(1, x2 - x)
+    h = max(1, y2 - y)
+    if width >= 8 and w < 8:
+        w = 8
+        x = min(x, width - w)
+    if height >= 8 and h < 8:
+        h = 8
+        y = min(y, height - h)
+    return [x, y, w, h]
+
+
+_VIDEO_OUTPUT_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm"})
+
+
+def _receipt_screen_ranges(
+    root: Path, media_path: Path,
+) -> list[tuple[float, float]] | None:
+    from yap_studio.errors import YapError
+    from yap_studio.project.receipts import read_receipt
+    from yap_studio.screen_blur import regions
+
+    try:
+        data = read_receipt(root / "final")
+    except (YapError, OSError, ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or data.get("status") != "verified":
+        return None
+    raw_ranges = data.get("screen_ranges")
+    outputs = data.get("outputs")
+    if not isinstance(raw_ranges, list) or not isinstance(outputs, list):
+        return None
+
+    final_hashes: set[str] = set()
+    for row in outputs:
+        if not isinstance(row, dict):
+            continue
+        rel = row.get("path")
+        digest = row.get("sha256")
+        if not isinstance(rel, str) or not isinstance(digest, str):
+            continue
+        parts = PurePosixPath(rel).parts
+        if len(parts) != 2 or parts[0] != "final":
+            continue
+        if PurePosixPath(rel).suffix.lower() not in _VIDEO_OUTPUT_SUFFIXES:
+            continue
+        final_hashes.add(digest)
+    if not final_hashes:
+        return None
+
+    try:
+        media_sha = receipt.sha256_file(media_path)
+    except OSError:
+        return None
+    if media_sha not in final_hashes:
+        return None
+
+    parsed: list[tuple[float, float]] = []
+    for item in raw_ranges:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or type(item[0]) not in (int, float)
+            or type(item[1]) not in (int, float)
+        ):
+            return None
+        start_s, end_s = float(item[0]), float(item[1])
+        if not (math.isfinite(start_s) and math.isfinite(end_s)):
+            return None
+        if start_s < 0 or end_s <= start_s:
+            return None
+        parsed.append((start_s, end_s))
+    return regions._merge_ranges(parsed)
+
+
+def _check_privacy_secret(
+    media_path: Path,
+    info: ffmpeg.MediaInfo,
+    *,
+    allowed_text: frozenset[str] | None = None,
+    secrets: Literal["check", "advise"] = "check",
+    screen_text: bool = False,
+    screen_ranges: Sequence[tuple[float, float]] | None = None,
+) -> tuple[list[Finding], dict[str, object]]:
+    from yap_studio.checks.brief_checks import _project_root_for
+    from yap_studio.screen_blur import reader, regions
+
+    reason = reader.unavailable_reason()
+    if reason is not None:
+        return [], {"ran": False, "reason": f"screen text not read: {reason}"}
+
+    read_windows: list[tuple[float, float | None]]
+    if screen_ranges is not None:
+        merged_ranges = regions._merge_ranges(screen_ranges)
+        if not merged_ranges:
+            return [], {"ran": False, "reason": "no screen shown in this video"}
+        read_windows = list(merged_ranges)
+    elif screen_text:
+        read_windows = [(0.0, None)]
+    else:
+        root = _project_root_for(media_path)
+        if root is None:
+            return [], {
+                "ran": False,
+                "reason": "not a project video; pass --secrets to read screen text",
+            }
+        resolved = _receipt_screen_ranges(root, media_path)
+        if resolved is None:
+            read_windows = [(0.0, None)]
+        elif not resolved:
+            return [], {"ran": False, "reason": "no screen shown in this video"}
+        else:
+            read_windows = list(resolved)
+
+    range_batches: list[tuple[float, float | None, list[tuple[float, reader.ImageText]]]] = []
+    try:
+        for start_s, end_s in read_windows:
+            batch = reader.read_video(media_path, start_s=start_s, end_s=end_s)
+            range_batches.append((start_s, end_s, batch))
+    except reader.ScreenTextReadError as exc:
+        if secrets == "advise":
+            plain = str(exc.args[0]) if exc.args else reader._READ_FAILED_MESSAGE
+            return [], {"ran": False, "reason": plain}
+        raise
+
+    coverage: dict[str, object] = {"ran": True, "reason": None}
+    if not any(batch for _, _, batch in range_batches):
+        return [], coverage
+
+    allowed = _allowed_screen_text(media_path, allowed_text)
+    duration_s = info.video_duration_s or info.duration_s
+    if duration_s is None and info.video_frames and info.fps and info.fps > 0:
+        duration_s = float(info.video_frames / info.fps)
+
+    severity: Literal["fail", "warn"] = "warn" if secrets == "advise" else "fail"
+    findings: list[Finding] = []
+    for _, end_s, range_frames in range_batches:
+        if not range_frames:
+            continue
+        width = range_frames[0][1].width
+        height = range_frames[0][1].height
+        matched_samples = regions.match_frames(range_frames, allowed=allowed)
+        max_t = max(t for t, _ in range_frames)
+        if end_s is None:
+            range_duration = (
+                duration_s
+                if duration_s is not None and duration_s > 0
+                else max_t + regions.DEFAULT_EVERY
+            )
+        elif duration_s is not None and duration_s > 0 and max_t <= duration_s:
+            range_duration = min(end_s, duration_s)
+        else:
+            range_duration = max(end_s, max_t)
+
+        merged = regions.merge(
+            matched_samples,
+            duration_s=range_duration,
+            width=width,
+            height=height,
+        )
+        for group in merged:
+            kind = group["kind"]
+            start_s = float(group["start_s"])
+            group_end_s = float(group["end_s"])
+            x, y, w, h = _pixel_box(group["box"], width, height)
+            message = (
+                f"Readable secret ({kind}) on screen from "
+                f"{format_time(start_s)} to {format_time(group_end_s)}."
+            )
+            if secrets == "advise":
+                message += " Assembly blurs detected secrets, or add a blur box if needed."
+            findings.append(
+                Finding(
+                    "privacy.secret",
+                    severity,
+                    message,
+                    time_s=start_s,
+                    suggested_action=(
+                        f"Blur it: yap-studio blur add PROJECT "
+                        f"--start {_seconds_arg(start_s)} --end {_seconds_arg(group_end_s)} "
+                        f"--box {x} {y} {w} {h}, then run again."
+                    ),
+                    evidence={
+                        "kind": kind,
+                        "start_s": start_s,
+                        "end_s": group_end_s,
+                        "box": [x, y, w, h],
+                    },
+                )
+            )
+    return findings, coverage
+
+
 def verify(
     media: str,
     edl: str | None = None,
@@ -573,6 +798,7 @@ def verify(
     detail: Literal["summary", "full"] = "summary",
     platform: Literal["none", "youtube", "shorts", "tiktok", "reels"] = "none",
     loudness: Literal["check", "note"] = "check",
+    screen_text: bool = False,
 ) -> dict:
     """Verify a finished render and return a pinned JSON-friendly report.
 
@@ -591,11 +817,13 @@ def verify(
         loudness: check warns when integrated loudness or true peak miss their limits;
             note reports them as information for an intermediate render whose loudness
             is set when the video is assembled. Part-to-part loudness checks are unchanged.
+        screen_text: Read on-screen text in every distinct frame to check for secrets when the
+            file is not in a project.
     """
     return _verify(
         media, edl=edl, source=source, asr=asr, asr_model=asr_model,
         loudness_target=loudness_target, strict=strict, report=report, artifacts=artifacts,
-        detail=detail, platform=platform, loudness=loudness,
+        detail=detail, platform=platform, loudness=loudness, screen_text=screen_text,
     )
 
 
@@ -612,11 +840,15 @@ def _verify(
     detail: Literal["summary", "full"] = "summary",
     platform: Literal["none", "youtube", "shorts", "tiktok", "reels"] = "none",
     loudness: Literal["check", "note"] = "check",
+    screen_text: bool = False,
     *,
     transitions: Sequence[TransitionWindow | Mapping[str, Any]] | None = None,
     click_audio: str | Path | None = None,
     words_audio: str | Path | None = None,
     project_dir: str | Path | None = None,
+    allowed_text: frozenset[str] | None = None,
+    secrets: Literal["check", "advise"] = "check",
+    screen_ranges: Sequence[tuple[float, float]] | None = None,
 ) -> dict:
     """Verify internal transition windows while retaining every audio join check."""
     del strict  # Exit policy belongs to report.exit_code; keep this public parameter.
@@ -626,6 +858,8 @@ def _verify(
         raise ValidationError("platform", f"must be none or one of {', '.join(PLATFORMS)}")
     if loudness not in {"check", "note"}:
         raise ValidationError("loudness", "must be check or note")
+    if secrets not in {"check", "advise"}:
+        raise ValidationError("secrets", "must be check or advise")
     windows = tuple(item if isinstance(item, TransitionWindow) else TransitionWindow(**item)
                     for item in transitions or ())
     if windows and edl is None:
@@ -1000,6 +1234,16 @@ def _verify(
                     taste_check = check_taste(media_path, taste_record)
                     findings.extend(taste_check.findings)
                     coverage["taste.rules"] = taste_check.coverage
+
+            privacy_findings, coverage["privacy.secret"] = _check_privacy_secret(
+                media_path,
+                info,
+                allowed_text=allowed_text,
+                secrets=secrets,
+                screen_text=screen_text,
+                screen_ranges=screen_ranges,
+            )
+            findings.extend(privacy_findings)
 
             youtube_text = None
             coverage["platform.chapters"] = {"ran": False, "reason": "no chapters in this video"}

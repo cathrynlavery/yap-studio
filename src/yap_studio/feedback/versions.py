@@ -44,6 +44,8 @@ _MIX_SCHEMA = "yap-studio/mix@1"
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _RULE_ID = re.compile(r"r-[0-9a-f]{12}\Z")
+_BLUR_ADD_ID = re.compile(r"add-[1-9][0-9]*\Z")
+_BLUR_DROP_ID = re.compile(r"sb-[0-9a-f]{8}\Z")
 _LAYER_KINDS = ("caption", "title", "chapter", "graphic", "insert", "overlay", "background",
                 "zoom", "caption_gap", "music_level")
 _TEXT_HOOK_KINDS = ("text_hook", "opening")
@@ -334,6 +336,53 @@ def _grade_snapshot(data: object) -> dict | None:
     return copy.deepcopy(data)
 
 
+def _screen_blur_snapshot(data: object) -> dict:
+    data = _fields(data, {"added", "dropped"})
+    added = data["added"]
+    if not isinstance(added, list):
+        raise ValueError("screen_blur added must be an array")
+    seen_added: set[str] = set()
+    normalized_added: list[dict[str, Any]] = []
+    for item in added:
+        entry = _fields(item, {"id", "start_s", "end_s", "box"})
+        identity = entry["id"]
+        if not isinstance(identity, str) or _BLUR_ADD_ID.fullmatch(identity) is None:
+            raise ValueError("screen_blur added id must be add-N")
+        if identity in seen_added:
+            raise ValueError("screen_blur added ids must be unique")
+        seen_added.add(identity)
+        if not _seconds(entry["start_s"]) or not _seconds(entry["end_s"]):
+            raise ValueError("screen_blur added times must be finite and non-negative")
+        if entry["end_s"] <= entry["start_s"]:
+            raise ValueError("screen_blur added end_s must be greater than start_s")
+        box = entry["box"]
+        if (
+            not isinstance(box, list)
+            or len(box) != 4
+            or any(type(coord) is not int for coord in box)
+            or box[0] < 0
+            or box[1] < 0
+            or box[2] < 8
+            or box[3] < 8
+        ):
+            raise ValueError("screen_blur added box must be 4 integers [x, y, w, h]")
+        normalized_added.append({
+            "id": identity,
+            "start_s": float(entry["start_s"]),
+            "end_s": float(entry["end_s"]),
+            "box": list(box),
+        })
+    dropped = data["dropped"]
+    if not isinstance(dropped, list) or any(
+        not isinstance(identity, str) or _BLUR_DROP_ID.fullmatch(identity) is None
+        for identity in dropped
+    ):
+        raise ValueError("screen_blur dropped must be an array of sb-xxxxxxxx ids")
+    if len(set(dropped)) != len(dropped):
+        raise ValueError("screen_blur dropped ids must be unique")
+    return {"added": normalized_added, "dropped": list(dropped)}
+
+
 def _render_taste_pin(taste: Mapping[str, Any], source_hash: str) -> dict:
     try:
         if not isinstance(taste, Mapping):
@@ -450,7 +499,7 @@ def _manifest(path: Path) -> VersionManifest:
         # Earlier versions have no delivery evidence or saved check report.
         for optional in (
             "voice_envelope", "verify", "caption_layout", "brief", "brief_checks", "text_hook",
-            "music", "grade", "final_verify",
+            "music", "grade", "final_verify", "screen_blur",
         ):
             if isinstance(data["snapshots"], dict) and optional in data["snapshots"]:
                 snapshot_keys.add(optional)
@@ -473,6 +522,8 @@ def _manifest(path: Path) -> VersionManifest:
             _music_snapshot(snapshots["music"])
         if "grade" in snapshots:
             _grade_snapshot(snapshots["grade"])
+        if "screen_blur" in snapshots:
+            _screen_blur_snapshot(snapshots["screen_blur"])
         for key, name in (("edit", "edit.json"), ("spans", "spans.json"),
                           ("cut_words", "cut-words.json"), ("cut_pieces", "cut-pieces.json")):
             _snapshot(snapshots[key], name)
@@ -898,6 +949,34 @@ def save_version(
                     ),
                 }
                 snapshots["grade"] = copy.deepcopy(project.grade)
+            screen_blur_path = root / "plans" / "screen-blur.json"
+            if screen_blur_path.exists():
+                from yap_studio.screen_blur.regions import load_plan
+
+                try:
+                    blur_plan = load_plan(root)
+                except YapError as exc:
+                    detail = (
+                        f"plans/screen-blur.json: {exc.reason}"
+                        if isinstance(exc, InputError)
+                        else str(exc)
+                    )
+                    raise VersionError(
+                        f"Cannot save screen blur snapshot: {detail}.",
+                        suggested_action="Fix plans/screen-blur.json, then save the version.",
+                    ) from exc
+                snapshots["screen_blur"] = _screen_blur_snapshot({
+                    "added": [
+                        {
+                            "id": item["id"],
+                            "start_s": item["start_s"],
+                            "end_s": item["end_s"],
+                            "box": list(item["box"]),
+                        }
+                        for item in blur_plan["added"]
+                    ],
+                    "dropped": [item["id"] for item in blur_plan["dropped"]],
+                })
             if envelope is not None:
                 envelope_path = temporary / "voice-envelope.json"
                 envelope_path.write_text(json.dumps(envelope) + "\n", encoding="utf-8")

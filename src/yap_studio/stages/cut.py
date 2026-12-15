@@ -54,7 +54,7 @@ from yap_studio.style import resolve, resolve_style_data
 from yap_studio.transcript import resolve_backend
 from yap_studio.transcript.backends import Backend
 from yap_studio.transcript.words import norm_words
-from yap_studio.verify import verify
+from yap_studio.verify import _verify as verify
 
 FPS = Fraction(30)
 SAMPLE_RATE = 48_000
@@ -1452,6 +1452,11 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                     run.replace_output(root / "cut" / name, staged)
                 run.progress("verifying cut", 0.9)
                 asr = context.project.asr
+                cut_screen_ranges = (
+                    [(0.0, round(plan.total_frames / float(FPS), 6))]
+                    if context.project.video_type == "screen_recording" and plan.total_frames > 0
+                    else []
+                )
                 report = verify(
                     media=str(root / "cut/cut.mp4"),
                     edl=str(root / "cut/spans.json"),
@@ -1460,6 +1465,8 @@ def cut(project_dir: Path, *, force: bool = False) -> dict:
                     detail="full",
                     loudness="note",
                     platform=context.project.platform,
+                    secrets="advise",
+                    screen_ranges=cut_screen_ranges,
                 )
                 if voice_patches:
                     report = voice_store.add_cut_checks(

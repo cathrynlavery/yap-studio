@@ -114,6 +114,26 @@ _UNPINNED_BRIEF_NOTE = (
 )
 
 
+def _allowed_screen_text(snapshot: AssemblySnapshot) -> frozenset[str]:
+    """Return dropped secret hashes from the retained screen-blur plan, if any."""
+    from yap_studio.screen_blur import regions as screen_blur_regions
+
+    raw = snapshot.small_files.get(screen_blur_regions.PLAN_FILE)
+    if raw is None:
+        return frozenset()
+    plan = screen_blur_regions._validate_plan(json.loads(raw))
+    return frozenset(entry["text_sha256"] for entry in plan["dropped"])
+
+
+def _screen_ranges(
+    root: Path, timeline: ResolvedTimeline, project: Any
+) -> list[tuple[float, float]]:
+    """Return output-second ranges where a screen is shown in this assembly."""
+    from yap_studio.screen_blur import regions as screen_blur_regions
+
+    return screen_blur_regions.screen_ranges(root, timeline, project=project)
+
+
 def _brief_hashes(source: Any) -> dict[str, str | None]:
     """Return sha256 hex digests for brief files, or None when absent."""
     brief_files = (
@@ -711,6 +731,31 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
     if (style_data["music"]["duck_mode"] == "words" or bleep.enabled(style_data)
             or any(len(key.split()) > 1 for key in fixes)):
         small["cut/cut-words.json"] = context.read("cut/cut-words.json")
+    from yap_studio.screen_blur import reader as screen_blur_reader
+    from yap_studio.screen_blur import regions as screen_blur_regions
+
+    blur_plan_file = screen_blur_regions.PLAN_FILE
+    blur_plan: dict[str, Any] | None = None
+    try:
+        small[blur_plan_file] = context.read(blur_plan_file)
+    except FileNotFoundError:
+        pass
+    else:
+        try:
+            blur_data = json.loads(small[blur_plan_file])
+        except (ValueError, UnicodeError) as exc:
+            raise ValidationError(blur_plan_file, f"cannot read JSON: {exc}") from exc
+        blur_plan = screen_blur_regions._validate_plan(blur_data)
+    if (
+        blur_plan is not None
+        or context.project.video_type == "screen_recording"
+        or any(item.kind in {"insert", "overlay", "background"} for item in timeline.elements)
+    ):
+        inputs["picture:screen_blur"] = projection_sha256({
+            "version": screen_blur_regions.VERSION,
+            "plan": blur_plan,
+            "measured": screen_blur_reader.unavailable_reason() is None,
+        })
     brief_files: dict[str, bytes] = {}
     for relative in _BRIEF_FILE_PATHS:
         try:
@@ -1960,6 +2005,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 click_stem = sound.click_stem or words_stem
                 # Brief checks read the retained brief and words, not the live project.
                 brief_root = _write_brief_root(work / "brief-inputs", snapshot)
+                used_screen_ranges = _screen_ranges(retained, timeline, context.project)
                 report = verify(str(final), edl=str(verify_path),
                                 platform=context.project.platform,
                                 asr=context.project.asr["engine"],
@@ -1967,6 +2013,8 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                                 loudness="check" if policy["mode"] == "loudnorm" else "note",
                                 loudness_target=policy.get("integrated_lufs", -14), detail="full",
                                 project_dir=brief_root,
+                                allowed_text=_allowed_screen_text(snapshot),
+                                screen_ranges=used_screen_ranges,
                                 **({"click_audio": str(click_stem)}
                                    if click_stem is not None else {}),
                                 **({"words_audio": str(words_stem)}
@@ -1990,6 +2038,8 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 extra = {"audio": audio_details, "picture": picture.to_dict(),
                          "stills": stills_summary,
                          "timeline": snapshot.timeline.to_dict(),
+                         "screen_ranges": [[start_s, end_s]
+                                           for start_s, end_s in used_screen_ranges],
                          "allow_violations": allow_violations,
                          "tools": ffmpeg.tool_versions(),
                          "commands": commands, "verify": report,

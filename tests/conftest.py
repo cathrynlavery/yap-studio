@@ -96,6 +96,18 @@ def _no_real_node(
     tools._find_node.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_screen_text(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> None:
+    """Keep screen text reading disabled in tests unless marked helpers."""
+    if request.node.get_closest_marker("helpers"):
+        return
+    from yap_studio.screen_blur import reader
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: "screen text is not read in tests")
+
+
 _FolderSnapshot = dict[Path, dict[str, tuple[int, int, int]] | None]
 _OWNER_ROOTS = pytest.StashKey[tuple[Path, ...]]()
 _OWNER_SNAPSHOT = pytest.StashKey[_FolderSnapshot]()

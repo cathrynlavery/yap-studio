@@ -683,6 +683,7 @@ def test_model_contract() -> None:
         "platform.safe_area",
         "platform.chapters",
         "taste.rules",
+        "privacy.secret",
     )
     assert len(CHECK_IDS) == len(set(CHECK_IDS))
     with pytest.raises(ValueError, match="unknown check"):

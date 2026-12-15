@@ -678,6 +678,39 @@ def _taste_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return [_change("taste", f"Taste rules: {', '.join(parts)}")]
 
 
+def _blur_box_key(entry: dict) -> tuple[str, float, float, tuple[int, ...]]:
+    return (
+        entry["id"],
+        float(entry["start_s"]),
+        float(entry["end_s"]),
+        tuple(entry["box"]),
+    )
+
+
+def _screen_blur_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
+    old_blur = old.snapshots.get("screen_blur")
+    new_blur = new.snapshots.get("screen_blur")
+    if old_blur is None and new_blur is None:
+        return []
+    empty: dict[str, list] = {"added": [], "dropped": []}
+    old_blur = empty if old_blur is None else old_blur
+    new_blur = empty if new_blur is None else new_blur
+    old_added = {_blur_box_key(entry) for entry in old_blur["added"]}
+    new_added = {_blur_box_key(entry) for entry in new_blur["added"]}
+    old_dropped = set(old_blur["dropped"])
+    new_dropped = set(new_blur["dropped"])
+    added = len(new_added - old_added) + len(old_dropped - new_dropped)
+    dropped = len(old_added - new_added) + len(new_dropped - old_dropped)
+    if not added and not dropped:
+        return []
+    parts = []
+    if added:
+        parts.append(f"{added} added")
+    if dropped:
+        parts.append(f"{dropped} dropped")
+    return [_change("screen_blur", f"Blur boxes: {', '.join(parts)}")]
+
+
 def _format_seconds(value: int | float) -> str:
     num = float(value)
     if round(num, 1) == num:
@@ -804,6 +837,7 @@ def diff_versions(old: VersionManifest, new: VersionManifest) -> list[dict]:
     changes.extend(_style_changes(old, new))
     changes.extend(_render_setting_changes(old, new))
     changes.extend(_taste_changes(old, new))
+    changes.extend(_screen_blur_changes(old, new))
     changes.extend(_end_hold_changes(old, new))
     if old.media["source"] == "cut/cut.mp4" and new.media["source"].startswith("final/"):
         changes.append(_change("render", "First full video with captions and graphics"))
@@ -826,7 +860,9 @@ def _changes_between(old: VersionManifest, new: VersionManifest) -> list[dict]:
 _VERSION_ID = re.compile(r"v([1-9][0-9]*)\Z")
 _UNLINKED_KINDS = frozenset({"length", "pauses", "mixed"})
 _SEGMENT_LINK_KINDS = frozenset({"cut", "added", "restored"})
-_WHOLE_VIDEO_LINK_KINDS = frozenset({"style", "render", "taste", "text_hook", "music", "grade"})
+_WHOLE_VIDEO_LINK_KINDS = frozenset(
+    {"style", "render", "taste", "screen_blur", "text_hook", "music", "grade"}
+)
 _UNACTED_STATUSES = frozenset({"declined", "needs_clarification"})
 
 
