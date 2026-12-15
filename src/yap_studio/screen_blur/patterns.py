@@ -44,6 +44,7 @@ _SCREEN_LONG_TOKEN = re.compile(
     re.I,
 )
 _BASE64_TOKEN = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+_EDGE_TOKEN_RUN = re.compile(r"[A-Za-z0-9_+/=-]{16,}")
 _WORD_SEGMENT = re.compile(
     r"^(?:[a-z]+|[A-Z]+|[0-9]+|"
     r"[A-Z][a-z]{2,}(?:[A-Z][a-z]{2,})*[A-Z]*[0-9]*|"
@@ -143,6 +144,24 @@ def find_secrets(text: str) -> list[tuple[str, int, int]]:
                     continue
             matches.append((kind, start, end))
     return matches
+
+
+def edge_token_spans(text: str) -> list[tuple[int, int]]:
+    """Return (start, end) spans of token-shaped runs for lines touching a frame edge."""
+    spans: list[tuple[int, int]] = []
+    for match in _EDGE_TOKEN_RUN.finditer(text):
+        value = match[0]
+        if not (
+            any(("A" <= ch <= "Z") or ("a" <= ch <= "z") for ch in value)
+            and any("0" <= ch <= "9" for ch in value)
+        ):
+            continue
+        if _is_path_like(value):
+            continue
+        if _shannon_entropy(value) < 3.0:
+            continue
+        spans.append(match.span())
+    return spans
 
 
 def text_sha256(text: str) -> str:

@@ -474,7 +474,11 @@ def _delogo(
         return ""
     chain = ",".join(filters)
     if padded:
-        return f"pad=iw+4:ih+4:2:2:color=black,{chain},crop=iw-4:ih-4:2:2"
+        return (
+            "pad=iw+4:ih+4:2:2,"
+            "fillborders=left=2:right=2:top=2:bottom=2:mode=smear,"
+            f"{chain},crop=iw-4:ih-4:2:2"
+        )
     return chain
 
 

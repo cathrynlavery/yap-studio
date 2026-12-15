@@ -12,13 +12,13 @@ import wave
 from dataclasses import asdict, dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 
 from yap_studio import audio, ffmpeg, paths, receipt
 from yap_studio.brief import load_brief
-from yap_studio.canvas import canvas, require_supported, unsupported
+from yap_studio.canvas import Canvas, canvas, require_supported, unsupported
 from yap_studio.checks.platform import load_presets
 from yap_studio.edl.model import EditList, Source
 from yap_studio.edl.model import Segment as Span
@@ -37,6 +37,7 @@ from yap_studio.project.model import (
     ProjectFileError,
     Removals,
     Segment,
+    Take,
     Word,
     Words,
     parse_document,
@@ -59,6 +60,46 @@ from yap_studio.verify import _verify as verify
 FPS = Fraction(30)
 SAMPLE_RATE = 48_000
 FADE_SAMPLES = 240
+
+
+@dataclass(frozen=True)
+class TakeGeometry:
+    """How the cut scales and places a take inside the delivery frame."""
+
+    mode: Literal["fit", "cover"]
+    scale: float
+    width: float
+    height: float
+    x: float
+    y: float
+
+
+def take_geometry(take: Take, frame: Canvas, src_w: int, src_h: int) -> TakeGeometry:
+    """Describe the cut's fit-or-cover scaling and frame-pixel origin for a take."""
+    # ffmpeg rounds the scaled size to even numbers; a pixel or two is covered by box padding.
+    if take.webcam:
+        scale = min(frame.width / src_w, frame.height / src_h)
+        width = src_w * scale
+        height = src_h * scale
+        return TakeGeometry(
+            mode="fit",
+            scale=scale,
+            width=width,
+            height=height,
+            x=(frame.width - width) / 2.0,
+            y=(frame.height - height) / 2.0,
+        )
+    scale = max(frame.width / src_w, frame.height / src_h)
+    width = src_w * scale
+    height = src_h * scale
+    return TakeGeometry(
+        mode="cover",
+        scale=scale,
+        width=width,
+        height=height,
+        x=(frame.width - width) * float(take.crop_x),
+        y=(frame.height - height) / 2.0,
+    )
 
 
 @dataclass(frozen=True)
@@ -571,13 +612,12 @@ def _resolve(context: ProjectContext) -> CutPlan:
             warnings.append(f"Take {take_id} has variable frame timing and conforms to 30 fps.")
         take = next(item for item in context.project.takes if item.id == take_id)
         if info.width and info.height:
-            if take.webcam:
-                if min(frame.width / info.width, frame.height / info.height) > 1:
-                    warnings.append(f"Take {take_id} is upscaled for the "
-                                    f"{frame.width}x{frame.height} fit.")
-            elif max(frame.width / info.width, frame.height / info.height) > 1:
-                warnings.append(f"Take {take_id} is upscaled for the "
-                                f"{frame.width}x{frame.height} cover crop.")
+            geometry = take_geometry(take, frame, info.width, info.height)
+            if geometry.scale > 1:
+                fit_label = "fit" if geometry.mode == "fit" else "cover crop"
+                warnings.append(
+                    f"Take {take_id} is upscaled for the {frame.width}x{frame.height} {fit_label}."
+                )
     pieces: list[Piece] = []
     segment_word_ids: dict[str, tuple[str, ...]] = {}
     segment_rows: list[dict[str, Any]] = []
@@ -871,7 +911,9 @@ def _picture(piece: Piece, plan: CutPlan, target: Path, hdr: HdrConversion | Non
     take = next(take for take in plan.context.project.takes if take.id == piece.take)
     frame = canvas(plan.context.project.shape)
     # Fit webcam screen takes inside the delivery frame so the full screen stays visible.
-    contain = bool(take.webcam)
+    src_w = info.width if info.width and info.height else frame.width
+    src_h = info.height if info.width and info.height else frame.height
+    contain = take_geometry(take, frame, src_w, src_h).mode == "fit"
     scale = (f"scale={frame.width}:{frame.height}:"
              f"force_original_aspect_ratio={'decrease' if contain else 'increase'}:"
              "force_divisible_by=2:out_range=tv")

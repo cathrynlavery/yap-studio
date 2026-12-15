@@ -1,0 +1,1 @@
+- Read screen-recording takes before cropping to the delivery frame and flag token-shaped fragments cut off at a frame edge so cropped secrets are blurred and never slip past `verify`.

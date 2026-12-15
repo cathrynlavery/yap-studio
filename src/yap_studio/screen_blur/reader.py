@@ -288,6 +288,7 @@ def read_video(
     start_s: float = 0.0,
     end_s: float | None = None,
     every: float = 0.5,
+    frames: tuple[int, int] | None = None,
 ) -> list[tuple[float, ImageText]]:
     """Read on-screen text from every distinct frame of a video (or a single still)."""
     if not math.isfinite(start_s) or start_s < 0:
@@ -297,6 +298,18 @@ def read_video(
     if not math.isfinite(every) or every <= 0:
         raise ValueError("every must be a finite number > 0")
     del every
+    if frames is not None:
+        if (
+            not isinstance(frames, tuple)
+            or len(frames) != 2
+            or type(frames[0]) is not int
+            or type(frames[1]) is not int
+        ):
+            raise ValueError("frames must be a (start_frame, end_frame) pair of integers")
+        if frames[0] < 0:
+            raise ValueError("frames start_frame must be >= 0")
+        if start_s != 0.0 or end_s is not None:
+            raise ValueError("frames cannot be combined with start_s or end_s")
     source = yap_paths.validate_input(path)
     info = ffmpeg.probe(source)
     if not info.has_video:
@@ -330,21 +343,37 @@ def read_video(
     duration = _duration(info)
     if duration is None or duration <= 0:
         raise InputError(str(source), "screen text reading needs a video with a known duration")
-    effective_end = min(end_s, duration) if end_s is not None else duration
-    if effective_end <= start_s:
-        return []
-    filters = ["setpts=PTS-STARTPTS"]
-    if start_s > 0 or end_s is not None:
-        trim_args: list[str] = []
-        if start_s > 0:
-            trim_args.append(f"start={max(0.0, start_s - 1e-6):.6f}")
-        if end_s is not None:
-            trim_args.append(f"end={effective_end:.6f}")
-        filters.append(f"trim={':'.join(trim_args)}")
-    max_drop = _mpdecimate_max(info.fps)
-    if max_drop is not None:
-        filters.append(f"mpdecimate=max={max_drop}")
-    filters.append("showinfo=checksum=0")
+    if frames is not None:
+        f0, f1 = frames
+        if f1 <= f0:
+            return []
+        filters = [
+            "setpts=PTS-STARTPTS",
+            "fps=30:round=near",
+            f"trim=start_frame={f0}:end_frame={f1}",
+        ]
+        max_drop = _mpdecimate_max(Fraction(30, 1))
+        if max_drop is not None:
+            filters.append(f"mpdecimate=max={max_drop}")
+        filters.append("showinfo=checksum=0")
+        span_s = (f1 - f0) / 30.0
+    else:
+        effective_end = min(end_s, duration) if end_s is not None else duration
+        if effective_end <= start_s:
+            return []
+        filters = ["setpts=PTS-STARTPTS"]
+        if start_s > 0 or end_s is not None:
+            trim_args: list[str] = []
+            if start_s > 0:
+                trim_args.append(f"start={max(0.0, start_s - 1e-6):.6f}")
+            if end_s is not None:
+                trim_args.append(f"end={effective_end:.6f}")
+            filters.append(f"trim={':'.join(trim_args)}")
+        max_drop = _mpdecimate_max(info.fps)
+        if max_drop is not None:
+            filters.append(f"mpdecimate=max={max_drop}")
+        filters.append("showinfo=checksum=0")
+        span_s = effective_end - start_s
     vf = ",".join(filters)
     with tempfile.TemporaryDirectory(prefix="yap-screen-text-") as directory:
         folder = Path(directory)
@@ -364,13 +393,12 @@ def read_video(
             "vfr",
             str(folder / "%06d.png"),
         ]
-        span_s = effective_end - start_s
         completed = ffmpeg.run(
             cmd,
             timeout_s=max(120.0, duration * 2.0, span_s * 4.0),
         )
-        frames = sorted(folder.glob("*.png"))
-        if not frames:
+        extracted_frames = sorted(folder.glob("*.png"))
+        if not extracted_frames:
             return []
         try:
             times = _parse_showinfo_times(completed.stderr or "")
@@ -378,12 +406,13 @@ def read_video(
             raise ProcessingError(
                 " ".join(cmd), 0, str(exc), code="screen_text_timestamps"
             ) from exc
-        if len(times) != len(frames):
+        if len(times) != len(extracted_frames):
             raise ProcessingError(
                 " ".join(cmd),
                 0,
-                f"expected {len(frames)} frame timestamps from showinfo; got {len(times)}",
+                f"expected {len(extracted_frames)} frame timestamps from showinfo; "
+                f"got {len(times)}",
                 code="screen_text_timestamps",
             )
-        texts = read_images(frames)
+        texts = read_images(extracted_frames)
         return list(zip(times, texts, strict=True))

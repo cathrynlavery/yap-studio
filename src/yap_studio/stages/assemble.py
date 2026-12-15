@@ -122,7 +122,7 @@ def _allowed_screen_text(snapshot: AssemblySnapshot) -> frozenset[str]:
     if raw is None:
         return frozenset()
     plan = screen_blur_regions._validate_plan(json.loads(raw))
-    return frozenset(entry["text_sha256"] for entry in plan["dropped"])
+    return screen_blur_regions.dropped_hashes(plan)
 
 
 def _screen_ranges(
