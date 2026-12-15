@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -553,17 +554,6 @@ def test_read_video_fails_closed_on_helper_error(
     assert caught_exit3.value.returncode == 3
 
 
-def _monospace_font() -> str | None:
-    for candidate in (
-        "/System/Library/Fonts/Menlo.ttc",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-    ):
-        if Path(candidate).is_file():
-            return candidate
-    return None
-
-
 _REAL_HELPER = pytest.mark.skipif(
     sys.platform != "darwin" or tools.find_tool("xcrun") is None,
     reason="real Vision helper needs macOS and xcrun",
@@ -580,24 +570,41 @@ def test_real_vision_helper_reads_drawn_fake_key(tmp_path: Path) -> None:
 
     fake_key = "s" + "k-test-FAKE" + "0" * 24
     line = f"API_KEY={fake_key}"
-    font = _monospace_font()
-    font_opt = f"fontfile={font}:" if font else ""
     draw_x, draw_y, font_size = 100, 140, 36
+    frame = tmp_path / "secret.png"
+    swift_env = {**os.environ, "SWIFT_MODULECACHE_PATH": str(tmp_path / "swift-cache")}
+    subprocess.run(
+        [
+            "swift",
+            str(Path(__file__).parent / "fixtures/text_frame.swift"),
+            str(frame),
+            "1280",
+            "720",
+            str(draw_x),
+            str(draw_y),
+            str(font_size),
+            line,
+        ],
+        check=True,
+        capture_output=True,
+        env=swift_env,
+    )
     video = tmp_path / "secret.mp4"
     ffmpeg.run(
         [
             "ffmpeg",
             "-v",
             "error",
-            "-f",
-            "lavfi",
+            "-loop",
+            "1",
+            "-framerate",
+            "30",
+            "-t",
+            "1.0",
             "-i",
-            "color=white:size=1280x720:rate=30:duration=1.0",
-            "-vf",
-            (
-                f"drawtext={font_opt}text='{line}':fontcolor=black:"
-                f"fontsize={font_size}:x={draw_x}:y={draw_y}"
-            ),
+            str(frame),
+            "-frames:v",
+            "30",
             "-c:v",
             "libx264",
             "-pix_fmt",

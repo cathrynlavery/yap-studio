@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -28,17 +29,6 @@ from yap_studio.verify import _verify, verify
 
 def _fake_key(tag: str = "0") -> str:
     return "s" + "k-test-FAKE" + (tag * 24)[:24]
-
-
-def _monospace_font() -> str | None:
-    for candidate in (
-        "/System/Library/Fonts/Menlo.ttc",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-    ):
-        if Path(candidate).is_file():
-            return candidate
-    return None
 
 
 @pytest.fixture(scope="module")
@@ -534,11 +524,23 @@ def test_real_helper_fails_on_drawn_fake_key_and_passes_when_delogo_blurs_it(
     assert reader.unavailable_reason() is None
     secret = _fake_key("9")
     line_text = f"API_KEY={secret}"
-    font = _monospace_font()
-    font_opt = f"fontfile={font}:" if font else ""
-    draw = (
-        f"drawtext={font_opt}text='{line_text}':fontcolor=black:"
-        "fontsize=36:x=100:y=140"
+    frame = tmp_path / "unblurred.png"
+    swift_env = {**os.environ, "SWIFT_MODULECACHE_PATH": str(tmp_path / "swift-cache")}
+    subprocess.run(
+        [
+            "swift",
+            str(Path(__file__).parent / "fixtures/text_frame.swift"),
+            str(frame),
+            "1280",
+            "720",
+            "100",
+            "140",
+            "36",
+            line_text,
+        ],
+        check=True,
+        capture_output=True,
+        env=swift_env,
     )
 
     unblurred = tmp_path / "unblurred.mp4"
@@ -547,12 +549,16 @@ def test_real_helper_fails_on_drawn_fake_key_and_passes_when_delogo_blurs_it(
             "ffmpeg",
             "-v",
             "error",
-            "-f",
-            "lavfi",
+            "-loop",
+            "1",
+            "-framerate",
+            "30",
+            "-t",
+            "1.5",
             "-i",
-            "color=white:size=1280x720:rate=30:duration=1.5",
-            "-vf",
-            draw,
+            str(frame),
+            "-frames:v",
+            "45",
             "-c:v",
             "libx264",
             "-pix_fmt",
