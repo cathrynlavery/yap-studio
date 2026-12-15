@@ -95,6 +95,7 @@ def _mux_video(
     size: str = "320x180",
     color: str = "navy",
     fps: int = 30,
+    audio_offset_s: float = 0.0,
 ) -> Path:
     frames = int(round(duration_s * fps))
     command = [
@@ -102,6 +103,8 @@ def _mux_video(
         "-f", "lavfi", "-i", f"color=c={color}:s={size}:r={fps}",
     ]
     if wav_path is not None:
+        if audio_offset_s:
+            command.extend(["-itsoffset", f"{audio_offset_s:.6f}"])
         command.extend(["-i", str(wav_path)])
     command.extend(["-map", "0:v:0"])
     if wav_path is not None:
@@ -231,6 +234,85 @@ def test_remux_sound_preserves_frames_and_lines_up_audio(tmp_path: Path, offset_
     lag_s, corr = audio.lag(sig_a, sig_b, sr_a, max_lag_s=2.0)
     assert abs(lag_s) < 0.015
     assert corr > 0.5
+
+
+def test_remux_sound_preserves_webcam_audio_start_delay(tmp_path: Path) -> None:
+    wav = _write_wav(tmp_path / "sound.wav", _speech_like(4.0))
+    screen_mov = _mux_video(
+        tmp_path / "screen.mov", wav, duration_s=4.0, size="160x90", audio_offset_s=0.2,
+    )
+    cam_mov = _mux_video(
+        tmp_path / "cam.mov", wav, duration_s=4.0, size="160x90", color="red", audio_offset_s=0.2,
+    )
+    assert ffmpeg.probe(screen_mov, count_frames=False).audio_start_s == pytest.approx(
+        0.2, abs=0.01,
+    )
+    assert ffmpeg.probe(cam_mov, count_frames=False).audio_start_s == pytest.approx(0.2, abs=0.01)
+
+    target = tmp_path / "out" / "t1.mov"
+    with paths.operation():
+        paths.validate_input(screen_mov)
+        paths.validate_input(cam_mov)
+        webcam.remux_sound(screen_mov, cam_mov, 0.0, target)
+
+    sr_a, sig_a = audio.decode(screen_mov, sr=webcam.SYNC_RATE)
+    _, sig_b = audio.decode(target, sr=webcam.SYNC_RATE)
+    lag_s, corr = audio.lag(sig_a, sig_b, sr_a, max_lag_s=1.0)
+    assert abs(lag_s) < 0.01
+    assert corr > 0.5
+
+
+def test_sound_bounds_ffmpeg_decode_to_sync_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clip = tmp_path / "long.mov"
+    clip.write_bytes(b"synthetic")
+    monkeypatch.setattr(
+        audio, "decode", lambda *_a, **_kw: pytest.fail("sound() must bound decode directly"),
+    )
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            has_audio=True, audio_index=1, sample_rate=48_000, channels=2,
+        ),
+    )
+    calls: list[tuple[list[str], dict[str, object]]] = []
+    tone = (np.sin(2.0 * np.pi * 440.0 * np.arange(800) / webcam.SYNC_RATE) * 0.2).astype("<f4")
+
+    def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(stdout=tone.tobytes())
+
+    monkeypatch.setattr(ffmpeg, "run", fake_run)
+    samples = webcam.sound(clip)
+
+    assert samples is not None
+    assert samples.shape == tone.shape
+    assert samples.dtype == np.float32
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert kwargs.get("binary") is True
+    t_index = cmd.index("-t")
+    i_index = cmd.index("-i")
+    assert t_index < i_index
+    assert cmd[t_index + 1] == str(webcam.SYNC_SECONDS)
+    assert cmd[i_index + 1] == str(clip)
+    assert cmd[cmd.index("-map") + 1] == "0:1"
+    assert cmd[cmd.index("-af") + 1] == "aresample=async=1:first_pts=0"
+    assert cmd[cmd.index("-ac") + 1] == "1"
+    assert cmd[cmd.index("-ar") + 1] == str(webcam.SYNC_RATE)
+    assert cmd[cmd.index("-f") + 1] == "f32le"
+
+    monkeypatch.setattr(
+        ffmpeg,
+        "probe",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            has_audio=False, audio_index=None, sample_rate=None, channels=None,
+        ),
+    )
+    assert webcam.sound(clip) is None
+    assert len(calls) == 1
 
 
 def test_init_project_with_webcam_records_fields_remuxes_and_enforces_rules(

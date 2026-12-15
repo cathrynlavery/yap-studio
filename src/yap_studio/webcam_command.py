@@ -20,8 +20,7 @@ def _corners(directory: str) -> dict[str, Any]:
 
     root = Path(directory).expanduser().resolve()
     context = ProjectContext(root)
-    project = getattr(context, "project", None)
-    if project is not None and not any(take.webcam for take in project.takes):
+    if not any(take.webcam for take in context.project.takes):
         raise YapError(
             "This project has no webcam recording.",
             error_type="validation_error",
@@ -31,23 +30,6 @@ def _corners(directory: str) -> dict[str, Any]:
             ),
         )
     cut = root / "cut/cut.mp4"
-    if project is not None and not cut.is_file():
-        raise YapError(
-            "This project has no cut yet.",
-            error_type="input_error",
-            code="missing_cut",
-            suggested_action="Run yap-studio cut DIR first.",
-        )
-    timeline = context.resolved_timeline()
-    if timeline.webcam is None:
-        raise YapError(
-            "This project has no webcam recording.",
-            error_type="validation_error",
-            code="webcam_missing",
-            suggested_action=(
-                "Start the project with --webcam FILE, or add takes[].webcam to project.json."
-            ),
-        )
     if not cut.is_file():
         raise YapError(
             "This project has no cut yet.",
@@ -55,6 +37,8 @@ def _corners(directory: str) -> dict[str, Any]:
             code="missing_cut",
             suggested_action="Run yap-studio cut DIR first.",
         )
+    timeline = context.resolved_timeline()
+    assert timeline.webcam is not None
     windows: list[dict[str, Any]] = []
     for start, end, layout, corner in green_screen.webcam_windows(timeline):
         if layout != "corner":

@@ -54,22 +54,43 @@ def _sync_error(path: str | os.PathLike[str], message: str) -> InputError:
 
 def sound(path: str | os.PathLike[str]) -> np.ndarray | None:
     """Decode mono 8 kHz sound up to SYNC_SECONDS, or return None when unusable."""
-    info = ffmpeg.probe(path, count_frames=False)
-    if not info.has_audio:
+    source = Path(path)
+    info = ffmpeg.probe(source, count_frames=False)
+    if (
+        not info.has_audio
+        or info.audio_index is None
+        or info.sample_rate is None
+        or info.channels is None
+    ):
         return None
-    duration = info.audio_duration_s if info.audio_duration_s is not None else info.duration_s
-    limit = (
-        SYNC_SECONDS
-        if duration is None or duration + max(0.0, info.audio_offset_s) > SYNC_SECONDS
-        else None
+    # Decode only the sync window here; audio.decode scans and decodes the whole stream first.
+    result = ffmpeg.run(
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-v",
+            "error",
+            "-t",
+            str(SYNC_SECONDS),
+            "-i",
+            str(source),
+            "-map",
+            f"0:{info.audio_index}",
+            "-vn",
+            "-af",
+            "aresample=async=1:first_pts=0",
+            "-ac",
+            "1",
+            "-ar",
+            str(SYNC_RATE),
+            "-f",
+            "f32le",
+            "-",
+        ],
+        timeout_s=ffmpeg.DEFAULT_TIMEOUT_S,
+        binary=True,
     )
-    try:
-        _, samples = audio.decode(path, sr=SYNC_RATE, dur_s=limit)
-    except InputError as exc:
-        if exc.reason == "no audio stream":
-            return None
-        raise
-    samples = samples[: SYNC_RATE * SYNC_SECONDS]
+    samples = np.frombuffer(result.stdout, dtype="<f4").copy()[: SYNC_RATE * SYNC_SECONDS]
     if not len(samples):
         return None
     rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
@@ -184,7 +205,8 @@ def remux_sound(
     duration = info.video_duration_s if info.video_duration_s is not None else info.duration_s
     if duration is None or duration <= 0:
         raise InputError(str(screen_path), "cannot determine screen recording duration")
-    filters: list[str] = []
+    # Put webcam audio on container time zero before applying the measured offset.
+    filters: list[str] = ["aresample=async=1:first_pts=0"]
     if offset_s > 0:
         filters.append(f"atrim=start={offset_s:.6f}")
         filters.append("asetpts=PTS-STARTPTS")
