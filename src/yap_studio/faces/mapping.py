@@ -7,9 +7,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from yap_studio.faces.clearance import DEFAULT_HAIR
 from yap_studio.faces.detect import find_gaps
 from yap_studio.faces.model import Box, FaceBox, FacesData, VideoIdentity
-from yap_studio.stages.green_screen import layout_windows
+from yap_studio.stages.green_screen import WebcamBox, layout_windows
 from yap_studio.zoom_curve import ZoomCurve
 
 if TYPE_CHECKING:
@@ -164,13 +165,26 @@ def map_cut_faces(
                 source = "zoom_estimate" if pad else "zoom"
             layout = next((window for window in layouts if window[0] <= frame < window[1]), None)
             if layout is not None:
-                start, _, (bx, by, width, _), wipe = layout
-                scale = width / 1080
-                moved = tuple(FaceBox(Box(bx + scale * face.box.x, by + scale * face.box.y,
-                                         scale * face.box.w, scale * face.box.h),
-                                      face.confidence, face.source) for face in faces)
-                faces = () if frame < start + wipe else moved
-                source = "background_wipe" if frame < start + wipe else "background_layout"
+                start, _, box, wipe = layout
+                if isinstance(box, WebcamBox):
+                    if box == WebcamBox(0, 0, video.width, video.height):
+                        faces, source = (), "webcam_full"
+                    else:
+                        # Invert head_box so clearance hair expansion recovers the exact webcam box.
+                        w = box.width / (1 + 2 * DEFAULT_HAIR.sides)
+                        x = box.x + DEFAULT_HAIR.sides * w
+                        h = box.height / (1 + DEFAULT_HAIR.above)
+                        y = box.y + DEFAULT_HAIR.above * h
+                        faces = (FaceBox(Box(x, y, w, h), 1.0, "detected"),)
+                        source = "webcam_box"
+                else:
+                    bx, by, width, _ = box
+                    scale = width / 1080
+                    moved = tuple(FaceBox(Box(bx + scale * face.box.x, by + scale * face.box.y,
+                                             scale * face.box.w, scale * face.box.h),
+                                          face.confidence, face.source) for face in faces)
+                    faces = () if frame < start + wipe else moved
+                    source = "background_wipe" if frame < start + wipe else "background_layout"
         frames.append(faces)
         if sources and sources[-1]["source"] == source:
             sources[-1]["end_frame"] = frame + 1

@@ -580,3 +580,25 @@ def test_audio_policy_rejects_invalid_shapes(policy: dict) -> None:
         parse_document("project", data)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(data, _schema("project"))
+
+
+def test_take_webcam_fields_optional_and_round_trip() -> None:
+    data = _example("project")
+    plain = parse_document("project", data)
+    assert plain.takes[0].webcam is None and plain.takes[0].webcam_offset_s is None
+    assert "webcam" not in plain.to_dict()["takes"][0]
+    assert "webcam_offset_s" not in plain.to_dict()["takes"][0]
+    data["takes"][0]["webcam"] = "takes/cam.mov"
+    data["takes"][0]["webcam_offset_s"] = -0.4
+    paired = parse_document("project", data)
+    assert paired.takes[0].webcam == "takes/cam.mov"
+    assert paired.takes[0].webcam_offset_s == -0.4
+    jsonschema.validate(paired.to_dict(), _schema("project"))
+    assert parse_document("project", paired.to_dict()) == paired
+    for bad in ({"webcam": ""}, {"webcam": "cam\x00.mov"}, {"webcam_offset_s": True}):
+        broken = copy.deepcopy(data)
+        broken["takes"][0].update(bad)
+        with pytest.raises(ProjectFileError):
+            parse_document("project", broken)
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(broken, _schema("project"))

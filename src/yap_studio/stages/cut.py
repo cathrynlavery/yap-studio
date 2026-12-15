@@ -569,10 +569,15 @@ def _resolve(context: ProjectContext) -> CutPlan:
             manifest = {}
         if any(item.get("id") == take_id and item.get("vfr") for item in manifest.get("takes", [])):
             warnings.append(f"Take {take_id} has variable frame timing and conforms to 30 fps.")
-        if (info.width and info.height
-                and max(frame.width / info.width, frame.height / info.height) > 1):
-            warnings.append(f"Take {take_id} is upscaled for the "
-                            f"{frame.width}x{frame.height} cover crop.")
+        take = next(item for item in context.project.takes if item.id == take_id)
+        if info.width and info.height:
+            if take.webcam:
+                if min(frame.width / info.width, frame.height / info.height) > 1:
+                    warnings.append(f"Take {take_id} is upscaled for the "
+                                    f"{frame.width}x{frame.height} fit.")
+            elif max(frame.width / info.width, frame.height / info.height) > 1:
+                warnings.append(f"Take {take_id} is upscaled for the "
+                                f"{frame.width}x{frame.height} cover crop.")
     pieces: list[Piece] = []
     segment_word_ids: dict[str, tuple[str, ...]] = {}
     segment_rows: list[dict[str, Any]] = []
@@ -865,10 +870,16 @@ def _picture(piece: Piece, plan: CutPlan, target: Path, hdr: HdrConversion | Non
     info = plan.media[piece.take]
     take = next(take for take in plan.context.project.takes if take.id == piece.take)
     frame = canvas(plan.context.project.shape)
-    scale = (f"scale={frame.width}:{frame.height}:force_original_aspect_ratio=increase:"
+    # Fit webcam screen takes inside the delivery frame so the full screen stays visible.
+    contain = bool(take.webcam)
+    scale = (f"scale={frame.width}:{frame.height}:"
+             f"force_original_aspect_ratio={'decrease' if contain else 'increase'}:"
              "force_divisible_by=2:out_range=tv")
     if hdr is None and info.color_space in {"bt470bg", "smpte170m"}:
         scale += ":in_color_matrix=bt601:out_color_matrix=bt709"
+    fit = (f"pad={frame.width}:{frame.height}:(ow-iw)/2:(oh-ih)/2:color=black"
+           if contain else
+           f"crop={frame.width}:{frame.height}:x=(iw-ow)*{take.crop_x:.9f}:y=(ih-oh)/2")
     # Other containers may correct discontinuities; stream start can precede decoded picture.
     can_seek = ("mov" in (info.format_name or "").split(",")
                 and info.video_start_s is not None
@@ -884,7 +895,7 @@ def _picture(piece: Piece, plan: CutPlan, target: Path, hdr: HdrConversion | Non
             f"trim=start_frame={first}:end_frame={last}",
             "setpts=PTS-STARTPTS",
             scale,
-            f"crop={frame.width}:{frame.height}:x=(iw-ow)*{take.crop_x:.9f}:y=(ih-oh)/2",
+            fit,
             "setsar=1",
             "format=yuv420p",
         ]

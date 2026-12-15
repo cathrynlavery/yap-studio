@@ -48,6 +48,7 @@ _ELEMENT_KINDS = {
     "music_level": "music level",
     "caption_gap": "caption gap",
     "moment": "moment",
+    "webcam": "webcam",
 }
 _TIMING_KEYS = frozenset({"start", "end", "hold_s"})
 _STYLE_SECTIONS = {

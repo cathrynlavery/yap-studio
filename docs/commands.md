@@ -7,7 +7,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 
 | Command | What it does |
 | --- | --- |
-| `init` | Initialize a project from raw takes (`--take`) or a voice memo (`--voiceover`). |
+| `init` | Initialize a project from raw takes (`--take`), a paired webcam (`--webcam`, `--webcam-offset`), or a voice memo (`--voiceover`). |
 | `ingest` | Analyze takes and produce source words. |
 | `words` | Print compact transcripts with word ids. |
 | `words fix DIR --word ID --to TEXT [--json]` | Correct one source word in this video's captions and spoken titles. |
@@ -26,6 +26,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `voice` | Propose and review a fix for a misspoken word in your own voice. |
 | `assemble` | Render and verify the final video. |
 | `grade show`, `grade set`, `grade sample` | Inspect, sample or override the picture grade. |
+| `webcam corners DIR [--json]` | Score each screen corner for corner webcam windows and suggest the quietest corner. |
 | `video-type show [DIR] [--json]` | Show the saved default, this video's choices and the questions. |
 | `video-type set [DIR] [--type TYPE] [--broll SOURCE ...] [--default] [--json]` | Record a video's type and B-roll sources, or save the default without DIR. |
 | `brief show [DIR] [--json]` | Show the video's brief, what it still needs and the next step. |

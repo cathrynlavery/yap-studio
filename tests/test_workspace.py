@@ -724,7 +724,7 @@ def test_new_project_vertical_init_unchanged(tmp_path, monkeypatch, capsys, shap
 
 @pytest.mark.parametrize("mode", [["--name", "DIR", "TOPIC"], ["--add", "DIR"]])
 @pytest.mark.parametrize("flags", [["--type", "talking_head"], ["--broll", "none"],
-                                   ["--shape", "horizontal"]])
+                                   ["--shape", "horizontal"], ["--webcam", "cam.mov"]])
 def test_new_project_refuses_video_flags_with_name_or_add(mode, flags, capsys):
     module = _module(ROOT / "workspace/new_project.py", "workspace_video_flags")
     assert module.main([*mode, *flags]) == 1

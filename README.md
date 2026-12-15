@@ -251,7 +251,8 @@ The home page asks for a talking head or a voiceover. For the other two, tell yo
   (macOS). You can sit full size, along the bottom or in a corner. See
   [the workspace guide](https://github.com/cathrynlavery/yap-studio/blob/main/workspace/AGENTS.md#what-are-you-making).
 - Screen recording, with your screen as the picture and your voice recorded with it or in a
-  separate memo. You in a corner over the screen is not in this version yet.
+  separate memo. To put you in a corner over the screen, add your webcam recording with
+  `--webcam FILE`; see [the editing guide](https://github.com/cathrynlavery/yap-studio/blob/main/docs/editing.md#webcam-in-a-corner).
 
 ## For developers
 

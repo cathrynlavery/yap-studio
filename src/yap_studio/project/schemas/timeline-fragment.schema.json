@@ -3111,6 +3111,163 @@
               "lane"
             ],
             "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "oneOf": [
+              {
+                "required": [
+                  "end"
+                ]
+              },
+              {
+                "required": [
+                  "hold_s"
+                ]
+              }
+            ],
+            "properties": {
+              "corner": {
+                "default": "bottom_right",
+                "enum": [
+                  "bottom_right",
+                  "bottom_left",
+                  "top_right",
+                  "top_left"
+                ]
+              },
+              "end": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "edge": {
+                        "enum": [
+                          "start",
+                          "end"
+                        ]
+                      },
+                      "offset_s": {
+                        "type": "number"
+                      },
+                      "segment": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "snap": {
+                        "enum": [
+                          "nearest"
+                        ]
+                      },
+                      "text": {
+                        "type": "string"
+                      },
+                      "word": {
+                        "pattern": "^t[1-9][0-9]*:(0|[1-9][0-9]*)$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "word"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "time": {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "time"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "hold_s": {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              "id": {
+                "minLength": 1,
+                "type": "string"
+              },
+              "kind": {
+                "const": "webcam"
+              },
+              "lane": {
+                "const": "agent"
+              },
+              "layout": {
+                "default": "corner",
+                "enum": [
+                  "corner",
+                  "full",
+                  "off"
+                ]
+              },
+              "start": {
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "edge": {
+                        "enum": [
+                          "start",
+                          "end"
+                        ]
+                      },
+                      "offset_s": {
+                        "type": "number"
+                      },
+                      "segment": {
+                        "minLength": 1,
+                        "type": "string"
+                      },
+                      "snap": {
+                        "enum": [
+                          "nearest"
+                        ]
+                      },
+                      "text": {
+                        "type": "string"
+                      },
+                      "word": {
+                        "pattern": "^t[1-9][0-9]*:(0|[1-9][0-9]*)$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "word"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "time": {
+                        "minimum": 0,
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "time"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "kind",
+              "start",
+              "lane"
+            ],
+            "type": "object"
           }
         ]
       },

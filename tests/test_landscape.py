@@ -134,6 +134,11 @@ def test_horizontal_accepts_grades(tmp_path: Path, style_grade: dict,
     require_supported(context)
 
 
+def test_horizontal_accepts_screen_recording(tmp_path: Path) -> None:
+    context = _context(tmp_path, video_type="screen_recording")
+    require_supported(context)
+
+
 @pytest.mark.parametrize("shape,region", [("horizontal", [0, 0, 1920, 1080]),
                                         ("vertical", [0, 0, 1080, 1920]),
                                         (None, [0, 0, 1080, 1920])])

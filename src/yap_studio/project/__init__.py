@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -14,7 +15,7 @@ from pathlib import Path
 from yap_studio import ffmpeg, paths
 from yap_studio import video_type as video_choices
 from yap_studio.canvas import unsupported
-from yap_studio.errors import InputError, YapError
+from yap_studio.errors import InputError, ValidationError, YapError
 from yap_studio.project.lock import ConflictError, project_lock, write_json_cas
 from yap_studio.project.model import Project, Take, load_project, parse_document
 from yap_studio.style import resolve
@@ -38,17 +39,52 @@ def _slug(value: str, *, limit: int = 80) -> str:
     return re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-_")[:limit] or "project"
 
 
+def _stored_path(validated: Path, directory: Path) -> str:
+    try:
+        return validated.relative_to(directory.resolve()).as_posix()
+    except ValueError:
+        return str(validated)
+
+
 def init_project(
     project_dir: Path, *, takes: Sequence[Path], style: str | None = None, name: str | None = None,
     answers: Path | None = None, voiceovers: Sequence[Path] = (),
     video_type: str | None = None, broll_sources: Sequence[str] | None = None,
     shape: str = "vertical",
+    webcam: Path | None = None, webcam_offset_s: float | None = None,
 ) -> Project:
     """Probe read-only takes and atomically initialize an isolated project style."""
+    if webcam_offset_s is not None and webcam is None:
+        error = ValidationError("webcam_offset_s", "requires --webcam")
+        error.suggested_action = "Pass --webcam FILE with --webcam-offset, or omit --webcam-offset."
+        raise error
+    if webcam_offset_s is not None and (
+        isinstance(webcam_offset_s, bool) or not isinstance(webcam_offset_s, (int, float))
+        or not math.isfinite(webcam_offset_s)
+    ):
+        raise ValidationError("webcam_offset_s", "must be a finite number of seconds")
     if shape == "horizontal" and voiceovers:
         unsupported("voiceover takes", "Use horizontal video takes with --take")
     if takes and voiceovers:
         raise InputError(str(project_dir), "cannot mix --take and --voiceover in one project")
+    if webcam is not None:
+        if voiceovers or len(takes) != 1:
+            error = InputError(
+                str(project_dir), "a webcam recording requires exactly one video take"
+            )
+            error.suggested_action = (
+                "Pass one --take FILE with --webcam FILE (and no --voiceover)."
+            )
+            raise error
+        if video_type is None:
+            video_type = "screen_recording"
+        elif video_type != "screen_recording":
+            error = ValidationError(
+                "video_type",
+                f"a webcam recording requires screen_recording, not {video_type}",
+            )
+            error.suggested_action = "Use --video-type screen_recording"
+            raise error
     directory = Path(project_dir).absolute()
     target = directory / "project.json"
     existing = (load_project(target) if target.is_file() and not target.is_symlink()
@@ -71,22 +107,48 @@ def init_project(
         default=(video_choices.load_default()
                  if video_type is None or broll_sources is None else None))
         if existing is None else (None, None))
-    if shape == "horizontal" and kind not in (None, "talking_head"):
-        unsupported(f"video type {kind}", "Use --video-type talking_head")
+    if shape == "horizontal" and kind not in (None, "talking_head", "screen_recording"):
+        unsupported(f"video type {kind}", "Use --video-type talking_head or screen_recording")
     with paths.operation():
         sources = list(existing.takes) if existing else []
-        for index, source in enumerate(takes, 1):
+        remux: tuple[Path, Path, float, Path] | None = None
+        if webcam is not None:
+            validated_webcam = paths.validate_input(webcam)
+            webcam_media = ffmpeg.probe(validated_webcam)
+            if not webcam_media.has_video:
+                error = InputError(str(webcam), "a webcam recording must contain video")
+                error.suggested_action = "Pass a video recording with --webcam FILE."
+                raise error
+            source = takes[0]
             validated = paths.validate_input(source)
             media = ffmpeg.probe(validated)
             if shape == "horizontal" and media.orientation != "horizontal":
                 unsupported(f"non-horizontal take {source.name}", "Use horizontal source takes")
-            if not media.has_video or not media.has_audio:
+            if not media.has_video:
                 raise InputError(str(source), "a take must have both picture and audio")
-            try:
-                stored = validated.relative_to(directory.resolve()).as_posix()
-            except ValueError:
-                stored = str(validated)
-            sources.append(Take(f"t{index}", stored))
+            from yap_studio import webcam as webcam_sync
+
+            paired = webcam_sync.pair(validated, validated_webcam, webcam_offset_s)
+            offset_s = round(paired["offset_s"], 3) or 0.0
+            stored_webcam = _stored_path(validated_webcam, directory)
+            if paired["sound"] == "webcam":
+                relative = ".yap/webcam/t1.mov"
+                stored = relative
+                remux = (validated, validated_webcam, offset_s, directory / relative)
+            else:
+                if not media.has_audio:
+                    raise InputError(str(source), "a take must have both picture and audio")
+                stored = _stored_path(validated, directory)
+            sources.append(Take("t1", stored, webcam=stored_webcam, webcam_offset_s=offset_s))
+        else:
+            for index, source in enumerate(takes, 1):
+                validated = paths.validate_input(source)
+                media = ffmpeg.probe(validated)
+                if shape == "horizontal" and media.orientation != "horizontal":
+                    unsupported(f"non-horizontal take {source.name}", "Use horizontal source takes")
+                if not media.has_video or not media.has_audio:
+                    raise InputError(str(source), "a take must have both picture and audio")
+                sources.append(Take(f"t{index}", _stored_path(validated, directory)))
         pending: list[tuple[Path, Path, float]] = []
         for source in voiceovers:
             validated = paths.validate_input(source)
@@ -156,6 +218,10 @@ def init_project(
                     temporary.write_bytes(original)
             for source, standin, duration in pending:
                 _standin(source, standin, duration)
+            if remux is not None:
+                from yap_studio import webcam as webcam_sync
+
+                webcam_sync.remux_sound(*remux)
             write_json_cas(target, project.to_dict(), base_sha256=None)
         return project
 

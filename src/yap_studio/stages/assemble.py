@@ -74,8 +74,8 @@ from yap_studio.render.moment_clones import CLONE_RENDER_VERSION
 from yap_studio.render.moments import MOMENT_RENDER_VERSION
 from yap_studio.report import refresh_brief
 from yap_studio.sfx import bleep
+from yap_studio.stages import green_screen, tall_box
 from yap_studio.stages import stills as stills_stage
-from yap_studio.stages import tall_box
 from yap_studio.stages.assemble_audio import (
     decode,
     delivery_asserts,
@@ -515,6 +515,7 @@ class AssemblySnapshot:
     brief_files: dict[str, bytes] = field(default_factory=dict)
     # Sha256 of the kept cut words when a render input pins them, else None.
     words_input: str | None = None
+    webcams: dict[str, str] = field(default_factory=dict)
 
 
 def _visual_media_key(item: ResolvedElement) -> str:
@@ -909,6 +910,21 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
     # Crop settings are read by native-source zooms without coupling audio policy to the cut.
     inputs["project:crops"] = projection_sha256({take.id: take.crop_x
                                                  for take in context.project.takes})
+    webcams: dict[str, str] = {}
+    if any(take.webcam for take in context.project.takes):
+        webcam_inputs: dict[str, list[Any]] = {}
+        for take in context.project.takes:
+            if not take.webcam:
+                continue
+            raw_webcam = Path(take.webcam)
+            webcam_path = paths.validate_input(
+                raw_webcam if raw_webcam.is_absolute()
+                else context.project_dir / raw_webcam
+            )
+            key = retain(f"webcam/{take.id}{webcam_path.suffix}", webcam_path)
+            webcams[take.id] = key
+            webcam_inputs[take.id] = [inputs[f"media:{key}"], take.webcam_offset_s]
+        inputs["project:webcam"] = projection_sha256(webcam_inputs)
     captions = caption_snapshot(projection_context)
     caption_slots = () if picture else tuple({"backing": slot.get("backing"), "auto": automatic}
                           for slot, automatic in zip(
@@ -964,7 +980,8 @@ def assembly_snapshot(context: ProjectContext, *, allow_violations: bool = False
                                 "highlight_style",
                             )},
                             brief_files=brief_files,
-                            words_input=words_input)
+                            words_input=words_input,
+                            webcams=webcams)
 
 
 def _audio_clips(snapshot: AssemblySnapshot) -> list[dict[str, Any]]:
@@ -991,6 +1008,13 @@ def _retained(snapshot: AssemblySnapshot, root: Path) -> ResolvedTimeline:
         shutil.copyfile(source, target)
         if receipt.sha256_file(target) != snapshot.inputs[f"media:{relative}"]:
             raise AssemblyError(f"{relative} changed while the assembly snapshot was copied.")
+    webcams = getattr(snapshot, "webcams", None) or {}
+    if webcams:
+        project_data = json.loads(snapshot.small_files["project.json"])
+        for take in project_data.get("takes", []):
+            if take.get("id") in webcams:
+                take["webcam"] = webcams[take["id"]]
+        (root / "project.json").write_text(json.dumps(project_data), encoding="utf-8")
     spans = copy.deepcopy(snapshot.spans)
     spans["sources"] = {
         name: {"path": str(root / relative), "audio_stream": snapshot.audio_streams[name]}
@@ -1075,6 +1099,18 @@ def verification_edl(snapshot: AssemblySnapshot, *, base: Path,
                                         if (item.payload.get("placement") == "tall_behind"
                                             and tall_box.chosen_framing(item.payload) == "shrink")
                                         else list(item.payload["box_px"]))})
+    for start, end, layout, corner in green_screen.webcam_windows(snapshot.timeline):
+        if layout == "corner":
+            region = list(green_screen.webcam_box(corner, (frame.width, frame.height)))
+        elif layout == "full":
+            region = [0, 0, frame.width, frame.height]
+        else:
+            continue
+        overlays.append({
+            "start_in_output": start / 30,
+            "duration": (end - start) / 30,
+            "region": region,
+        })
     # Relative source paths make the published EDL portable with the project folder.
     sources = {name: os.path.relpath(source, base) for name, source in sources.items()}
     sources.update(references or {})
