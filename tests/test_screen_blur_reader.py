@@ -106,12 +106,36 @@ def test_find_secrets_hits_each_kind() -> None:
             assert kind in {name for name, _ in patterns.SCREEN_PATTERNS}
 
 
+def test_find_secrets_flags_url_query_and_fragment_tokens() -> None:
+    code_token = "FAKE" + "a1b2c3d4e" * 4
+    access_token = "FAKE" + "9z8y7x6w5" * 4
+    assert len(code_token) == 40
+    assert len(access_token) == 40
+
+    login_prefix = "https://app.example.com/login?code="
+    login_url = login_prefix + code_token
+    login_found = patterns.find_secrets(login_url)
+    assert login_found == [("long_token", len(login_prefix), len(login_url))]
+    assert login_url[login_found[0][1] : login_found[0][2]] == code_token
+
+    callback_prefix = "https://app.example.com/callback#access_token="
+    callback_url = callback_prefix + access_token + "&expires_in=3600"
+    callback_found = patterns.find_secrets(callback_url)
+    callback_long = [
+        (start, end) for kind, start, end in callback_found if kind == "long_token"
+    ]
+    assert callback_long == [(len(callback_prefix), len(callback_prefix) + len(access_token))]
+    assert callback_url[callback_long[0][0] : callback_long[0][1]] == access_token
+
+
 @pytest.mark.parametrize(
     "sample",
     [
         "Welcome to the quarterly planning review.",
         "alice.smith@example.invalid",
         "very_long_email_local_part_for_testing_12345@example.invalid",
+        "https://example.com/docs/getting-started",
+        "https://example.com/search?page=2&q=video",
         "https://docs.example.invalid/guides/getting-started/overview",
         "https://example.invalid:8080/users/alice@example.invalid",
         "https://example.com/some/long/path/to/a/page.html",

@@ -72,7 +72,7 @@ def _shannon_entropy(value: str) -> float:
     return -sum((count / length) * math.log2(count / length) for count in counts.values())
 
 
-def _surrounding_token(text: str, start: int, end: int) -> str:
+def _surrounding_token_span(text: str, start: int, end: int) -> tuple[int, int]:
     left = start
     while left > 0 and not text[left - 1].isspace() and text[left - 1] not in _TOKEN_DELIMS:
         left -= 1
@@ -80,7 +80,7 @@ def _surrounding_token(text: str, start: int, end: int) -> str:
     limit = len(text)
     while right < limit and not text[right].isspace() and text[right] not in _TOKEN_DELIMS:
         right += 1
-    return text[left:right]
+    return left, right
 
 
 def _is_path_like(value: str) -> bool:
@@ -134,8 +134,11 @@ def find_secrets(text: str) -> list[tuple[str, int, int]]:
                     continue
                 if start > 0 and text[start - 1] == "~":
                     continue
-                if "://" in _surrounding_token(text, start, end):
-                    continue
+                token_start, token_end = _surrounding_token_span(text, start, end)
+                if "://" in text[token_start:token_end]:
+                    prefix = text[token_start:start]
+                    if not (prefix.endswith("=") and ("?" in prefix or "#" in prefix)):
+                        continue
                 if ("/" in value or "+" in value) and not _is_high_entropy_base64(value):
                     continue
             matches.append((kind, start, end))
