@@ -287,22 +287,6 @@ def _probe_media(path: Path, *, source_name: str | None = None) -> tuple[bool, f
     return reader._is_still(info, path), reader._duration(info)
 
 
-def _catalog_media_types() -> dict[str, str]:
-    from yap_studio.media import catalog
-
-    try:
-        document = catalog.load_catalog()
-    except (YapError, OSError, ValueError):
-        return {}
-    return {
-        item["sha256"]: item["media_type"]
-        for item in document.get("items", [])
-        if isinstance(item, dict)
-        and isinstance(item.get("sha256"), str)
-        and isinstance(item.get("media_type"), str)
-    }
-
-
 def _merge_ranges(ranges: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
     merged: list[tuple[float, float]] = []
     for raw_start, raw_end in sorted((float(a), float(b)) for a, b in ranges):
@@ -316,52 +300,6 @@ def _merge_ranges(ranges: Sequence[tuple[float, float]]) -> list[tuple[float, fl
         else:
             merged.append((start_s, raw_end))
     return [(round(a, 6), round(b, 6)) for a, b in merged]
-
-
-def is_screen_media(
-    root: Path | str,
-    media: Mapping[str, Any] | Path | str,
-    *,
-    _catalog_types: Mapping[str, str] | None = None,
-    _is_still: bool | None = None,
-) -> bool:
-    """Return True unless the media catalog marks a video file as a camera clip."""
-    project_root = Path(root)
-    if isinstance(media, Mapping):
-        source_path = project_root / media["path"]
-        raw_source_name = media.get("source_name")
-        source_name = (
-            str(raw_source_name)
-            if isinstance(raw_source_name, str) and raw_source_name
-            else None
-        )
-        hinted_sha = media.get("sha256")
-    else:
-        source_path = project_root / media
-        source_name = None
-        hinted_sha = None
-
-    if _is_still is None:
-        is_still, _ = _probe_media(source_path, source_name=source_name)
-    else:
-        is_still = _is_still
-    if is_still:
-        return True
-
-    catalog_types = _catalog_media_types() if _catalog_types is None else _catalog_types
-    if catalog_types:
-        digest: str | None = None
-        if source_path.is_file():
-            try:
-                digest = _sha256_file(source_path)
-            except OSError:
-                digest = None
-        if digest is None and isinstance(hinted_sha, str):
-            digest = hinted_sha
-        if digest is not None and digest in catalog_types:
-            return catalog_types[digest] != "clip"
-
-    return True
 
 
 def screen_ranges(
@@ -383,28 +321,11 @@ def screen_ranges(
             return []
         return [(0.0, round(total_frames / FPS, 6))]
 
-    catalog_types: dict[str, str] | None = None
-    raw: list[tuple[float, float]] = []
-    for element in timeline.elements:
-        if element.kind not in _PICTURE_KINDS:
-            continue
-        media = element.payload["media"]
-        source_path = project_root / media["path"]
-        raw_source_name = media.get("source_name")
-        source_name = (
-            str(raw_source_name)
-            if isinstance(raw_source_name, str) and raw_source_name
-            else None
-        )
-        is_still, _ = _probe_media(source_path, source_name=source_name)
-        if not is_still:
-            if catalog_types is None:
-                catalog_types = _catalog_media_types()
-            if not is_screen_media(
-                project_root, media, _catalog_types=catalog_types, _is_still=False
-            ):
-                continue
-        raw.append((element.start_frame / FPS, element.end_frame / FPS))
+    raw = [
+        (element.start_frame / FPS, element.end_frame / FPS)
+        for element in timeline.elements
+        if element.kind in _PICTURE_KINDS
+    ]
     return _merge_ranges(raw)
 
 
@@ -667,7 +588,6 @@ def _scan_sources(
                 )
             )
 
-    catalog_types: dict[str, str] | None = None
     for element in timeline.elements:
         if element.kind not in _PICTURE_KINDS:
             continue
@@ -684,10 +604,6 @@ def _scan_sources(
             start_s = 0.0
             end_s: float | None = None
         else:
-            if catalog_types is None:
-                catalog_types = _catalog_media_types()
-            if not is_screen_media(root, media, _catalog_types=catalog_types, _is_still=False):
-                continue
             in_s = float(media.get("in_s", 0.0))
             speed = float(media.get("speed", 1.0))
             start_s = in_s

@@ -40,7 +40,7 @@ from yap_studio import receipt
 from yap_studio.errors import ProcessingError, YapError
 from yap_studio.faces import project as face_project
 from yap_studio.faces.model import Box
-from yap_studio.project.receipts import projection_sha256
+from yap_studio.project.receipts import projection_sha256, read_receipt
 from yap_studio.project.status import ProjectContext
 from yap_studio.screen_blur import patterns, reader, regions
 from yap_studio.screen_blur.reader import ImageText, TextLine
@@ -484,7 +484,7 @@ def test_assembly_snapshot_screen_blur_inputs_and_plan_retention(
     # Talking head with a B-roll insert (and no plan) also adds picture:screen_blur.
     data["video_type"] = "talking_head"
     write_json(root / "project.json", data)
-    image = overlay_image(root / "broll-shot.png")
+    image = overlay_image(root / "broll-shot.png", "color=c=blue:s=540x960")
     fragment = root / "insert-fragment.json"
     write_json(fragment, {"schema": "yap-studio/timeline@1", "elements": [{
         "id": "broll-one",
@@ -504,6 +504,12 @@ def test_assembly_snapshot_screen_blur_inputs_and_plan_retention(
         "plan": None,
         "measured": False,
     })
+
+    assembled = assemble.assemble(root)
+    assert assembled["status"] == "verified"
+    final_receipt = read_receipt(root / "final")
+    assert final_receipt is not None
+    assert final_receipt["screen_ranges"] == [[0.5, 2.0]]
 
 
 def test_right_edge_blur_box_leaves_no_bright_streak_at_frame_edge(
@@ -715,3 +721,124 @@ def test_uncataloged_camera_named_insert_is_detected_and_blurred_in_render_pictu
     assert_colour(synth.picture_pixels(out, 30)[520:680, 260:820], (0, 0, 255))
     # Frame 5 (0.17 s, outside the secret window): yellow box stays visible.
     assert_colour(synth.picture_pixels(out, 5)[520:680, 260:820], (255, 255, 0))
+
+
+def test_catalog_clip_demo_mp4_is_detected_blurred_and_range_verified(
+    tmp_path: Path, pictures: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_screen_blur_regions import _write_catalog
+
+    from yap_studio.verify import verify
+
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    config_dir = tmp_path / "config"
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(config_dir))
+    monkeypatch.setattr(stage, "CRF", 0)
+    monkeypatch.setattr(stage, "PRESET", "ultrafast")
+
+    root = project(tmp_path / "project", pictures, frames=60, hold_frames=0)
+    data = json.loads((root / "project.json").read_bytes())
+    data["video_type"] = "talking_head"
+    write_json(root / "project.json", data)
+    layers(root, pictures, monkeypatch, titles=[])
+    monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
+
+    # Insert named demo.mp4 catalogued as media_type="clip" must still be scanned and blurred.
+    clip = synth.picture_source(
+        root / "demo.mp4",
+        "color=c=blue:s=540x960:r=30,drawbox=x=120:y=250:w=300:h=100:c=yellow:t=fill",
+        60,
+    )
+    clip_sha = receipt.sha256_file(clip)
+    _write_catalog(config_dir, [(clip_sha, "clip", clip.stat().st_size)])
+
+    lane(
+        root,
+        [
+            {
+                "id": "broll-demo",
+                "kind": "insert",
+                "start": {"time": 0.5},
+                "end": {"time": 1.5},
+                "media": {"path": clip.name, "sha256": clip_sha},
+            }
+        ],
+        name="broll",
+    )
+
+    secret = _fake_secret("d")
+    line = TextLine(f"API_KEY={secret}", 0.99, (110 / 540, 240 / 960, 320 / 540, 120 / 960))
+    empty = ImageText(540, 960, ())
+    seen: list[str] = []
+
+    def fake_read_render(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del start_s, end_s, every
+        name = Path(path).name
+        seen.append(name)
+        if name == "demo.mp4":
+            return [
+                (0.0, empty),
+                (0.3, ImageText(540, 960, (line,))),
+                (0.7, empty),
+            ]
+        pytest.fail(f"unexpected source read for talking_head project: {name}")
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "read_video", fake_read_render)
+
+    out, result = render(root)
+
+    assert seen == ["demo.mp4"]
+    sb = result.to_dict()["screen_blur"]
+    assert sb["measured"] is True
+    assert len(sb["regions"]) == 1
+    assert sb["regions"][0]["source"] == "broll-demo"
+    # Output frame 30 (1.0 s -> source 0.5 s, inside [0.3, 0.7)): yellow box is blurred to blue.
+    assert_colour(synth.picture_pixels(out, 30)[520:680, 260:820], (0, 0, 255))
+    # Output frame 18 (0.6 s -> source 0.1 s, before 0.3 s): yellow box stays visible.
+    assert_colour(synth.picture_pixels(out, 18)[520:680, 260:820], (255, 255, 0))
+
+    # screen_ranges includes demo.mp4's output range [0.5, 1.5], and verify reads that range.
+    timeline = ProjectContext(root).resolved_timeline()
+    ranges = regions.screen_ranges(root, timeline)
+    assert ranges == [(0.5, 1.5)]
+
+    final_video = root / "final" / f"{data['name']}.mp4"
+    final_video.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(out, final_video)
+    write_json(
+        root / "final/receipt.json",
+        {
+            "schema": "yap-studio/stage-receipt@1",
+            "stage": "final",
+            "status": "verified",
+            "outputs": [
+                {
+                    "path": final_video.relative_to(root).as_posix(),
+                    "sha256": receipt.sha256_file(final_video),
+                    "bytes": final_video.stat().st_size,
+                }
+            ],
+            "screen_ranges": [[a, b] for a, b in ranges],
+        },
+    )
+
+    verify_calls: list[tuple[Path, float, float | None]] = []
+
+    def fake_read_verify(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        verify_calls.append((Path(path), start_s, end_s))
+        return [(0.5, ImageText(1080, 1920, ()))]
+
+    monkeypatch.setattr(reader, "read_video", fake_read_verify)
+    report = verify(str(final_video), asr="none", loudness="note")
+    assert verify_calls == [(final_video.resolve(), 0.5, 1.5)]
+    assert report["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "pass",
+        "reason": None,
+    }

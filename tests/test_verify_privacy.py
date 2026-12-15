@@ -12,7 +12,8 @@ from types import SimpleNamespace
 import pytest
 import synth
 
-from yap_studio import ffmpeg, tools
+from yap_studio import ffmpeg, receipt, tools
+from yap_studio import verify as verify_module
 from yap_studio.checks.model import CHECK_IDS
 from yap_studio.errors import ProcessingError, ValidationError, YapError
 from yap_studio.project.model import Project, Take
@@ -368,19 +369,28 @@ def test_cut_stage_does_not_block_on_unblurred_secret(
     secret = _fake_key("6")
     line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
     empty = ImageText(1280, 720, ())
-    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
-    monkeypatch.setattr(
-        reader,
-        "read_video",
-        lambda *_a, **_kw: [
+    calls: list[tuple[Path, float, float | None]] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5,
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        calls.append((Path(path), start_s, end_s))
+        return [
             (0.0, empty),
             (0.5, ImageText(1280, 720, (line,))),
             (1.0, empty),
-        ],
-    )
+        ]
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
 
     result = cut_stage.cut(root)
     assert result["status"] == "verified"
+    assert len(calls) == 1
+    assert calls[0][0] == (root / "cut/cut.mp4").resolve()
+    assert calls[0][1] == 0.0
+    assert calls[0][2] is not None and calls[0][2] > 0.0
     verify_report = json.loads((root / "cut/verify.json").read_text(encoding="utf-8"))
     assert verify_report["status"] != "fail"
     assert verify_report["checks"]["privacy.secret"] == {
@@ -393,6 +403,37 @@ def test_cut_stage_does_not_block_on_unblurred_secret(
     ]
     assert len(secret_findings) == 1
     assert secret_findings[0]["severity"] == "warn"
+
+
+def test_cut_stage_advise_does_not_read_on_talking_head(
+    short_render: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_cut import make_project, write_edit
+
+    root = make_project(tmp_path / "cut-th", [short_render])
+    project_data = json.loads((root / "project.json").read_text(encoding="utf-8"))
+    project_data["video_type"] = "talking_head"
+    (root / "project.json").write_text(json.dumps(project_data), encoding="utf-8")
+    write_edit(
+        root,
+        [{"id": "s1", "take": "t1", "from": {"word": "t1:0"}, "to": {"word": "t1:2"}}],
+    )
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: pytest.fail("talking-head cut must not read screen text"),
+    )
+
+    result = cut_stage.cut(root)
+    assert result["status"] == "verified"
+    verify_report = json.loads((root / "cut/verify.json").read_text(encoding="utf-8"))
+    assert verify_report["checks"]["privacy.secret"] == {
+        "ran": False,
+        "status": "skipped",
+        "reason": "no screen shown in this video",
+    }
 
 
 def test_verify_two_secrets_on_same_line_allowing_one_still_fails_on_other(
@@ -646,187 +687,161 @@ def _make_project_final(
     return root, final
 
 
-def test_talking_head_camera_only_skips_and_screen_recording_and_screenshot_read_ranges(
+def _write_final_receipt(
+    root: Path,
+    final: Path,
+    screen_ranges: list[list[float]] | None,
+    *,
+    status: str = "verified",
+    extra_outputs: list[dict[str, object]] | None = None,
+) -> None:
+    payload: dict[str, object] = {
+        "schema": "yap-studio/stage-receipt@1",
+        "stage": "final",
+        "status": status,
+        "outputs": [
+            {
+                "path": final.relative_to(root).as_posix(),
+                "sha256": receipt.sha256_file(final),
+                "bytes": final.stat().st_size,
+            },
+            *(extra_outputs or []),
+        ],
+    }
+    if screen_ranges is not None:
+        payload["screen_ranges"] = screen_ranges
+    (root / "final/receipt.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+def test_verify_uses_hash_matched_final_receipt_ranges_and_reads_whole_file_otherwise(
     short_render: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import hashlib
-
-    from test_screen_blur_regions import _write_catalog
-
-    from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
-
-    config_dir = tmp_path / "config"
-    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(config_dir))
+    assert not hasattr(verify_module, "_project_screen_ranges")
     monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
 
-    # 1. Talking-head project with only known catalog camera-clip inserts never calls read_video.
-    th_root, th_final = _make_project_final(
-        tmp_path, "th-cam", short_render, video_type="talking_head"
+    # 1. Matching final receipt with non-empty ranges reads only those ranges.
+    root, final = _make_project_final(
+        tmp_path, "matched-ranges", short_render, video_type="talking_head"
     )
-    cam_clip = th_root / "broll/camera.mp4"
-    cam_clip.parent.mkdir(parents=True)
-    cam_bytes = b"camera-clip"
-    cam_clip.write_bytes(cam_bytes)
-    _write_catalog(
-        config_dir,
-        [(hashlib.sha256(cam_bytes).hexdigest(), "clip", len(cam_bytes))],
+    _write_final_receipt(root, final, [[0.5, 1.5]])
+    secret = _fake_key("7")
+    calls: list[tuple[Path, float, float | None]] = []
+
+    def fake_read_secret(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5,
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        calls.append((Path(path), start_s, end_s))
+        line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
+        return [(1.0, ImageText(1280, 720, (line,)))]
+
+    monkeypatch.setattr(reader, "read_video", fake_read_secret)
+    matched_report = verify(str(final), asr="none", loudness="note")
+    assert calls == [(final.resolve(), 0.5, 1.5)]
+    assert matched_report["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "fail",
+        "reason": None,
+    }
+    findings = [row for row in matched_report["findings"] if row["check"] == "privacy.secret"]
+    assert len(findings) == 1
+    assert findings[0]["evidence"]["start_s"] == pytest.approx(1.0 - 1 / 30, abs=1e-5)
+    assert findings[0]["evidence"]["end_s"] == pytest.approx(1.5, abs=1e-5)
+
+    # 2. Matching final receipt with [] reports "no screen shown" without calling read_video.
+    empty_root, empty_final = _make_project_final(
+        tmp_path, "matched-empty", short_render, video_type="talking_head"
     )
-    cam_timeline = ResolvedTimeline(
-        elements=(
-            ResolvedElement(
-                id="ins-cam",
-                kind="insert",
-                lane="broll",
-                start_frame=30,
-                end_frame=90,
-                layer="front",
-                payload={"media": {"path": "broll/camera.mp4", "sha256": "a" * 64}},
-            ),
-        ),
-        findings=(),
-        snapped_anchors=(),
-        total_frames=180,
-        end_hold_frames=0,
-    )
-    monkeypatch.setattr(
-        "yap_studio.project.status.ProjectContext.resolved_timeline",
-        lambda self, **kwargs: cam_timeline,
-    )
+    _write_final_receipt(empty_root, empty_final, [])
     monkeypatch.setattr(
         reader,
         "read_video",
-        lambda *_a, **_kw: pytest.fail("read_video must not run for camera-only talking head"),
+        lambda *_a, **_kw: pytest.fail("read_video must not run for hash-matched empty ranges"),
     )
-
-    th_report = verify(str(th_final), asr="none", loudness="note")
-    assert th_report["checks"]["privacy.secret"] == {
+    empty_report = verify(str(empty_final), asr="none", loudness="note")
+    assert empty_report["checks"]["privacy.secret"] == {
         "ran": False,
         "status": "skipped",
         "reason": "no screen shown in this video",
     }
 
-    # 2. screen_recording project reads the whole video.
-    sr_root, sr_final = _make_project_final(
-        tmp_path, "sr-proj", short_render, video_type="screen_recording"
+    # 3. Older saved version whose hash differs from the rebuilt final reads the whole file.
+    version_root, rebuilt_final = _make_project_final(
+        tmp_path, "older-version", short_render, video_type="talking_head"
     )
-    sr_timeline = ResolvedTimeline((), (), (), total_frames=60, end_hold_frames=0)
-    monkeypatch.setattr(
-        "yap_studio.project.status.ProjectContext.resolved_timeline",
-        lambda self, **kwargs: sr_timeline,
+    (version_root / "versions/v1").mkdir(parents=True)
+    old_version = synth.calib_source(
+        version_root / "versions/v1/media.mov", seconds=1, size="160x90"
     )
-    sr_calls: list[tuple[Path, float, float | None]] = []
+    assert receipt.sha256_file(old_version) != receipt.sha256_file(rebuilt_final)
+    # Even if the rebuilt final has screen_ranges=[], the older version's hash does not match.
+    _write_final_receipt(version_root, rebuilt_final, [])
+    older_calls: list[tuple[Path, float, float | None]] = []
 
-    def fake_sr_read(
+    def fake_read_clean(
         path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5,
     ) -> list[tuple[float, ImageText]]:
         del every
-        sr_calls.append((Path(path), start_s, end_s))
+        older_calls.append((Path(path), start_s, end_s))
         return [(0.0, ImageText(1280, 720, ()))]
 
-    monkeypatch.setattr(reader, "read_video", fake_sr_read)
-    sr_report = verify(str(sr_final), asr="none", loudness="note")
-    assert sr_calls == [(sr_final.resolve(), 0.0, 2.0)]
-    assert sr_report["checks"]["privacy.secret"] == {
+    monkeypatch.setattr(reader, "read_video", fake_read_clean)
+    older_report = verify(str(old_version), asr="none", loudness="note")
+    assert older_calls == [(old_version.resolve(), 0.0, None)]
+    assert older_report["checks"]["privacy.secret"] == {
         "ran": True,
         "status": "pass",
         "reason": None,
     }
 
-    # 3. Project with a screenshot insert at 2-4 s reads only that range.
-    shot_root, shot_final = _make_project_final(
-        tmp_path, "shot-proj", short_render, video_type="talking_head"
+    # 4. Receipt without screen_ranges or missing receipt also reads the whole file.
+    no_field_root, no_field_final = _make_project_final(
+        tmp_path, "no-ranges-field", short_render, video_type="talking_head"
     )
-    shot = shot_root / "broll/screen.png"
-    shot.parent.mkdir(parents=True)
-    shot.write_bytes(b"png-bytes")
-    shot_timeline = ResolvedTimeline(
-        elements=(
-            ResolvedElement(
-                id="ins-shot",
-                kind="insert",
-                lane="broll",
-                start_frame=60,
-                end_frame=120,
-                layer="front",
-                payload={"media": {"path": "broll/screen.png", "sha256": "b" * 64}},
-            ),
-        ),
-        findings=(),
-        snapped_anchors=(),
-        total_frames=180,
-        end_hold_frames=0,
-    )
-    monkeypatch.setattr(
-        "yap_studio.project.status.ProjectContext.resolved_timeline",
-        lambda self, **kwargs: shot_timeline,
-    )
-    secret = _fake_key("7")
-    shot_calls: list[tuple[Path, float, float | None]] = []
-
-    def fake_shot_read(
-        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5,
-    ) -> list[tuple[float, ImageText]]:
-        del every
-        shot_calls.append((Path(path), start_s, end_s))
-        line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
-        return [(2.5, ImageText(1280, 720, (line,)))]
-
-    monkeypatch.setattr(reader, "read_video", fake_shot_read)
-    shot_report = verify(str(shot_final), asr="none", loudness="note")
-    assert shot_calls == [(shot_final.resolve(), 2.0, 4.0)]
-    assert shot_report["checks"]["privacy.secret"] == {
+    _write_final_receipt(no_field_root, no_field_final, None)
+    older_calls.clear()
+    no_field_report = verify(str(no_field_final), asr="none", loudness="note")
+    assert older_calls == [(no_field_final.resolve(), 0.0, None)]
+    assert no_field_report["checks"]["privacy.secret"] == {
         "ran": True,
-        "status": "fail",
+        "status": "pass",
         "reason": None,
     }
-    shot_findings = [row for row in shot_report["findings"] if row["check"] == "privacy.secret"]
-    assert len(shot_findings) == 1
-    assert shot_findings[0]["evidence"]["start_s"] == pytest.approx(2.5 - 1 / 30, abs=1e-5)
-    assert shot_findings[0]["evidence"]["end_s"] == pytest.approx(4.0, abs=1e-5)
 
-    # 4. Uncataloged insert named like a camera file ("IMG_1234.mov") still fails safe and is read.
-    camname_root, camname_final = _make_project_final(
-        tmp_path, "camname-proj", short_render, video_type="talking_head"
-    )
-    camname_clip = camname_root / "broll/IMG_1234.mov"
-    camname_clip.parent.mkdir(parents=True)
-    camname_clip.write_bytes(b"uncataloged-screen-recording-named-like-camera")
-    camname_timeline = ResolvedTimeline(
-        elements=(
-            ResolvedElement(
-                id="ins-img",
-                kind="insert",
-                lane="broll",
-                start_frame=45,
-                end_frame=105,
-                layer="front",
-                payload={"media": {"path": "broll/IMG_1234.mov", "sha256": "c" * 64}},
-            ),
-        ),
-        findings=(),
-        snapped_anchors=(),
-        total_frames=180,
-        end_hold_frames=0,
-    )
-    monkeypatch.setattr(
-        "yap_studio.project.status.ProjectContext.resolved_timeline",
-        lambda self, **kwargs: camname_timeline,
-    )
-    camname_calls: list[tuple[Path, float, float | None]] = []
-
-    def fake_camname_read(
-        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5,
-    ) -> list[tuple[float, ImageText]]:
-        del every
-        camname_calls.append((Path(path), start_s, end_s))
-        line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
-        return [(2.0, ImageText(1280, 720, (line,)))]
-
-    monkeypatch.setattr(reader, "read_video", fake_camname_read)
-    camname_report = verify(str(camname_final), asr="none", loudness="note")
-    assert camname_calls == [(camname_final.resolve(), 1.5, 3.5)]
-    assert camname_report["checks"]["privacy.secret"] == {
+    (no_field_root / "final/receipt.json").unlink()
+    older_calls.clear()
+    no_receipt_report = verify(str(no_field_final), asr="none", loudness="note")
+    assert older_calls == [(no_field_final.resolve(), 0.0, None)]
+    assert no_receipt_report["checks"]["privacy.secret"] == {
         "ran": True,
-        "status": "fail",
+        "status": "pass",
+        "reason": None,
+    }
+
+    # 5. source-audio entry under final/source-audio/ never satisfies the final-output hash check.
+    sa_root, sa_final = _make_project_final(
+        tmp_path, "source-audio-hash", short_render, video_type="talking_head"
+    )
+    sa_copy = sa_root / "final/source-audio/source-0.mov"
+    sa_copy.parent.mkdir(parents=True)
+    sa_copy.write_bytes(old_version.read_bytes())
+    _write_final_receipt(
+        sa_root,
+        sa_final,
+        [],
+        extra_outputs=[
+            {
+                "path": "final/source-audio/source-0.mov",
+                "sha256": receipt.sha256_file(sa_copy),
+                "bytes": sa_copy.stat().st_size,
+            }
+        ],
+    )
+    older_calls.clear()
+    sa_report = verify(str(sa_copy), asr="none", loudness="note")
+    assert older_calls == [(sa_copy.resolve(), 0.0, None)]
+    assert sa_report["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "pass",
         "reason": None,
     }

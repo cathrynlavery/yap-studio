@@ -26,7 +26,6 @@ from yap_studio.screen_blur.regions import (
     blur_drop,
     blur_list,
     detect_source,
-    is_screen_media,
     load_plan,
     merge,
     picture_regions,
@@ -836,9 +835,12 @@ def _write_catalog(config_root: Path, entries: list[tuple[str, str, int]]) -> No
     )
 
 
-def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
+def test_detection_and_screen_ranges_read_all_picture_elements_regardless_of_catalog(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    assert not hasattr(regions, "is_screen_media")
+    assert not hasattr(regions, "_catalog_media_types")
+
     monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
     monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
     monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
@@ -854,13 +856,13 @@ def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
     unknown_cam_name.write_bytes(b"uncataloged-video-bytes")
     catalog_sr = broll / "opaque_name.mp4"
     catalog_sr.write_bytes(b"catalog-screen-recording-bytes")
-    catalog_cam = broll / "Screen Recording camera.mp4"
-    catalog_cam.write_bytes(b"catalog-camera-clip-bytes")
+    catalog_clip = broll / "demo.mp4"
+    catalog_clip.write_bytes(b"catalog-clip-screen-recording-bytes")
     still = broll / "slide.png"
     still.write_bytes(b"still-image-bytes")
 
     catalog_sr_bytes = catalog_sr.read_bytes()
-    catalog_cam_bytes = catalog_cam.read_bytes()
+    catalog_clip_bytes = catalog_clip.read_bytes()
     _write_catalog(
         tmp_path / "config",
         [
@@ -870,19 +872,14 @@ def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
                 len(catalog_sr_bytes),
             ),
             (
-                hashlib.sha256(catalog_cam_bytes).hexdigest(),
+                hashlib.sha256(catalog_clip_bytes).hexdigest(),
                 "clip",
-                len(catalog_cam_bytes),
+                len(catalog_clip_bytes),
             ),
         ],
     )
 
-    # Known camera clip in catalog is skipped; uncataloged video (even IMG_1234.mov) fails safe.
-    assert is_screen_media(root, {"path": "broll/Screen Recording camera.mp4"}) is False
-    assert is_screen_media(root, {"path": "broll/IMG_1234.mov"}) is True
-    assert is_screen_media(root, {"path": "broll/opaque_name.mp4"}) is True
-    assert is_screen_media(root, {"path": "broll/slide.png"}) is True
-
+    secret_clip = _fake_key("0")
     secret_cat = _fake_key("1")
     secret_unknown = _fake_key("2")
     secret_still = _fake_key("3")
@@ -894,6 +891,9 @@ def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
         del start_s, end_s, every
         name = Path(path).name
         seen_files.append(name)
+        if name == "demo.mp4":
+            line = TextLine(secret_clip, 0.99, (0.1, 0.05, 0.4, 0.05))
+            return [(0.5, ImageText(1280, 720, (line,)))]
         if name == "opaque_name.mp4":
             line = TextLine(secret_cat, 0.99, (0.1, 0.1, 0.4, 0.05))
             return [(0.5, ImageText(1280, 720, (line,)))]
@@ -903,16 +903,16 @@ def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
         if name == "slide.png":
             line = TextLine(secret_still, 0.99, (0.1, 0.3, 0.4, 0.05))
             return [(0.0, ImageText(1280, 720, (line,)))]
-        pytest.fail(f"known camera clip or cut should not be read: {name}")
+        pytest.fail(f"talking-head cut should not be read: {name}")
 
     monkeypatch.setattr(reader, "read_video", fake_read_video)
 
     timeline = ResolvedTimeline(
         elements=(
             _media_element(
-                "ins-cat-cam",
+                "ins-cat-clip",
                 "insert",
-                "broll/Screen Recording camera.mp4",
+                "broll/demo.mp4",
                 start_frame=0,
                 end_frame=60,
             ),
@@ -936,23 +936,31 @@ def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
         end_hold_frames=0,
     )
 
-    # screen_ranges merges overlapping [2, 4) and [3, 5) into (2.0, 5.0), sorted before (6.0, 8.0).
-    assert screen_ranges(root, timeline) == [(2.0, 5.0), (6.0, 8.0)]
+    # Every insert/overlay/background is included regardless of catalog media_type:
+    # [0, 2), [2, 4), and [3, 5) merge into (0.0, 5.0), sorted before (6.0, 8.0).
+    assert screen_ranges(root, timeline) == [(0.0, 5.0), (6.0, 8.0)]
 
     detected = picture_regions(root, timeline, cut=cut)
     assert detected["measured"] is True
-    assert seen_files == ["IMG_1234.mov", "opaque_name.mp4", "slide.png"]
-    assert [r.source for r in detected["regions"]] == ["ins-unknown", "ins-cat", "ovl-still"]
+    assert seen_files == ["demo.mp4", "IMG_1234.mov", "opaque_name.mp4", "slide.png"]
+    assert [r.source for r in detected["regions"]] == [
+        "ins-cat-clip",
+        "ins-unknown",
+        "ins-cat",
+        "ovl-still",
+    ]
 
-    # Timeline with only known catalog camera clips has no screen ranges.
-    cam_only = ResolvedTimeline(
+    # A talking-head timeline with no insert/overlay/background has no screen ranges.
+    talking_only = ResolvedTimeline(
         elements=(
-            _media_element(
-                "ins-cat-cam",
-                "insert",
-                "broll/Screen Recording camera.mp4",
+            ResolvedElement(
+                id="zoom-1",
+                kind="zoom",
+                lane="agent",
                 start_frame=0,
                 end_frame=60,
+                layer="base",
+                payload={"move": "punch"},
             ),
         ),
         findings=(),
@@ -960,7 +968,7 @@ def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
         total_frames=120,
         end_hold_frames=0,
     )
-    assert screen_ranges(root, cam_only) == []
+    assert screen_ranges(root, talking_only) == []
 
     # screen_recording project covers the whole video (including end hold).
     _write_project(root, video_type="screen_recording")

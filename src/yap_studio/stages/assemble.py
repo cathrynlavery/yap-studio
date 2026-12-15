@@ -2005,6 +2005,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 click_stem = sound.click_stem or words_stem
                 # Brief checks read the retained brief and words, not the live project.
                 brief_root = _write_brief_root(work / "brief-inputs", snapshot)
+                used_screen_ranges = _screen_ranges(retained, timeline, context.project)
                 report = verify(str(final), edl=str(verify_path),
                                 platform=context.project.platform,
                                 asr=context.project.asr["engine"],
@@ -2013,7 +2014,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                                 loudness_target=policy.get("integrated_lufs", -14), detail="full",
                                 project_dir=brief_root,
                                 allowed_text=_allowed_screen_text(snapshot),
-                                screen_ranges=_screen_ranges(retained, timeline, context.project),
+                                screen_ranges=used_screen_ranges,
                                 **({"click_audio": str(click_stem)}
                                    if click_stem is not None else {}),
                                 **({"words_audio": str(words_stem)}
@@ -2037,6 +2038,8 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 extra = {"audio": audio_details, "picture": picture.to_dict(),
                          "stills": stills_summary,
                          "timeline": snapshot.timeline.to_dict(),
+                         "screen_ranges": [[start_s, end_s]
+                                           for start_s, end_s in used_screen_ranges],
                          "allow_violations": allow_violations,
                          "tools": ffmpeg.tool_versions(),
                          "commands": commands, "verify": report,

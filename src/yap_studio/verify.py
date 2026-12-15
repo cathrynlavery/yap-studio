@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import shutil
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from fractions import Fraction
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 import numpy as np
@@ -603,17 +604,67 @@ def _pixel_box(
     return [x, y, w, h]
 
 
-def _project_screen_ranges(root: Path) -> list[tuple[float, float]] | None:
+_VIDEO_OUTPUT_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm"})
+
+
+def _receipt_screen_ranges(
+    root: Path, media_path: Path,
+) -> list[tuple[float, float]] | None:
     from yap_studio.errors import YapError
-    from yap_studio.project.status import ProjectContext
+    from yap_studio.project.receipts import read_receipt
     from yap_studio.screen_blur import regions
 
     try:
-        context = ProjectContext(root)
-        timeline = context.resolved_timeline()
-        return regions.screen_ranges(root, timeline, project=context.project)
-    except (YapError, OSError, ValueError, KeyError, TypeError):
+        data = read_receipt(root / "final")
+    except (YapError, OSError, ValueError, TypeError):
         return None
+    if not isinstance(data, dict) or data.get("status") != "verified":
+        return None
+    raw_ranges = data.get("screen_ranges")
+    outputs = data.get("outputs")
+    if not isinstance(raw_ranges, list) or not isinstance(outputs, list):
+        return None
+
+    final_hashes: set[str] = set()
+    for row in outputs:
+        if not isinstance(row, dict):
+            continue
+        rel = row.get("path")
+        digest = row.get("sha256")
+        if not isinstance(rel, str) or not isinstance(digest, str):
+            continue
+        parts = PurePosixPath(rel).parts
+        if len(parts) != 2 or parts[0] != "final":
+            continue
+        if PurePosixPath(rel).suffix.lower() not in _VIDEO_OUTPUT_SUFFIXES:
+            continue
+        final_hashes.add(digest)
+    if not final_hashes:
+        return None
+
+    try:
+        media_sha = receipt.sha256_file(media_path)
+    except OSError:
+        return None
+    if media_sha not in final_hashes:
+        return None
+
+    parsed: list[tuple[float, float]] = []
+    for item in raw_ranges:
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or type(item[0]) not in (int, float)
+            or type(item[1]) not in (int, float)
+        ):
+            return None
+        start_s, end_s = float(item[0]), float(item[1])
+        if not (math.isfinite(start_s) and math.isfinite(end_s)):
+            return None
+        if start_s < 0 or end_s <= start_s:
+            return None
+        parsed.append((start_s, end_s))
+    return regions._merge_ranges(parsed)
 
 
 def _check_privacy_secret(
@@ -647,7 +698,7 @@ def _check_privacy_secret(
                 "ran": False,
                 "reason": "not a project video; pass --secrets to read screen text",
             }
-        resolved = _project_screen_ranges(root)
+        resolved = _receipt_screen_ranges(root, media_path)
         if resolved is None:
             read_windows = [(0.0, None)]
         elif not resolved:
