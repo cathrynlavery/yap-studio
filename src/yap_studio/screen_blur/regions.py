@@ -22,7 +22,7 @@ from yap_studio.screen_blur import patterns, reader
 if TYPE_CHECKING:
     from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 
-VERSION = 3
+VERSION = 4
 DEFAULT_EVERY = 0.5
 FPS = 30.0
 _MAX_BRIDGE_S = 0.5
@@ -52,10 +52,11 @@ class Region:
     start_s: float | None
     end_s: float | None
     box: tuple[float, float, float, float]
+    visible_sha256: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-ready dictionary representation."""
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "source": self.source,
             "kind": self.kind,
@@ -64,6 +65,9 @@ class Region:
             "end_s": self.end_s,
             "box": list(self.box),
         }
+        if self.visible_sha256:
+            data["visible_sha256"] = list(self.visible_sha256)
+        return data
 
 
 def region_id(source_sha256: str, text_sha256: str, start_s: float | None) -> str:
@@ -100,6 +104,17 @@ def _pad_and_clamp(
 
 def _intersects(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+def _same_row_overlap(a: Sequence[float], b: Sequence[float]) -> bool:
+    ax1, ay1, aw, ah = a
+    bx1, by1, bw, bh = b
+    if aw <= 0 or ah <= 0 or bw <= 0 or bh <= 0:
+        return False
+    if ax1 >= bx1 + bw or bx1 >= ax1 + aw:
+        return False
+    y_overlap = min(ay1 + ah, by1 + bh) - max(ay1, by1)
+    return y_overlap >= 0.5 * min(ah, bh)
 
 
 def _collapse_line_hits(
@@ -145,11 +160,11 @@ def match_frames(
         frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
         for line in image_text.lines:
             hits = patterns.find_secrets(line.text)
-            if not hits and _touches_frame_edge(line.box):
-                hits = [
+            if _touches_frame_edge(line.box):
+                hits.extend(
                     ("edge_fragment", span_start, span_end)
                     for span_start, span_end in patterns.edge_token_spans(line.text)
-                ]
+                )
             if not hits:
                 continue
             hashed_hits = [
@@ -350,12 +365,14 @@ def _cache_path(
     source_sha256: str,
     start_s: float,
     end_s: float | None,
+    frames: tuple[int, int] | None = None,
 ) -> Path:
     key_parts = [
         helper_digest,
         source_sha256,
         round(float(start_s), 6),
         None if end_s is None else round(float(end_s), 6),
+        None if frames is None else [frames[0], frames[1]],
         VERSION,
     ]
     key = hashlib.sha256(
@@ -410,37 +427,56 @@ def detect_source(
     start_s: float = 0.0,
     end_s: float | None = None,
     every: float = DEFAULT_EVERY,
+    frames: tuple[int, int] | None = None,
 ) -> list[dict[str, Any]]:
     """Detect and merge secret regions for one media file, cached without raw text."""
     del every
+    if frames is not None:
+        if (
+            not isinstance(frames, tuple)
+            or len(frames) != 2
+            or type(frames[0]) is not int
+            or type(frames[1]) is not int
+        ):
+            raise ValueError("frames must be a (start_frame, end_frame) pair of integers")
+        if frames[0] < 0:
+            raise ValueError("frames start_frame must be >= 0")
+        if start_s != 0.0 or end_s is not None:
+            raise ValueError("frames cannot be combined with start_s or end_s")
     source = paths.validate_input(path)
     source_sha256 = _sha256_file(source)
     helper_digest = hashlib.sha256(reader.helper_source().read_bytes()).hexdigest()
-    cache_file = _cache_path(helper_digest, source_sha256, start_s, end_s)
+    cache_file = _cache_path(helper_digest, source_sha256, start_s, end_s, frames=frames)
     cached = _read_cache(cache_file)
     if cached is not None:
         return [dict(item, box=list(item["box"])) for item in cached]
 
-    frames = reader.read_video(source, start_s=start_s, end_s=end_s)
-    if not frames:
+    if frames is not None:
+        sampled = reader.read_video(source, frames=frames)
+    else:
+        sampled = reader.read_video(source, start_s=start_s, end_s=end_s)
+    if not sampled:
         _write_cache(cache_file, [])
         return []
 
-    width = frames[0][1].width
-    height = frames[0][1].height
-    matched_samples = match_frames(frames)
+    width = sampled[0][1].width
+    height = sampled[0][1].height
+    matched_samples = match_frames(sampled)
 
-    is_still, probed_duration = _probe_media(source)
-    if is_still:
-        duration_s: float | None = None
-    elif end_s is not None:
-        duration_s = (
-            min(float(end_s), probed_duration) if probed_duration is not None else float(end_s)
-        )
-    elif probed_duration is not None:
-        duration_s = probed_duration
+    if frames is not None:
+        duration_s: float | None = frames[1] / FPS
     else:
-        duration_s = max(t for t, _ in frames) + DEFAULT_EVERY
+        is_still, probed_duration = _probe_media(source)
+        if is_still:
+            duration_s = None
+        elif end_s is not None:
+            duration_s = (
+                min(float(end_s), probed_duration) if probed_duration is not None else float(end_s)
+            )
+        elif probed_duration is not None:
+            duration_s = probed_duration
+        else:
+            duration_s = max(t for t, _ in sampled) + DEFAULT_EVERY
 
     merged = merge(
         matched_samples,
@@ -517,13 +553,13 @@ def _validate_plan(data: Any) -> dict[str, Any]:
     raw_dropped = data.get("dropped")
     if not isinstance(raw_dropped, list):
         raise ValidationError("dropped", "expected a list")
-    dropped: list[dict[str, str]] = []
+    dropped: list[dict[str, Any]] = []
     seen_dropped: set[str] = set()
     for index, item in enumerate(raw_dropped):
         prefix = f"dropped[{index}]"
         if not isinstance(item, dict):
             raise ValidationError(prefix, "expected an object")
-        item_extra = sorted(set(item) - {"id", "text_sha256"})
+        item_extra = sorted(set(item) - {"id", "text_sha256", "also_sha256"})
         if item_extra:
             raise ValidationError(f"{prefix}.{item_extra[0]}", "unknown field")
         item_id = item.get("id")
@@ -537,9 +573,49 @@ def _validate_plan(data: Any) -> dict[str, Any]:
             raise ValidationError(
                 f"{prefix}.text_sha256", "expected a 64-character lowercase hex sha256"
             )
-        dropped.append({"id": item_id, "text_sha256": digest})
+        entry: dict[str, Any] = {"id": item_id, "text_sha256": digest}
+        if "also_sha256" in item:
+            raw_also = item["also_sha256"]
+            if not isinstance(raw_also, list):
+                raise ValidationError(
+                    f"{prefix}.also_sha256",
+                    "expected a list of 64-character lowercase hex sha256",
+                )
+            also_seen: set[str] = set()
+            for extra_digest in raw_also:
+                if not isinstance(extra_digest, str) or _HEX64_RE.fullmatch(extra_digest) is None:
+                    raise ValidationError(
+                        f"{prefix}.also_sha256",
+                        "expected a 64-character lowercase hex sha256",
+                    )
+                if extra_digest != digest:
+                    also_seen.add(extra_digest)
+            if also_seen:
+                entry["also_sha256"] = sorted(also_seen)
+        dropped.append(entry)
 
     return {"schema": PLAN_SCHEMA, "added": added, "dropped": dropped}
+
+
+def dropped_hashes(plan: Mapping[str, Any]) -> frozenset[str]:
+    """Return every dropped text_sha256 and also_sha256 hash from a blur plan."""
+    hashes: set[str] = set()
+    for entry in plan.get("dropped", ()):
+        hashes.add(entry["text_sha256"])
+        hashes.update(entry.get("also_sha256", ()))
+    return frozenset(hashes)
+
+
+def _is_dropped(
+    region: Region,
+    dropped_ids: set[str] | frozenset[str],
+    dropped_sha: frozenset[str],
+) -> bool:
+    return (
+        region.id in dropped_ids
+        or region.text_sha256 in dropped_sha
+        or any(digest in dropped_sha for digest in region.visible_sha256)
+    )
 
 
 def load_plan(root: Path | str) -> dict[str, Any]:
@@ -584,26 +660,38 @@ def _map_take_box_to_canvas(
     dst_w: int,
     dst_h: int,
     crop_x: float,
-) -> tuple[float, float, float, float] | None:
+) -> tuple[tuple[float, float, float, float], bool] | None:
     bx, by, bw, bh = box
     scale = max(dst_w / src_w, dst_h / src_h)
     scaled_w = src_w * scale
     scaled_h = src_h * scale
     x0 = (scaled_w - dst_w) * crop_x
     y0 = (scaled_h - dst_h) / 2.0
-    x1 = max(0.0, min(float(dst_w), bx * scaled_w - x0))
-    y1 = max(0.0, min(float(dst_h), by * scaled_h - y0))
-    x2 = max(0.0, min(float(dst_w), (bx + bw) * scaled_w - x0))
-    y2 = max(0.0, min(float(dst_h), (by + bh) * scaled_h - y0))
+    raw_x1 = bx * scaled_w - x0
+    raw_y1 = by * scaled_h - y0
+    raw_x2 = (bx + bw) * scaled_w - x0
+    raw_y2 = (by + bh) * scaled_h - y0
+    x1 = max(0.0, min(float(dst_w), raw_x1))
+    y1 = max(0.0, min(float(dst_h), raw_y1))
+    x2 = max(0.0, min(float(dst_w), raw_x2))
+    y2 = max(0.0, min(float(dst_h), raw_y2))
     if x2 <= x1 or y2 <= y1:
         return None
-    return (x1 / dst_w, y1 / dst_h, (x2 - x1) / dst_w, (y2 - y1) / dst_h)
+    clipped = (
+        raw_x1 < -1e-6
+        or raw_y1 < -1e-6
+        or raw_x2 > float(dst_w) + 1e-6
+        or raw_y2 > float(dst_h) + 1e-6
+    )
+    return (x1 / dst_w, y1 / dst_h, (x2 - x1) / dst_w, (y2 - y1) / dst_h), clipped
 
 
 def _scan_screen_recording_takes(
     root: Path,
     timeline: ResolvedTimeline,
     project: Any,
+    *,
+    cut: Path,
 ) -> list[Region] | None:
     from fractions import Fraction
 
@@ -653,12 +741,13 @@ def _scan_screen_recording_takes(
         crop_x = crops[piece.source_id]
         src_start_s = piece.src_f0 / FPS
         src_end_s = piece.src_f1 / FPS
-        for item in detect_source(take_path, start_s=src_start_s, end_s=src_end_s):
-            box = _map_take_box_to_canvas(
+        for item in detect_source(take_path, frames=(piece.src_f0, piece.src_f1)):
+            mapped_box = _map_take_box_to_canvas(
                 item["box"], sw, sh, frame.width, frame.height, crop_x
             )
-            if box is None:
+            if mapped_box is None:
                 continue
+            box, clipped = mapped_box
             raw_start = src_start_s if item["start_s"] is None else float(item["start_s"])
             raw_end = src_end_s if item["end_s"] is None else float(item["end_s"])
             clamped_start = min(max(raw_start, src_start_s), src_end_s)
@@ -667,6 +756,19 @@ def _scan_screen_recording_takes(
                 continue
             out_start_s = round((piece.out_f0 + (clamped_start * FPS - piece.src_f0)) / FPS, 6)
             out_end_s = round((piece.out_f0 + (clamped_end * FPS - piece.src_f0)) / FPS, 6)
+            visible_sha256: tuple[str, ...] = ()
+            if clipped and cut.is_file() and out_end_s > out_start_s:
+                cut_hits = detect_source(cut, start_s=out_start_s, end_s=out_end_s)
+                visible_sha256 = tuple(
+                    sorted(
+                        {
+                            cut_item["text_sha256"]
+                            for cut_item in cut_hits
+                            if cut_item["text_sha256"] != item["text_sha256"]
+                            and _same_row_overlap(box, cut_item["box"])
+                        }
+                    )
+                )
             mapped.append(
                 Region(
                     id=region_id(take_sha, item["text_sha256"], out_start_s),
@@ -676,6 +778,7 @@ def _scan_screen_recording_takes(
                     start_s=out_start_s,
                     end_s=out_end_s,
                     box=box,
+                    visible_sha256=visible_sha256,
                 )
             )
     return mapped
@@ -695,7 +798,7 @@ def _scan_sources(
     found: list[Region] = []
 
     if project.video_type == "screen_recording":
-        take_regions = _scan_screen_recording_takes(root, timeline, project)
+        take_regions = _scan_screen_recording_takes(root, timeline, project, cut=cut)
         if take_regions is not None:
             found.extend(take_regions)
         else:
@@ -768,12 +871,12 @@ def picture_regions(
         }
 
     dropped_ids_set = {entry["id"] for entry in plan["dropped"]}
-    dropped_sha_set = {entry["text_sha256"] for entry in plan["dropped"]}
+    dropped_sha_set = dropped_hashes(plan)
     active: list[Region] = []
     dropped: list[str] = []
     seen_dropped: set[str] = set()
     for region in found:
-        if region.id in dropped_ids_set or region.text_sha256 in dropped_sha_set:
+        if _is_dropped(region, dropped_ids_set, dropped_sha_set):
             if region.id not in seen_dropped:
                 seen_dropped.add(region.id)
                 dropped.append(region.id)
@@ -840,15 +943,13 @@ def blur_list(project: str) -> dict[str, Any]:
         cut = root / "cut/cut.mp4"
         measured, reason, found, plan = _scan_sources(root, timeline, cut=cut)
         dropped_ids_set = {entry["id"] for entry in plan["dropped"]}
-        dropped_sha_set = {entry["text_sha256"] for entry in plan["dropped"]}
+        dropped_sha_set = dropped_hashes(plan)
         elements_by_id = {item.id: item for item in timeline.elements}
 
         regions = [
             {
                 **region.to_dict(),
-                "dropped": (
-                    region.id in dropped_ids_set or region.text_sha256 in dropped_sha_set
-                ),
+                "dropped": _is_dropped(region, dropped_ids_set, dropped_sha_set),
                 "video_s": _video_window(region, elements_by_id, timeline.total_frames),
             }
             for region in found
@@ -970,10 +1071,20 @@ def blur_drop(project: str, id: str) -> dict[str, Any]:
                 raise ValidationError("id", detail)
             with project_lock(root):
                 plan = load_plan(root)
-                if not any(item["id"] == id for item in plan["dropped"]):
-                    plan["dropped"].append(
-                        {"id": match["id"], "text_sha256": match["text_sha256"]}
-                    )
+                existing = next((item for item in plan["dropped"] if item["id"] == id), None)
+                visible = list(match.get("visible_sha256") or ())
+                if existing is None:
+                    entry: dict[str, Any] = {
+                        "id": match["id"],
+                        "text_sha256": match["text_sha256"],
+                    }
+                    if visible:
+                        entry["also_sha256"] = visible
+                    plan["dropped"].append(entry)
+                elif visible:
+                    merged_also = sorted(set(existing.get("also_sha256", ())) | set(visible))
+                    if merged_also:
+                        existing["also_sha256"] = merged_also
                 saved = _write_plan(root, plan)
             return {**saved, "next": _next_render_hint(project)}
 

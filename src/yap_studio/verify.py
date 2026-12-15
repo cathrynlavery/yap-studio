@@ -577,7 +577,7 @@ def _allowed_screen_text(
         plan = regions.load_plan(root)
     except (YapError, OSError, ValueError):
         return frozenset()
-    return frozenset(entry["text_sha256"] for entry in plan["dropped"])
+    return regions.dropped_hashes(plan)
 
 
 def _seconds_arg(value: float) -> str:

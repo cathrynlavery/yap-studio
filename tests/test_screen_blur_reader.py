@@ -498,6 +498,49 @@ def test_read_video_catches_brief_three_frame_flash_and_caps_static_clip(
     assert len(static_result) <= 6
 
 
+def test_read_video_frames_mode_selects_fps30_range_and_validates_args(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clip = tmp_path / "clip.mp4"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=160x90:rate=30:duration=2.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        timeout_s=30,
+    )
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_images",
+        lambda paths: [reader.ImageText(160, 90, ()) for _ in paths],
+    )
+
+    samples = reader.read_video(clip, frames=(15, 45))
+    assert [t for t, _ in samples] == [0.5, 1.0]
+    assert reader.read_video(clip, frames=(30, 30)) == []
+    assert reader.read_video(clip, frames=(40, 30)) == []
+
+    for bad_kwargs in (
+        {"frames": (-1, 10)},
+        {"frames": (True, 10)},
+        {"frames": (0, 10), "start_s": 1.0},
+        {"frames": (0, 10), "end_s": 2.0},
+    ):
+        with pytest.raises(ValueError):
+            reader.read_video(clip, **bad_kwargs)  # type: ignore[arg-type]
+
+
 def test_read_video_fails_closed_on_helper_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

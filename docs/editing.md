@@ -440,7 +440,7 @@ and blocks only the final.
 - `yap-studio blur add DIR --start S --end S --box X Y W H` adds a manual blur box in output
   pixels to `plans/screen-blur.json`.
 - `yap-studio blur drop DIR ID` removes a manual box (`add-N`) or drops a false-positive
-  detection (`sb-...`).
+  detection (`sb-...`); dropping a cropped match also allows its visible part.
 
 After adding or dropping a box, run `yap-studio run DIR` (or `yap-studio assemble DIR`) to
 re-render the final video with the updated blur plan.

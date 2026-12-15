@@ -200,15 +200,22 @@ def test_assemble_extracts_allowed_text_from_retained_snapshot() -> None:
     assert assemble._allowed_screen_text(empty_snapshot) == frozenset()
 
     digest = patterns.text_sha256(_fake_key("4"))
+    also_digest = patterns.text_sha256("E5f6G7h8" + "I9j0K1l2" + "M3n4")
     plan_bytes = json.dumps(
         {
             "schema": regions.PLAN_SCHEMA,
             "added": [],
-            "dropped": [{"id": "sb-deadbeef", "text_sha256": digest}],
+            "dropped": [
+                {
+                    "id": "sb-deadbeef",
+                    "text_sha256": digest,
+                    "also_sha256": [also_digest],
+                }
+            ],
         }
     ).encode("utf-8")
     with_plan = SimpleNamespace(small_files={regions.PLAN_FILE: plan_bytes})
-    assert assemble._allowed_screen_text(with_plan) == frozenset({digest})
+    assert assemble._allowed_screen_text(with_plan) == frozenset({digest, also_digest})
 
 
 def test_unavailable_reader_skips_privacy_check_with_reason_and_no_finding(
@@ -920,6 +927,54 @@ def test_edge_fragment_fails_when_touching_edge_and_passes_when_interior(
         "reason": None,
     }
     assert [row for row in passed["findings"] if row["check"] == "privacy.secret"] == []
+
+
+def test_verify_allowed_regular_match_on_edge_line_does_not_hide_separate_edge_fragment(
+    short_render: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    regular = _fake_key("e")
+    fragment = "C3d4E5f6" + "G7h8I9j0" + "K1l2M3n"
+    assert patterns.find_secrets(fragment) == []
+    line = TextLine(f"API_KEY={regular} {fragment}", 0.99, (0.0, 0.3, 0.8, 0.04))
+    empty = ImageText(1080, 1920, ())
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1080, 1920, (line,))),
+            (1.0, empty),
+        ],
+    )
+
+    failed = _verify(
+        str(short_render),
+        asr="none",
+        loudness="note",
+        screen_text=True,
+        allowed_text=frozenset({patterns.text_sha256(f"API_KEY={regular}")}),
+    )
+    assert failed["checks"]["privacy.secret"]["status"] == "fail"
+    findings = [row for row in failed["findings"] if row["check"] == "privacy.secret"]
+    assert len(findings) == 1
+    assert findings[0]["evidence"]["kind"] == "edge_fragment"
+
+    both_allowed = _verify(
+        str(short_render),
+        asr="none",
+        loudness="note",
+        screen_text=True,
+        allowed_text=frozenset(
+            {patterns.text_sha256(f"API_KEY={regular}"), patterns.text_sha256(fragment)}
+        ),
+    )
+    assert both_allowed["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "pass",
+        "reason": None,
+    }
 
 
 @pytest.mark.helpers

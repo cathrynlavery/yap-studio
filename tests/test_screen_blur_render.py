@@ -887,30 +887,37 @@ def test_screen_recording_cropped_take_secret_delogo_on_cut_base(
     secret = "s" + "k-test-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
     line = TextLine(f"API_KEY={secret}", 0.99, (120 / 1920, 300 / 1080, 900 / 1920, 44 / 1080))
     empty = ImageText(1920, 1080, ())
-    seen: list[str] = []
+    seen: list[tuple[str, tuple[int, int] | None]] = []
 
     def fake_read_video(
-        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+        path: Path | str,
+        *,
+        start_s: float = 0.0,
+        end_s: float | None = None,
+        every: float = 0.5,
+        frames: tuple[int, int] | None = None,
     ) -> list[tuple[float, ImageText]]:
-        del start_s, end_s, every
+        del end_s, every
         name = Path(path).name
-        seen.append(name)
-        assert name == "t1.mov"
-        return [
-            (0.0, empty),
-            (0.5, empty),
-            (1.0, ImageText(1920, 1080, (line,))),
-            (1.5, ImageText(1920, 1080, (line,))),
-            (2.0, empty),
-            (2.5, empty),
-        ]
+        seen.append((name, frames))
+        if name == "t1.mov":
+            return [
+                (0.0, empty),
+                (0.5, empty),
+                (1.0, ImageText(1920, 1080, (line,))),
+                (1.5, ImageText(1920, 1080, (line,))),
+                (2.0, empty),
+                (2.5, empty),
+            ]
+        assert name == "cut.mp4"
+        return [(start_s, ImageText(1080, 1920, ()))]
 
     monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
     monkeypatch.setattr(reader, "read_video", fake_read_video)
 
     out, result = render(root)
 
-    assert seen == ["t1.mov"]
+    assert seen == [("t1.mov", (0, 90)), ("cut.mp4", None)]
     graph = (root / "work/picture.ffgraph").read_text(encoding="utf-8")
     assert (
         "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y="
