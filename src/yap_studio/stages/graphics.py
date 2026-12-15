@@ -61,6 +61,7 @@ from yap_studio.stages.captions import (
     scale_kinetic_title,
     title_layer_plan,
 )
+from yap_studio.stages.green_screen import webcam_windows
 from yap_studio.stages.number_graphics import (
     number_warnings,
     place_number_graphic,
@@ -985,6 +986,11 @@ def graphics_snapshot(
                 face_inputs["captions"] = context.json("captions/layout.json")
             except FileNotFoundError:
                 face_inputs["captions"] = None
+        if timeline.webcam is not None:
+            face_inputs["webcam"] = {
+                "size": list(timeline.webcam),
+                "windows": [list(window) for window in webcam_windows(timeline)],
+            }
         inputs["faces"] = projection_sha256(face_inputs)
     inputs.update(context.taste_inputs(*(["hook"] if titles else []),
                                        *(["graphics"] if graphics or chapters else []),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable
+from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -20,12 +21,23 @@ from yap_studio.canvas import canvas
 from yap_studio.edl import load_edit_list
 from yap_studio.errors import YapError
 from yap_studio.faces import detect
+from yap_studio.faces import project as face_project
+from yap_studio.faces.clearance import face_clearance_px, gap_px
+from yap_studio.faces.model import Box, FacesData, VideoIdentity
 from yap_studio.project.receipts import StageRun, projection_sha256, read_receipt
-from yap_studio.project.status import ProjectContext, cut_inputs, ingest_inputs
+from yap_studio.project.status import (
+    ProjectContext,
+    cut_inputs,
+    graphics_inputs,
+    ingest_inputs,
+    status,
+)
+from yap_studio.render.hyperframes import LayerResult
 from yap_studio.stages import assemble as assemble_stage
 from yap_studio.stages import assemble_picture, green_screen
+from yap_studio.stages import graphics as graphics_stage
 from yap_studio.stages.captions import captions
-from yap_studio.stages.graphics import graphics
+from yap_studio.stages.graphics import graphics, graphics_snapshot
 from yap_studio.stages.music import music
 from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 from yap_studio.style import resolve
@@ -609,3 +621,163 @@ def test_render_picture_uses_retained_webcam_snapshot_not_live_project(
     later = assemble_stage.assembly_snapshot(ProjectContext(root))
     assert later.inputs["project:webcam"] != snapshot.inputs["project:webcam"]
     assert later.inputs["media:webcam/t1.mov"] != snapshot.inputs["media:webcam/t1.mov"]
+
+
+def test_graphics_inputs_track_webcam_windows_and_replace_clear(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, data, record_cut = _screen_project(tmp_path, monkeypatch)
+    monkeypatch.setattr(detect, "unavailable_reason", lambda: None)
+
+    def fake_cut_faces(_project_dir: Path, cut: Path, **_kwargs: object) -> FacesData:
+        frame = canvas(data.get("shape", "vertical"))
+        return FacesData(
+            "measured",
+            None,
+            VideoIdentity(cut.name, receipt.sha256_file(cut), 60, Fraction(30),
+                          frame.width, frame.height),
+            {"name": "synthetic-empty"},
+            {"every": 2},
+            ((),) * 60,
+            ((0, 60),),
+        )
+
+    monkeypatch.setattr(face_project, "cut_faces", fake_cut_faces)
+
+    def fake_render_card(snapshot: Any, _work: Path, out: Path) -> LayerResult:
+        out.write_bytes(b"synthetic-card-layer")
+        plan = snapshot.plan
+        return LayerResult(out, plan.frames, plan.width, plan.height, plan.frames / 30)
+
+    def fake_render_layer(plan: Any, _work: Path, out: Path, **_kwargs: object) -> LayerResult:
+        out.write_bytes(b"synthetic-title-layer")
+        return LayerResult(out, plan.frames, plan.width, plan.height, plan.frames / 30)
+
+    monkeypatch.setattr(graphics_stage, "_render_card", fake_render_card)
+    monkeypatch.setattr(graphics_stage, "render_layer_plan", fake_render_layer)
+
+    face_projections: list[dict[str, Any]] = []
+    real_projection = graphics_stage.projection_sha256
+
+    def spy_projection(obj: Any) -> str:
+        if isinstance(obj, dict) and {"cut", "frames", "picture"} <= obj.keys():
+            face_projections.append(obj)
+        return real_projection(obj)
+
+    monkeypatch.setattr(graphics_stage, "projection_sha256", spy_projection)
+
+    gap = {"id": "agent-gap", "kind": "caption_gap", "start": {"time": 0}, "hold_s": 2.0}
+    card = {
+        "id": "agent-tag", "kind": "graphic", "template": "text_tag",
+        "start": {"time": 0.2}, "hold_s": 1.0, "slots": {"text": "Small steps"},
+    }
+
+    # Project without a webcam: faces projection has no "webcam" key (inputs unchanged).
+    set_elements(root, gap, card)
+    graphics(root)
+    no_cam_context = ProjectContext(root)
+    no_cam_inputs = graphics_inputs(no_cam_context)
+    assert face_projections and "webcam" not in face_projections[-1]
+    expected_no_cam_faces = {
+        "cut": face_project.cut_faces_identity(receipt.sha256_file(root / "cut/cut.mp4")),
+        "frames": 60,
+        "hold": 0,
+        "picture": [],
+        "captions": no_cam_context.json("captions/layout.json"),
+    }
+    assert no_cam_inputs["faces"] == projection_sha256(expected_no_cam_faces)
+
+    # Attach a webcam and run graphics with the webcam in bottom_right over the card window.
+    (root / "takes/cam.mov").write_bytes(b"webcam-v1")
+    data["takes"][0]["webcam"] = "takes/cam.mov"
+    data["takes"][0]["webcam_offset_s"] = 0.0
+    write_json(root / "project.json", data)
+    record_cut()
+    captions(root)
+
+    def cam(corner: str) -> dict[str, Any]:
+        return {
+            "id": "agent-cam", "kind": "webcam", "start": {"time": 0}, "end": {"time": 2.0},
+            "layout": "corner", "corner": corner,
+        }
+
+    def graphics_state() -> dict[str, Any]:
+        return next(stage for stage in status(root)["stages"] if stage["name"] == "graphics")
+
+    set_elements(root, gap, card, cam("bottom_right"))
+    first = graphics(root)
+    assert not first["noop"]
+    first_receipt = read_receipt(root / "graphics")
+    assert first_receipt is not None and first_receipt["status"] == "verified"
+    assert graphics_state()["state"] == "done"
+    assert face_projections[-1]["webcam"] == {
+        "size": [1080, 1920],
+        "windows": [[0, 60, "corner", "bottom_right"]],
+    }
+
+    margin = face_clearance_px(ProjectContext(root).render_style().data)
+    br_rect = Box(*green_screen.webcam_box("bottom_right", (1080, 1920)))
+    tl_rect = Box(*green_screen.webcam_box("top_left", (1080, 1920)))
+    first_el = first["elements"][0]
+    before_card = Box(first_el["x"], first_el["y"], first_el["width"], first_el["height"])
+    assert gap_px(before_card, br_rect) >= margin
+    assert gap_px(before_card, tl_rect) < margin
+
+    # Move webcam corner bottom_right -> top_left over the card's window: stage goes stale.
+    set_elements(root, gap, card, cam("top_left"))
+    stale_inputs = graphics_inputs(ProjectContext(root))
+    assert stale_inputs["faces"] != first_receipt["inputs"]["faces"]
+    stale = graphics_state()
+    assert stale["state"] == "stale"
+    assert "faces" in stale["reason"]
+
+    # Rebuilding placement moves the card clear of the new top_left webcam box.
+    rebuilt_card_el = graphics_snapshot(ProjectContext(root)).graphics[0].placement()
+    after_card = Box(
+        rebuilt_card_el["x"], rebuilt_card_el["y"],
+        rebuilt_card_el["width"], rebuilt_card_el["height"],
+    )
+    assert after_card != before_card
+    assert gap_px(after_card, tl_rect) >= margin
+    second = graphics(root)
+    assert not second["noop"]
+    assert second["elements"][0] == rebuilt_card_el
+    assert graphics_state()["state"] == "done"
+
+    # Horizontal title: moving webcam bottom_right -> bottom_left marks stale and clears box.
+    data["shape"] = "horizontal"
+    write_json(root / "project.json", data)
+    record_cut()
+    captions(root)
+
+    wide_title = {
+        "id": "agent-title", "kind": "title",
+        "start": {"time": 0.2}, "hold_s": 1.0, "lines": ["Small steps"],
+    }
+    set_elements(root, gap, wide_title, cam("bottom_right"))
+    wide_first = graphics(root)
+    assert not wide_first["noop"]
+    wide_receipt = read_receipt(root / "graphics")
+    assert wide_receipt is not None
+    assert graphics_state()["state"] == "done"
+    assert face_projections[-1]["webcam"] == {
+        "size": [1920, 1080],
+        "windows": [[0, 60, "corner", "bottom_right"]],
+    }
+
+    wide_br = Box(*green_screen.webcam_box("bottom_right", (1920, 1080)))
+    wide_bl = Box(*green_screen.webcam_box("bottom_left", (1920, 1080)))
+    before_title = Box(**wide_first["elements"][0]["clearance"]["box"])
+    assert gap_px(before_title, wide_br) >= margin
+    assert gap_px(before_title, wide_bl) < margin
+
+    set_elements(root, gap, wide_title, cam("bottom_left"))
+    assert graphics_inputs(ProjectContext(root))["faces"] != wide_receipt["inputs"]["faces"]
+    wide_stale = graphics_state()
+    assert wide_stale["state"] == "stale"
+    assert "faces" in wide_stale["reason"]
+
+    rebuilt_title = graphics_snapshot(ProjectContext(root)).titles[0].placement()
+    after_title = Box(**rebuilt_title["clearance"]["box"])
+    assert after_title != before_title
+    assert gap_px(after_title, wide_bl) >= margin
