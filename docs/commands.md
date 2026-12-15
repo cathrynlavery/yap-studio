@@ -37,7 +37,7 @@ commands take `--json`. For the order you run them in, see [editing.md](editing.
 | `shorts DIR [--count N] [--force] [--json]`, `shorts DIR --make [--json]` | Write sentence-aligned 30 to 60 s short windows to `shorts/proposals.json`; `--make` builds one 9:16 project in `shorts/ID/` per accepted moment. |
 | `run` | Run every stage, stop at the first failed check, resume on rerun. |
 | `status` | Show stage states and the next action. |
-| `verify` | Verify a finished video render. See [verify.md](verify.md). |
+| `verify` | Verify a finished video render (`--secrets` reads on-screen text on standalone files). See [verify.md](verify.md). |
 | `review` | Review a render and leave timed comments. See [review.md](review.md). |
 | `hooks watch [--once] [--data-dir PATH]` | Run local hooks when someone approves a video or sends notes. See [review.md](review.md#run-a-command-when-you-decide). |
 | `hooks show [--data-dir PATH]` | Show the hook configuration and delivery counts. |

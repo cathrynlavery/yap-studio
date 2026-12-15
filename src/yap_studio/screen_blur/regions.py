@@ -274,12 +274,138 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _probe_media(path: Path) -> tuple[bool, float | None]:
+def _probe_media(path: Path, *, source_name: str | None = None) -> tuple[bool, float | None]:
     try:
         info = ffmpeg.probe(path, count_frames=False)
     except YapError:
-        return path.suffix.lower() in _IMAGE_SUFFIXES, None
+        suffix = (
+            Path(source_name).suffix.lower()
+            if source_name and not path.suffix
+            else path.suffix.lower()
+        )
+        return suffix in _IMAGE_SUFFIXES, None
     return reader._is_still(info, path), reader._duration(info)
+
+
+def _catalog_media_types() -> dict[str, str]:
+    from yap_studio.media import catalog
+
+    try:
+        document = catalog.load_catalog()
+    except (YapError, OSError, ValueError):
+        return {}
+    return {
+        item["sha256"]: item["media_type"]
+        for item in document.get("items", [])
+        if isinstance(item, dict)
+        and isinstance(item.get("sha256"), str)
+        and isinstance(item.get("media_type"), str)
+    }
+
+
+def _merge_ranges(ranges: Sequence[tuple[float, float]]) -> list[tuple[float, float]]:
+    merged: list[tuple[float, float]] = []
+    for raw_start, raw_end in sorted((float(a), float(b)) for a, b in ranges):
+        if not (math.isfinite(raw_start) and math.isfinite(raw_end)):
+            continue
+        start_s = max(0.0, raw_start)
+        if raw_end <= start_s:
+            continue
+        if merged and start_s <= merged[-1][1] + 1e-9:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], raw_end))
+        else:
+            merged.append((start_s, raw_end))
+    return [(round(a, 6), round(b, 6)) for a, b in merged]
+
+
+def is_screen_media(
+    root: Path | str,
+    media: Mapping[str, Any] | Path | str,
+    *,
+    _catalog_types: Mapping[str, str] | None = None,
+    _is_still: bool | None = None,
+) -> bool:
+    """Return True unless the media catalog marks a video file as a camera clip."""
+    project_root = Path(root)
+    if isinstance(media, Mapping):
+        source_path = project_root / media["path"]
+        raw_source_name = media.get("source_name")
+        source_name = (
+            str(raw_source_name)
+            if isinstance(raw_source_name, str) and raw_source_name
+            else None
+        )
+        hinted_sha = media.get("sha256")
+    else:
+        source_path = project_root / media
+        source_name = None
+        hinted_sha = None
+
+    if _is_still is None:
+        is_still, _ = _probe_media(source_path, source_name=source_name)
+    else:
+        is_still = _is_still
+    if is_still:
+        return True
+
+    catalog_types = _catalog_media_types() if _catalog_types is None else _catalog_types
+    if catalog_types:
+        digest: str | None = None
+        if source_path.is_file():
+            try:
+                digest = _sha256_file(source_path)
+            except OSError:
+                digest = None
+        if digest is None and isinstance(hinted_sha, str):
+            digest = hinted_sha
+        if digest is not None and digest in catalog_types:
+            return catalog_types[digest] != "clip"
+
+    return True
+
+
+def screen_ranges(
+    root: Path | str,
+    timeline: ResolvedTimeline,
+    *,
+    project: Any = None,
+) -> list[tuple[float, float]]:
+    """Return sorted, merged output-second ranges where a screen is shown."""
+    project_root = Path(root)
+    if project is None:
+        from yap_studio.project.model import load_project
+
+        project = load_project(project_root / "project.json")
+
+    if project.video_type == "screen_recording":
+        total_frames = timeline.total_frames + timeline.end_hold_frames
+        if total_frames <= 0:
+            return []
+        return [(0.0, round(total_frames / FPS, 6))]
+
+    catalog_types: dict[str, str] | None = None
+    raw: list[tuple[float, float]] = []
+    for element in timeline.elements:
+        if element.kind not in _PICTURE_KINDS:
+            continue
+        media = element.payload["media"]
+        source_path = project_root / media["path"]
+        raw_source_name = media.get("source_name")
+        source_name = (
+            str(raw_source_name)
+            if isinstance(raw_source_name, str) and raw_source_name
+            else None
+        )
+        is_still, _ = _probe_media(source_path, source_name=source_name)
+        if not is_still:
+            if catalog_types is None:
+                catalog_types = _catalog_media_types()
+            if not is_screen_media(
+                project_root, media, _catalog_types=catalog_types, _is_still=False
+            ):
+                continue
+        raw.append((element.start_frame / FPS, element.end_frame / FPS))
+    return _merge_ranges(raw)
 
 
 def _cache_path(
@@ -541,16 +667,27 @@ def _scan_sources(
                 )
             )
 
+    catalog_types: dict[str, str] | None = None
     for element in timeline.elements:
         if element.kind not in _PICTURE_KINDS:
             continue
         media = element.payload["media"]
         source_path = root / media["path"]
-        is_still, _ = _probe_media(source_path)
+        raw_source_name = media.get("source_name")
+        source_name = (
+            str(raw_source_name)
+            if isinstance(raw_source_name, str) and raw_source_name
+            else None
+        )
+        is_still, _ = _probe_media(source_path, source_name=source_name)
         if is_still:
             start_s = 0.0
             end_s: float | None = None
         else:
+            if catalog_types is None:
+                catalog_types = _catalog_media_types()
+            if not is_screen_media(root, media, _catalog_types=catalog_types, _is_still=False):
+                continue
             in_s = float(media.get("in_s", 0.0))
             speed = float(media.get("speed", 1.0))
             start_s = in_s

@@ -617,7 +617,12 @@ def test_render_picture_fails_closed_when_screen_text_helper_fails(
     root = project(tmp_path / "project", pictures, frames=30, hold_frames=0)
     layers(root, pictures, monkeypatch, titles=[])
     monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
-    lane(root, [insert(root, pictures["insert"], 0, 30, identifier="broll-one")], name="broll")
+    still = overlay_image(tmp_path / "shot.png")
+    lane(
+        root,
+        [{**insert(root, still, 0, 30, identifier="broll-one"), "motion": "still"}],
+        name="broll",
+    )
 
     helper = tmp_path / "failing-helper"
     helper.write_text(
@@ -639,3 +644,74 @@ def test_render_picture_fails_closed_when_screen_text_helper_fails(
     assert caught.value.returncode == 4
     assert caught.value.suggested_action is not None
     assert "again" in caught.value.suggested_action.lower()
+
+
+def test_uncataloged_camera_named_insert_is_detected_and_blurred_in_render_picture(
+    tmp_path: Path, pictures: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+    monkeypatch.setattr(stage, "CRF", 0)
+    monkeypatch.setattr(stage, "PRESET", "ultrafast")
+
+    root = project(tmp_path / "project", pictures, frames=60, hold_frames=0)
+    data = json.loads((root / "project.json").read_bytes())
+    data["video_type"] = "talking_head"
+    write_json(root / "project.json", data)
+    layers(root, pictures, monkeypatch, titles=[])
+    monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
+
+    # Place an uncataloged video literally named "IMG_1234.mov" in the project.
+    clip = synth.picture_source(
+        root / "IMG_1234.mov",
+        "color=c=blue:s=540x960:r=30,drawbox=x=120:y=250:w=300:h=100:c=yellow:t=fill",
+        60,
+    )
+    lane(
+        root,
+        [
+            {
+                "id": "broll-camname",
+                "kind": "insert",
+                "start": {"time": 0.0},
+                "end": {"time": 2.0},
+                "media": {"path": clip.name, "sha256": receipt.sha256_file(clip)},
+            }
+        ],
+        name="broll",
+    )
+
+    secret = _fake_secret("k")
+    line = TextLine(f"API_KEY={secret}", 0.99, (110 / 540, 240 / 960, 320 / 540, 120 / 960))
+    empty = ImageText(540, 960, ())
+    seen: list[str] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del start_s, end_s, every
+        name = Path(path).name
+        seen.append(name)
+        if name == "IMG_1234.mov":
+            return [
+                (0.0, empty),
+                (0.5, ImageText(540, 960, (line,))),
+                (1.0, ImageText(540, 960, (line,))),
+                (1.5, empty),
+            ]
+        pytest.fail(f"unexpected source read for talking_head project: {name}")
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    out, result = render(root)
+
+    assert seen == ["IMG_1234.mov"]
+    sb = result.to_dict()["screen_blur"]
+    assert sb["measured"] is True
+    assert len(sb["regions"]) == 1
+    assert sb["regions"][0]["source"] == "broll-camname"
+    # Frame 30 (1.0 s, inside the secret window): yellow box is blurred to blue.
+    assert_colour(synth.picture_pixels(out, 30)[520:680, 260:820], (0, 0, 255))
+    # Frame 5 (0.17 s, outside the secret window): yellow box stays visible.
+    assert_colour(synth.picture_pixels(out, 5)[520:680, 260:820], (255, 255, 0))

@@ -258,7 +258,7 @@ def test_public_verify_forwards_options_without_transition_windows(monkeypatch) 
     implementation.assert_called_once_with(
         "render.mp4", edl="edit.json", source=["main=source.mov"], asr="none", asr_model="local",
         loudness_target=-16, strict=True, report="report.json", artifacts="artifacts",
-        detail="full", platform="none", loudness="note",
+        detail="full", platform="none", loudness="note", screen_text=False,
     )
 
 

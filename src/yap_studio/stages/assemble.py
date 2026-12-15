@@ -125,6 +125,15 @@ def _allowed_screen_text(snapshot: AssemblySnapshot) -> frozenset[str]:
     return frozenset(entry["text_sha256"] for entry in plan["dropped"])
 
 
+def _screen_ranges(
+    root: Path, timeline: ResolvedTimeline, project: Any
+) -> list[tuple[float, float]]:
+    """Return output-second ranges where a screen is shown in this assembly."""
+    from yap_studio.screen_blur import regions as screen_blur_regions
+
+    return screen_blur_regions.screen_ranges(root, timeline, project=project)
+
+
 def _brief_hashes(source: Any) -> dict[str, str | None]:
     """Return sha256 hex digests for brief files, or None when absent."""
     brief_files = (
@@ -2004,6 +2013,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                                 loudness_target=policy.get("integrated_lufs", -14), detail="full",
                                 project_dir=brief_root,
                                 allowed_text=_allowed_screen_text(snapshot),
+                                screen_ranges=_screen_ranges(retained, timeline, context.project),
                                 **({"click_audio": str(click_stem)}
                                    if click_stem is not None else {}),
                                 **({"words_audio": str(words_stem)}

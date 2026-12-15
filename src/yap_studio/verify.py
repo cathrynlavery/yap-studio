@@ -603,21 +603,63 @@ def _pixel_box(
     return [x, y, w, h]
 
 
+def _project_screen_ranges(root: Path) -> list[tuple[float, float]] | None:
+    from yap_studio.errors import YapError
+    from yap_studio.project.status import ProjectContext
+    from yap_studio.screen_blur import regions
+
+    try:
+        context = ProjectContext(root)
+        timeline = context.resolved_timeline()
+        return regions.screen_ranges(root, timeline, project=context.project)
+    except (YapError, OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def _check_privacy_secret(
     media_path: Path,
     info: ffmpeg.MediaInfo,
     *,
     allowed_text: frozenset[str] | None = None,
     secrets: Literal["check", "advise"] = "check",
+    screen_text: bool = False,
+    screen_ranges: Sequence[tuple[float, float]] | None = None,
 ) -> tuple[list[Finding], dict[str, object]]:
+    from yap_studio.checks.brief_checks import _project_root_for
     from yap_studio.screen_blur import reader, regions
 
     reason = reader.unavailable_reason()
     if reason is not None:
         return [], {"ran": False, "reason": f"screen text not read: {reason}"}
 
+    read_windows: list[tuple[float, float | None]]
+    if screen_ranges is not None:
+        merged_ranges = regions._merge_ranges(screen_ranges)
+        if not merged_ranges:
+            return [], {"ran": False, "reason": "no screen shown in this video"}
+        read_windows = list(merged_ranges)
+    elif screen_text:
+        read_windows = [(0.0, None)]
+    else:
+        root = _project_root_for(media_path)
+        if root is None:
+            return [], {
+                "ran": False,
+                "reason": "not a project video; pass --secrets to read screen text",
+            }
+        resolved = _project_screen_ranges(root)
+        if resolved is None:
+            read_windows = [(0.0, None)]
+        elif not resolved:
+            return [], {"ran": False, "reason": "no screen shown in this video"}
+        else:
+            read_windows = list(resolved)
+
+    range_batches: list[tuple[float, float | None, list[tuple[float, reader.ImageText]]]] = []
     try:
-        frames = reader.read_video(media_path)
+        for start_s, end_s in read_windows:
+            batch = reader.read_video(media_path, start_s=start_s, end_s=end_s)
+            range_batches.append((start_s, end_s, batch))
     except reader.ScreenTextReadError as exc:
         if secrets == "advise":
             plain = str(exc.args[0]) if exc.args else reader._READ_FAILED_MESSAGE
@@ -625,58 +667,70 @@ def _check_privacy_secret(
         raise
 
     coverage: dict[str, object] = {"ran": True, "reason": None}
-    if not frames:
+    if not any(batch for _, _, batch in range_batches):
         return [], coverage
 
     allowed = _allowed_screen_text(media_path, allowed_text)
-    width = frames[0][1].width
-    height = frames[0][1].height
-    matched_samples = regions.match_frames(frames, allowed=allowed)
-
     duration_s = info.video_duration_s or info.duration_s
     if duration_s is None and info.video_frames and info.fps and info.fps > 0:
         duration_s = float(info.video_frames / info.fps)
-    if duration_s is None or duration_s <= 0:
-        duration_s = max(t for t, _ in frames) + regions.DEFAULT_EVERY
 
-    merged = regions.merge(
-        matched_samples,
-        duration_s=duration_s,
-        width=width,
-        height=height,
-    )
     severity: Literal["fail", "warn"] = "warn" if secrets == "advise" else "fail"
     findings: list[Finding] = []
-    for group in merged:
-        kind = group["kind"]
-        start_s = float(group["start_s"])
-        end_s = float(group["end_s"])
-        x, y, w, h = _pixel_box(group["box"], width, height)
-        message = (
-            f"Readable secret ({kind}) on screen from "
-            f"{format_time(start_s)} to {format_time(end_s)}."
-        )
-        if secrets == "advise":
-            message += " Assembly blurs detected secrets, or add a blur box if needed."
-        findings.append(
-            Finding(
-                "privacy.secret",
-                severity,
-                message,
-                time_s=start_s,
-                suggested_action=(
-                    f"Blur it: yap-studio blur add PROJECT "
-                    f"--start {_seconds_arg(start_s)} --end {_seconds_arg(end_s)} "
-                    f"--box {x} {y} {w} {h}, then run again."
-                ),
-                evidence={
-                    "kind": kind,
-                    "start_s": start_s,
-                    "end_s": end_s,
-                    "box": [x, y, w, h],
-                },
+    for _, end_s, range_frames in range_batches:
+        if not range_frames:
+            continue
+        width = range_frames[0][1].width
+        height = range_frames[0][1].height
+        matched_samples = regions.match_frames(range_frames, allowed=allowed)
+        max_t = max(t for t, _ in range_frames)
+        if end_s is None:
+            range_duration = (
+                duration_s
+                if duration_s is not None and duration_s > 0
+                else max_t + regions.DEFAULT_EVERY
             )
+        elif duration_s is not None and duration_s > 0 and max_t <= duration_s:
+            range_duration = min(end_s, duration_s)
+        else:
+            range_duration = max(end_s, max_t)
+
+        merged = regions.merge(
+            matched_samples,
+            duration_s=range_duration,
+            width=width,
+            height=height,
         )
+        for group in merged:
+            kind = group["kind"]
+            start_s = float(group["start_s"])
+            group_end_s = float(group["end_s"])
+            x, y, w, h = _pixel_box(group["box"], width, height)
+            message = (
+                f"Readable secret ({kind}) on screen from "
+                f"{format_time(start_s)} to {format_time(group_end_s)}."
+            )
+            if secrets == "advise":
+                message += " Assembly blurs detected secrets, or add a blur box if needed."
+            findings.append(
+                Finding(
+                    "privacy.secret",
+                    severity,
+                    message,
+                    time_s=start_s,
+                    suggested_action=(
+                        f"Blur it: yap-studio blur add PROJECT "
+                        f"--start {_seconds_arg(start_s)} --end {_seconds_arg(group_end_s)} "
+                        f"--box {x} {y} {w} {h}, then run again."
+                    ),
+                    evidence={
+                        "kind": kind,
+                        "start_s": start_s,
+                        "end_s": group_end_s,
+                        "box": [x, y, w, h],
+                    },
+                )
+            )
     return findings, coverage
 
 
@@ -693,6 +747,7 @@ def verify(
     detail: Literal["summary", "full"] = "summary",
     platform: Literal["none", "youtube", "shorts", "tiktok", "reels"] = "none",
     loudness: Literal["check", "note"] = "check",
+    screen_text: bool = False,
 ) -> dict:
     """Verify a finished render and return a pinned JSON-friendly report.
 
@@ -711,11 +766,13 @@ def verify(
         loudness: check warns when integrated loudness or true peak miss their limits;
             note reports them as information for an intermediate render whose loudness
             is set when the video is assembled. Part-to-part loudness checks are unchanged.
+        screen_text: Read on-screen text in every distinct frame to check for secrets when the
+            file is not in a project.
     """
     return _verify(
         media, edl=edl, source=source, asr=asr, asr_model=asr_model,
         loudness_target=loudness_target, strict=strict, report=report, artifacts=artifacts,
-        detail=detail, platform=platform, loudness=loudness,
+        detail=detail, platform=platform, loudness=loudness, screen_text=screen_text,
     )
 
 
@@ -732,6 +789,7 @@ def _verify(
     detail: Literal["summary", "full"] = "summary",
     platform: Literal["none", "youtube", "shorts", "tiktok", "reels"] = "none",
     loudness: Literal["check", "note"] = "check",
+    screen_text: bool = False,
     *,
     transitions: Sequence[TransitionWindow | Mapping[str, Any]] | None = None,
     click_audio: str | Path | None = None,
@@ -739,6 +797,7 @@ def _verify(
     project_dir: str | Path | None = None,
     allowed_text: frozenset[str] | None = None,
     secrets: Literal["check", "advise"] = "check",
+    screen_ranges: Sequence[tuple[float, float]] | None = None,
 ) -> dict:
     """Verify internal transition windows while retaining every audio join check."""
     del strict  # Exit policy belongs to report.exit_code; keep this public parameter.
@@ -1126,7 +1185,12 @@ def _verify(
                     coverage["taste.rules"] = taste_check.coverage
 
             privacy_findings, coverage["privacy.secret"] = _check_privacy_secret(
-                media_path, info, allowed_text=allowed_text, secrets=secrets,
+                media_path,
+                info,
+                allowed_text=allowed_text,
+                secrets=secrets,
+                screen_text=screen_text,
+                screen_ranges=screen_ranges,
             )
             findings.extend(privacy_findings)
 

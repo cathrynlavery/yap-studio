@@ -57,6 +57,7 @@ def test_verify_registry_keeps_public_parameters_without_transitions() -> None:
         "platform": {"type": "string", "enum": ["none", "youtube", "shorts", "tiktok", "reels"],
                      "default": "none"},
         "loudness": {"type": "string", "enum": ["check", "note"], "default": "check"},
+        "screen_text": {"type": "boolean", "default": False},
     }
     assert op.fn is verify
     assert list(inspect.signature(verify).parameters) == list(expected)
@@ -184,6 +185,8 @@ def test_cli_covers_every_registry_parameter() -> None:
         assert param.name in actions
         if param.name == "media":
             assert actions[param.name].option_strings == []
+        elif param.name == "screen_text":
+            assert "--secrets" in actions[param.name].option_strings
         else:
             assert f"--{param.name.replace('_', '-')}" in actions[param.name].option_strings
 

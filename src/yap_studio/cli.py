@@ -104,6 +104,7 @@ def _verify(args: argparse.Namespace) -> int:
             report=args.report,
             artifacts=args.artifacts,
             detail=args.detail,
+            screen_text=args.screen_text,
         )
     except YapError as exc:
         if args.json:
@@ -2006,6 +2007,15 @@ def _parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--report", metavar="PATH")
     verify_parser.add_argument("--artifacts", metavar="DIR")
     verify_parser.add_argument("--detail", choices=("summary", "full"), default="summary")
+    verify_parser.add_argument(
+        "--secrets",
+        dest="screen_text",
+        action="store_true",
+        help=(
+            "read on-screen text in every distinct frame to check for secrets "
+            "on a standalone video"
+        ),
+    )
     verify_parser.set_defaults(func=_verify)
     review_parser = subparsers.add_parser(
         "review", help="review a render and leave timed comments",

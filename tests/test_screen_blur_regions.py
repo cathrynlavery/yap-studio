@@ -26,11 +26,13 @@ from yap_studio.screen_blur.regions import (
     blur_drop,
     blur_list,
     detect_source,
+    is_screen_media,
     load_plan,
     merge,
     picture_regions,
     region_id,
     save_plan,
+    screen_ranges,
 )
 from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 
@@ -466,7 +468,7 @@ def test_picture_regions_scans_sources_respects_video_type_and_skips_dropped(
     cut = root / "cut/cut.mp4"
     cut.parent.mkdir(parents=True, exist_ok=True)
     cut.write_bytes(b"cut-video")
-    rel_vid = root / "broll/demo.mp4"
+    rel_vid = root / "broll/screencast-demo.mp4"
     rel_vid.parent.mkdir(parents=True, exist_ok=True)
     rel_vid.write_bytes(b"insert-video")
     abs_img = tmp_path / "retained/slide.png"
@@ -488,7 +490,7 @@ def test_picture_regions_scans_sources_respects_video_type_and_skips_dropped(
         if p.name == "cut.mp4":
             line = TextLine(cut_secret, 0.99, (0.1, 0.1, 0.4, 0.04))
             return [(1.0, ImageText(1080, 1920, (line,)))]
-        if p.name == "demo.mp4":
+        if p.name == "screencast-demo.mp4":
             line = TextLine(vid_secret, 0.99, (0.2, 0.2, 0.3, 0.05))
             return [(3.0, ImageText(1920, 1080, (line,)))]
         if p.name == "slide.png":
@@ -502,7 +504,7 @@ def test_picture_regions_scans_sources_respects_video_type_and_skips_dropped(
         _media_element(
             "ins-1",
             "insert",
-            "broll/demo.mp4",
+            "broll/screencast-demo.mp4",
             start_frame=60,
             end_frame=120,
             in_s=2.0,
@@ -521,7 +523,7 @@ def test_picture_regions_scans_sources_respects_video_type_and_skips_dropped(
     # Used windows: cut whole, ins-1 [2.0, 2.0 + 2*1.5 = 5.0], ovl-1 still whole.
     assert seen_calls == [
         ("cut.mp4", 0.0, None),
-        ("demo.mp4", 2.0, 5.0),
+        ("screencast-demo.mp4", 2.0, 5.0),
         ("slide.png", 0.0, None),
     ]
 
@@ -609,7 +611,7 @@ def test_blur_list_add_and_drop_operations(
     cut = root / "cut/cut.mp4"
     cut.parent.mkdir(parents=True, exist_ok=True)
     cut.write_bytes(b"cut-video")
-    clip = root / "broll/clip.mp4"
+    clip = root / "broll/screencast-clip.mp4"
     clip.parent.mkdir(parents=True, exist_ok=True)
     clip.write_bytes(b"broll-video")
     still = root / "broll/page.png"
@@ -631,7 +633,7 @@ def test_blur_list_add_and_drop_operations(
                 (1.0, ImageText(1080, 1920, (line,))),
                 (1.5, ImageText(1080, 1920, ())),
             ]
-        if name == "clip.mp4":
+        if name == "screencast-clip.mp4":
             # Clip is used at [10.0, 16.0] with speed=2.0 on output [3.0, 6.0].
             # Match at t=10.0 holds to t=11.0; padded by 1/30 s -> mapped to output [3.0, ~3.5167].
             line = TextLine(clip_secret, 0.99, (0.2, 0.2, 0.3, 0.05))
@@ -651,7 +653,7 @@ def test_blur_list_add_and_drop_operations(
             _media_element(
                 "ins-1",
                 "insert",
-                "broll/clip.mp4",
+                "broll/screencast-clip.mp4",
                 start_frame=90,
                 end_frame=180,
                 in_s=10.0,
@@ -783,3 +785,184 @@ def test_operations_are_registry_ready_and_imports_stay_light() -> None:
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
+
+
+def _write_catalog(config_root: Path, entries: list[tuple[str, str, int]]) -> None:
+    """Write a validated media catalog with (sha256, media_type, size) video entries."""
+    assets = config_root / "assets"
+    assets.mkdir(parents=True, exist_ok=True)
+    items = [
+        {
+            "id": f"m{idx}",
+            "sha256": digest,
+            "bytes": size,
+            "kind": "video",
+            "media_type": media_type,
+            "media_type_by": "agent",
+            "format": "mov,mp4",
+            "codec": "h264",
+            "width": 1920,
+            "height": 1080,
+            "rotation": 0,
+            "orientation": "horizontal",
+            "duration_s": 5.0,
+            "fps": "30/1",
+            "variable_frame_rate": False,
+            "color_transfer": "bt709",
+            "hdr": None,
+            "has_audio": False,
+            "camera": None,
+            "provenance": {"kind": "own", "source": None, "license": None, "url": None},
+            "locations": [],
+            "added_at": "2026-01-01T00:00:00Z",
+            "description": None,
+            "decisions": [],
+            "next_decision": 1,
+            "sheet": None,
+            "speech": None,
+        }
+        for idx, (digest, media_type, size) in enumerate(entries, 1)
+    ]
+    (assets / "catalog.json").write_text(
+        json.dumps(
+            {
+                "schema": "yap-studio/media-catalog@1",
+                "next_id": len(items) + 1,
+                "items": items,
+                "index": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_detection_and_screen_ranges_skip_camera_clips_and_read_screen_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", str(tmp_path / "config"))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = _write_project(tmp_path / "proj", video_type="talking_head")
+    cut = root / "cut/cut.mp4"
+    cut.parent.mkdir(parents=True, exist_ok=True)
+    cut.write_bytes(b"cut-video")
+
+    broll = root / "broll"
+    broll.mkdir()
+    unknown_cam_name = broll / "IMG_1234.mov"
+    unknown_cam_name.write_bytes(b"uncataloged-video-bytes")
+    catalog_sr = broll / "opaque_name.mp4"
+    catalog_sr.write_bytes(b"catalog-screen-recording-bytes")
+    catalog_cam = broll / "Screen Recording camera.mp4"
+    catalog_cam.write_bytes(b"catalog-camera-clip-bytes")
+    still = broll / "slide.png"
+    still.write_bytes(b"still-image-bytes")
+
+    catalog_sr_bytes = catalog_sr.read_bytes()
+    catalog_cam_bytes = catalog_cam.read_bytes()
+    _write_catalog(
+        tmp_path / "config",
+        [
+            (
+                hashlib.sha256(catalog_sr_bytes).hexdigest(),
+                "screen_recording",
+                len(catalog_sr_bytes),
+            ),
+            (
+                hashlib.sha256(catalog_cam_bytes).hexdigest(),
+                "clip",
+                len(catalog_cam_bytes),
+            ),
+        ],
+    )
+
+    # Known camera clip in catalog is skipped; uncataloged video (even IMG_1234.mov) fails safe.
+    assert is_screen_media(root, {"path": "broll/Screen Recording camera.mp4"}) is False
+    assert is_screen_media(root, {"path": "broll/IMG_1234.mov"}) is True
+    assert is_screen_media(root, {"path": "broll/opaque_name.mp4"}) is True
+    assert is_screen_media(root, {"path": "broll/slide.png"}) is True
+
+    secret_cat = _fake_key("1")
+    secret_unknown = _fake_key("2")
+    secret_still = _fake_key("3")
+    seen_files: list[str] = []
+
+    def fake_read_video(
+        path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5
+    ) -> list[tuple[float, ImageText]]:
+        del start_s, end_s, every
+        name = Path(path).name
+        seen_files.append(name)
+        if name == "opaque_name.mp4":
+            line = TextLine(secret_cat, 0.99, (0.1, 0.1, 0.4, 0.05))
+            return [(0.5, ImageText(1280, 720, (line,)))]
+        if name == "IMG_1234.mov":
+            line = TextLine(secret_unknown, 0.99, (0.1, 0.2, 0.4, 0.05))
+            return [(0.5, ImageText(1280, 720, (line,)))]
+        if name == "slide.png":
+            line = TextLine(secret_still, 0.99, (0.1, 0.3, 0.4, 0.05))
+            return [(0.0, ImageText(1280, 720, (line,)))]
+        pytest.fail(f"known camera clip or cut should not be read: {name}")
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    timeline = ResolvedTimeline(
+        elements=(
+            _media_element(
+                "ins-cat-cam",
+                "insert",
+                "broll/Screen Recording camera.mp4",
+                start_frame=0,
+                end_frame=60,
+            ),
+            _media_element(
+                "ins-unknown",
+                "insert",
+                "broll/IMG_1234.mov",
+                start_frame=180,
+                end_frame=240,
+            ),
+            _media_element(
+                "ins-cat", "insert", "broll/opaque_name.mp4", start_frame=60, end_frame=120
+            ),
+            _media_element(
+                "ovl-still", "overlay", "broll/slide.png", start_frame=90, end_frame=150
+            ),
+        ),
+        findings=(),
+        snapped_anchors=(),
+        total_frames=300,
+        end_hold_frames=0,
+    )
+
+    # screen_ranges merges overlapping [2, 4) and [3, 5) into (2.0, 5.0), sorted before (6.0, 8.0).
+    assert screen_ranges(root, timeline) == [(2.0, 5.0), (6.0, 8.0)]
+
+    detected = picture_regions(root, timeline, cut=cut)
+    assert detected["measured"] is True
+    assert seen_files == ["IMG_1234.mov", "opaque_name.mp4", "slide.png"]
+    assert [r.source for r in detected["regions"]] == ["ins-unknown", "ins-cat", "ovl-still"]
+
+    # Timeline with only known catalog camera clips has no screen ranges.
+    cam_only = ResolvedTimeline(
+        elements=(
+            _media_element(
+                "ins-cat-cam",
+                "insert",
+                "broll/Screen Recording camera.mp4",
+                start_frame=0,
+                end_frame=60,
+            ),
+        ),
+        findings=(),
+        snapped_anchors=(),
+        total_frames=120,
+        end_hold_frames=0,
+    )
+    assert screen_ranges(root, cam_only) == []
+
+    # screen_recording project covers the whole video (including end hold).
+    _write_project(root, video_type="screen_recording")
+    sr_timeline = ResolvedTimeline((), (), (), total_frames=180, end_hold_frames=30)
+    assert screen_ranges(root, sr_timeline) == [(0.0, 7.0)]
