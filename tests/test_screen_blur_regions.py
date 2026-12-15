@@ -1575,3 +1575,141 @@ def test_blur_drop_cropped_region_records_also_sha256_and_passes_verify(
     by_visible = picture_regions(root, timeline, cut=cut)
     assert by_visible["regions"] == []
     assert by_visible["dropped"] == [region.id]
+
+
+def test_screen_recording_webcam_fit_maps_into_letterbox_without_clipping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from yap_studio import ffmpeg
+
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = tmp_path / "webcam-fit-blur"
+    (root / "takes").mkdir(parents=True)
+    (root / "cut").mkdir(parents=True)
+
+    take = root / "takes/t1.mov"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1920x1080:r=30:d=2",
+            "-frames:v",
+            "60",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(take),
+        ],
+        timeout_s=30,
+    )
+    cut = root / "cut/cut.mp4"
+    cut.write_bytes(b"cut-video-placeholder")
+
+    project_path = root / "project.json"
+    webcam_project = Project(
+        name="demo",
+        takes=(Take(id="t1", path="takes/t1.mov", crop_x=0.5, webcam="takes/cam.mp4"),),
+        video_type="screen_recording",
+        shape="vertical",
+    )
+    project_path.write_text(
+        json.dumps(webcam_project.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    (root / "cut/spans.json").write_text(
+        json.dumps(
+            {
+                "sources": {"t1": "../takes/t1.mov"},
+                "fps": "30/1",
+                "segments": [{"source": "t1", "start": "0", "end": "2"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    secret = "s" + "k-test-" + "W1e2B3c4A5m6F7i8T9a0B1c2D3e4"
+    left_line = TextLine(
+        f"API_KEY={secret}",
+        0.99,
+        (20 / 1920, 300 / 1080, 900 / 1920, 50 / 1080),
+    )
+    calls: list[tuple[Path, float, float | None, tuple[int, int] | None]] = []
+
+    def fake_read_video(
+        path: Path | str,
+        *,
+        start_s: float = 0.0,
+        end_s: float | None = None,
+        every: float = 0.5,
+        frames: tuple[int, int] | None = None,
+    ) -> list[tuple[float, ImageText]]:
+        del every
+        p = Path(path).resolve()
+        calls.append((p, start_s, end_s, frames))
+        if p == take.resolve():
+            return [
+                (0.0, ImageText(1920, 1080, ())),
+                (0.5, ImageText(1920, 1080, (left_line,))),
+                (1.0, ImageText(1920, 1080, (left_line,))),
+                (1.5, ImageText(1920, 1080, ())),
+            ]
+        return [(start_s, ImageText(1080, 1920, ()))]
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    timeline = ResolvedTimeline((), (), (), 60, 0)
+    fit_result = picture_regions(root, timeline, cut=cut)
+    assert fit_result["measured"] is True
+    # Fit take places the full 1920x1080 source inside the letterbox: not clipped, no cut read.
+    assert calls == [(take.resolve(), 0.0, None, (0, 60))]
+    assert len(fit_result["regions"]) == 1
+    fit_region = fit_result["regions"][0]
+    assert fit_region.source == "cut"
+    assert fit_region.visible_sha256 == ()
+
+    pad = max(6.0, 0.3 * 50)
+    fit_scale = 0.5625
+    band_y0 = 656.25
+    band_y1 = band_y0 + 607.5
+    bx, by, bw, bh = fit_region.box
+    assert 0.0 < bx and bx + bw <= 1.0
+    assert band_y0 / 1920 <= by and by + bh <= band_y1 / 1920
+    assert bx == pytest.approx((20 - pad) * fit_scale / 1080, abs=2 / 1080)
+    assert by == pytest.approx((band_y0 + (300 - pad) * fit_scale) / 1920, abs=2 / 1920)
+    assert bw == pytest.approx((900 + 2 * pad) * fit_scale / 1080, abs=2 / 1080)
+    assert bh == pytest.approx((50 + 2 * pad) * fit_scale / 1920, abs=2 / 1920)
+
+    # Same line on a cover take (without webcam) maps to the cover crop and clips at the left edge.
+    cover_project = Project(
+        name="demo",
+        takes=(Take(id="t1", path="takes/t1.mov", crop_x=0.5),),
+        video_type="screen_recording",
+        shape="vertical",
+    )
+    project_path.write_text(
+        json.dumps(cover_project.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    calls.clear()
+    cover_result = picture_regions(root, timeline, cut=cut)
+    assert cover_result["measured"] is True
+    # Take OCR hits the cache; clipped cover box now triggers a cut read for visible_sha256.
+    assert len(calls) == 1
+    assert calls[0][0] == cut.resolve()
+    assert len(cover_result["regions"]) == 1
+    cover_region = cover_result["regions"][0]
+    cover_scale = 1920 / 1080
+    crop_x0 = (1920 * cover_scale - 1080) * 0.5
+    assert cover_region.box[0] == 0.0
+    assert cover_region.box[1] == pytest.approx((300 - pad) * cover_scale / 1920, abs=1e-6)
+    assert cover_region.box[2] == pytest.approx(
+        ((20 + 900 + pad) * cover_scale - crop_x0) / 1080, abs=1e-6
+    )
+    assert cover_region.box[3] == pytest.approx((50 + 2 * pad) * cover_scale / 1920, abs=1e-6)

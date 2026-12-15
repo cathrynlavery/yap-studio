@@ -7,9 +7,10 @@ import os
 import shutil
 import wave
 from collections import Counter
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, replace
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -17,6 +18,7 @@ import pytest
 import synth
 
 from yap_studio import audio, ffmpeg, hdr, receipt, transcript, video
+from yap_studio.canvas import canvas
 from yap_studio.captions import CaptionWord, build_phrases, caption_layout_settings
 from yap_studio.edl import load_edit_list
 from yap_studio.errors import DependencyError, ValidationError
@@ -26,6 +28,7 @@ from yap_studio.project.model import (
     Anchor,
     Edit,
     ProjectFileError,
+    Take,
     Word,
     Words,
     load_cut_words,
@@ -2523,3 +2526,109 @@ def test_cut_snapshots_brief_before_rendering_when_edited_mid_cut(
     assert current_brief.hook == "Changed mid-cut"
     assert not current_brief.approved
     assert json.loads((root / "plans/brief.json").read_bytes())["revision"] == 2
+
+
+def test_take_geometry_and_picture_filter_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frame = canvas("vertical")
+
+    cover_take = Take(id="t1", path="takes/t1.mp4", crop_x=0.5)
+    cover = cut_stage.take_geometry(cover_take, frame, 1920, 1080)
+    assert isinstance(cover, cut_stage.TakeGeometry)
+    with pytest.raises(FrozenInstanceError):
+        cover.mode = "fit"  # type: ignore[misc]
+    assert cover.mode == "cover"
+    assert cover.scale == pytest.approx(1920 / 1080)
+    assert cover.width == pytest.approx(1920 * (1920 / 1080))
+    assert cover.height == pytest.approx(1920.0)
+    assert cover.x == pytest.approx(-(1920 * (1920 / 1080) - 1080) * 0.5)
+    assert cover.y == pytest.approx(0.0)
+
+    fit_take = Take(id="t1", path="takes/t1.mp4", crop_x=0.5, webcam="takes/cam.mp4")
+    fit = cut_stage.take_geometry(fit_take, frame, 1920, 1080)
+    assert fit.mode == "fit"
+    assert fit.scale == pytest.approx(0.5625)
+    assert fit.width == pytest.approx(1080.0)
+    assert fit.height == pytest.approx(607.5)
+    assert fit.x == pytest.approx(0.0)
+    assert fit.y == pytest.approx(656.25)
+
+    recorded_vfs: list[str] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> None:
+        del kwargs
+        recorded_vfs.append(cmd[cmd.index("-vf") + 1])
+
+    monkeypatch.setattr(ffmpeg, "run", fake_run)
+    monkeypatch.setattr(ffmpeg, "probe", lambda *_a, **_kw: SimpleNamespace(video_frames=30))
+
+    piece = cut_stage.Piece(
+        segment_id="s1",
+        take="t1",
+        src_t0=Fraction(0),
+        src_t1=Fraction(1),
+        src_f0=0,
+        src_f1=30,
+        out_f0=0,
+        n_frames=30,
+        sample_start=0,
+        sample_end=48_000,
+        words=(),
+        notes=(),
+        listen_in=False,
+        listen_out=False,
+    )
+
+    def make_plan(take: Take, *, width: int | None = 1920, height: int | None = 1080) -> Any:
+        info = SimpleNamespace(
+            width=width,
+            height=height,
+            duration_s=1.0,
+            color_space="bt709",
+            format_name="mov,mp4",
+            video_start_s=0.0,
+            video_first_frame_s=0.0,
+            video_index=0,
+            video_offset_s=0.0,
+        )
+        return SimpleNamespace(
+            media={"t1": info},
+            context=SimpleNamespace(project=SimpleNamespace(takes=(take,), shape="vertical")),
+            sources={"t1": tmp_path / "takes/t1.mp4"},
+        )
+
+    cut_stage._picture(piece, make_plan(cover_take), tmp_path / "cover.mp4", hdr=None)
+    cut_stage._picture(piece, make_plan(fit_take), tmp_path / "fit.mp4", hdr=None)
+    cut_stage._picture(
+        piece, make_plan(fit_take, width=None, height=None), tmp_path / "fit-missing-dims.mp4",
+        hdr=None,
+    )
+
+    assert (
+        "scale=1080:1920:force_original_aspect_ratio=increase:force_divisible_by=2:out_range=tv,"
+        "crop=1080:1920:x=(iw-ow)*0.500000000:y=(ih-oh)/2"
+    ) in recorded_vfs[0]
+    expected_fit_vf = (
+        "scale=1080:1920:force_original_aspect_ratio=decrease:force_divisible_by=2:out_range=tv,"
+        "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=black"
+    )
+    assert expected_fit_vf in recorded_vfs[1]
+    assert expected_fit_vf in recorded_vfs[2]
+
+    # Verify _picture follows take_geometry(...).mode directly rather than checking take.webcam.
+    seen_dims: list[tuple[int, int]] = []
+
+    def forced_fit(take: Take, canvas_frame: Any, src_w: int, src_h: int) -> cut_stage.TakeGeometry:
+        del take, canvas_frame
+        seen_dims.append((src_w, src_h))
+        return cut_stage.TakeGeometry("fit", 0.5625, 1080.0, 607.5, 0.0, 656.25)
+
+    monkeypatch.setattr(cut_stage, "take_geometry", forced_fit)
+    cut_stage._picture(piece, make_plan(cover_take), tmp_path / "override.mp4", hdr=None)
+    cut_stage._picture(
+        piece, make_plan(cover_take, width=None, height=1080), tmp_path / "fallback.mp4", hdr=None,
+    )
+    assert expected_fit_vf in recorded_vfs[3]
+    assert expected_fit_vf in recorded_vfs[4]
+    assert seen_dims == [(1920, 1080), (1080, 1920)]

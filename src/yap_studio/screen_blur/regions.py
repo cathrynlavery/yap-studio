@@ -655,35 +655,37 @@ def save_plan(root: Path | str, plan: Mapping[str, Any]) -> dict[str, Any]:
 
 def _map_take_box_to_canvas(
     box: Sequence[float],
+    take: Any,
+    frame: Any,
     src_w: int,
     src_h: int,
-    dst_w: int,
-    dst_h: int,
-    crop_x: float,
 ) -> tuple[tuple[float, float, float, float], bool] | None:
+    from yap_studio.stages.cut import take_geometry
+
     bx, by, bw, bh = box
-    scale = max(dst_w / src_w, dst_h / src_h)
-    scaled_w = src_w * scale
-    scaled_h = src_h * scale
-    x0 = (scaled_w - dst_w) * crop_x
-    y0 = (scaled_h - dst_h) / 2.0
-    raw_x1 = bx * scaled_w - x0
-    raw_y1 = by * scaled_h - y0
-    raw_x2 = (bx + bw) * scaled_w - x0
-    raw_y2 = (by + bh) * scaled_h - y0
-    x1 = max(0.0, min(float(dst_w), raw_x1))
-    y1 = max(0.0, min(float(dst_h), raw_y1))
-    x2 = max(0.0, min(float(dst_w), raw_x2))
-    y2 = max(0.0, min(float(dst_h), raw_y2))
+    geom = take_geometry(take, frame, src_w, src_h)
+    raw_x1 = bx * geom.width + geom.x
+    raw_y1 = by * geom.height + geom.y
+    raw_x2 = (bx + bw) * geom.width + geom.x
+    raw_y2 = (by + bh) * geom.height + geom.y
+    x1 = max(0.0, min(float(frame.width), raw_x1))
+    y1 = max(0.0, min(float(frame.height), raw_y1))
+    x2 = max(0.0, min(float(frame.width), raw_x2))
+    y2 = max(0.0, min(float(frame.height), raw_y2))
     if x2 <= x1 or y2 <= y1:
         return None
     clipped = (
         raw_x1 < -1e-6
         or raw_y1 < -1e-6
-        or raw_x2 > float(dst_w) + 1e-6
-        or raw_y2 > float(dst_h) + 1e-6
+        or raw_x2 > float(frame.width) + 1e-6
+        or raw_y2 > float(frame.height) + 1e-6
     )
-    return (x1 / dst_w, y1 / dst_h, (x2 - x1) / dst_w, (y2 - y1) / dst_h), clipped
+    return (
+        x1 / frame.width,
+        y1 / frame.height,
+        (x2 - x1) / frame.width,
+        (y2 - y1) / frame.height,
+    ), clipped
 
 
 def _scan_screen_recording_takes(
@@ -710,7 +712,7 @@ def _scan_screen_recording_takes(
         return None
 
     frame = canvas(project.shape)
-    crops = {take.id: float(take.crop_x) for take in project.takes}
+    takes = {take.id: take for take in project.takes}
     take_sources: dict[str, tuple[Path, int, int, str]] = {}
     for piece in plan.segments:
         source_id = piece.source_id
@@ -718,7 +720,7 @@ def _scan_screen_recording_takes(
             source_id is None
             or source_id not in spans.sources
             or spans.sources[source_id].path is None
-            or source_id not in crops
+            or source_id not in takes
         ):
             return None
         if source_id not in take_sources:
@@ -738,13 +740,11 @@ def _scan_screen_recording_takes(
     for piece in plan.segments:
         assert piece.source_id is not None
         take_path, sw, sh, take_sha = take_sources[piece.source_id]
-        crop_x = crops[piece.source_id]
+        take = takes[piece.source_id]
         src_start_s = piece.src_f0 / FPS
         src_end_s = piece.src_f1 / FPS
         for item in detect_source(take_path, frames=(piece.src_f0, piece.src_f1)):
-            mapped_box = _map_take_box_to_canvas(
-                item["box"], sw, sh, frame.width, frame.height, crop_x
-            )
+            mapped_box = _map_take_box_to_canvas(item["box"], take, frame, sw, sh)
             if mapped_box is None:
                 continue
             box, clipped = mapped_box
