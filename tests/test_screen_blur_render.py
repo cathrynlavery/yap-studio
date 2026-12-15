@@ -917,7 +917,7 @@ def test_screen_recording_cropped_take_secret_delogo_on_cut_base(
 
     out, result = render(root)
 
-    assert seen == [("t1.mov", (0, 90)), ("cut.mp4", None)]
+    assert seen == [("t1.mov", (0, 90)), ("t1.mov", (29, 61)), ("cut.mp4", None)]
     graph = (root / "work/picture.ffgraph").read_text(encoding="utf-8")
     assert (
         "pad=iw+4:ih+4:2:2,fillborders=left=2:right=2:top=2:bottom=2:mode=smear,delogo=x=2:y="

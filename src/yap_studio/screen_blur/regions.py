@@ -22,15 +22,17 @@ from yap_studio.screen_blur import patterns, reader
 if TYPE_CHECKING:
     from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 
-VERSION = 4
+VERSION = 5
 DEFAULT_EVERY = 0.5
 FPS = 30.0
 _MAX_BRIDGE_S = 0.5
 _FRAME_PAD_S = 1.0 / FPS
 _EDGE_MARGIN = 0.01
+_MIN_FRAGMENT_CHARS = 12
 PLAN_FILE = "plans/screen-blur.json"
 PLAN_SCHEMA = "yap-studio/screen-blur@1"
 _CACHE_SCHEMA = "yap-studio/screen-text-cache@1"
+_FRAGMENTS_CACHE_SCHEMA = "yap-studio/screen-text-fragments-cache@1"
 _CHUNK_SIZE = 1024 * 1024
 _PICTURE_KINDS = frozenset({"insert", "overlay", "background"})
 _IMAGE_SUFFIXES = frozenset(
@@ -147,6 +149,53 @@ def _touches_frame_edge(box: tuple[float, float, float, float]) -> bool:
     )
 
 
+def _normalize_text(text: str) -> str:
+    return "".join(text.casefold().split())
+
+
+def _line_hits(
+    line: reader.TextLine,
+    *,
+    allowed: frozenset[str] = frozenset(),
+) -> list[tuple[str, int, int, str]]:
+    """Return collapsed (kind, start, end, digest) secret hits for one text line."""
+    hits = patterns.find_secrets(line.text)
+    if _touches_frame_edge(line.box):
+        hits.extend(
+            ("edge_fragment", span_start, span_end)
+            for span_start, span_end in patterns.edge_token_spans(line.text)
+        )
+    if not hits:
+        return []
+    hashed_hits = [
+        (
+            kind,
+            span_start,
+            span_end,
+            patterns.text_sha256(line.text[span_start:span_end]),
+        )
+        for kind, span_start, span_end in hits
+    ]
+    if allowed:
+        allowed_spans = [
+            (span_start, span_end)
+            for _, span_start, span_end, digest in hashed_hits
+            if digest in allowed
+        ]
+        hashed_hits = [
+            hit
+            for hit in hashed_hits
+            if hit[3] not in allowed
+            and not any(
+                hit[1] < a_end and a_start < hit[2]
+                for a_start, a_end in allowed_spans
+            )
+        ]
+    if not hashed_hits:
+        return []
+    return _collapse_line_hits(hashed_hits)
+
+
 def match_frames(
     frames: Sequence[tuple[float, reader.ImageText]],
     *,
@@ -159,39 +208,8 @@ def match_frames(
     for sample_t, image_text in frames:
         frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
         for line in image_text.lines:
-            hits = patterns.find_secrets(line.text)
-            if _touches_frame_edge(line.box):
-                hits.extend(
-                    ("edge_fragment", span_start, span_end)
-                    for span_start, span_end in patterns.edge_token_spans(line.text)
-                )
-            if not hits:
-                continue
-            hashed_hits = [
-                (
-                    kind,
-                    span_start,
-                    span_end,
-                    patterns.text_sha256(line.text[span_start:span_end]),
-                )
-                for kind, span_start, span_end in hits
-            ]
-            if allowed:
-                allowed_spans = [
-                    (span_start, span_end)
-                    for _, span_start, span_end, digest in hashed_hits
-                    if digest in allowed
-                ]
-                hashed_hits = [
-                    hit
-                    for hit in hashed_hits
-                    if hit[3] not in allowed
-                    and not any(
-                        hit[1] < a_end and a_start < hit[2]
-                        for a_start, a_end in allowed_spans
-                    )
-                ]
-            if not hashed_hits:
+            line_hits = _line_hits(line, allowed=allowed)
+            if not line_hits:
                 continue
             nx, ny, nw, nh = line.box
             pixel_box = (
@@ -200,7 +218,7 @@ def match_frames(
                 nw * image_text.width,
                 nh * image_text.height,
             )
-            for kind, _, _, digest in _collapse_line_hits(hashed_hits):
+            for kind, _, _, digest in line_hits:
                 frame_matches.append((kind, digest, pixel_box))
         matched_samples.append((sample_t, frame_matches))
     return matched_samples
@@ -396,8 +414,7 @@ def _read_cache(target: Path) -> list[dict[str, Any]] | None:
     return data["regions"]
 
 
-def _write_cache(target: Path, regions: list[dict[str, Any]]) -> None:
-    payload = {"schema": _CACHE_SCHEMA, "version": VERSION, "regions": regions}
+def _write_json_cache(target: Path, payload: Mapping[str, Any]) -> None:
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -419,6 +436,130 @@ def _write_cache(target: Path, regions: list[dict[str, Any]]) -> None:
                 temporary.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+def _write_cache(target: Path, regions: list[dict[str, Any]]) -> None:
+    _write_json_cache(target, {"schema": _CACHE_SCHEMA, "version": VERSION, "regions": regions})
+
+
+def _fragments_cache_path(
+    helper_digest: str,
+    take_sha256: str,
+    take_frames: tuple[int, int],
+    cut_sha256: str,
+    out_start_s: float,
+    out_end_s: float,
+    source_text_sha256: str,
+    mapped_box: Sequence[float],
+) -> Path:
+    key_parts = [
+        _FRAGMENTS_CACHE_SCHEMA,
+        helper_digest,
+        take_sha256,
+        [take_frames[0], take_frames[1]],
+        cut_sha256,
+        round(float(out_start_s), 6),
+        round(float(out_end_s), 6),
+        source_text_sha256,
+        [round(float(coord), 6) for coord in mapped_box],
+        VERSION,
+    ]
+    key = hashlib.sha256(
+        json.dumps(key_parts, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return cache_dir("screen-text") / f"{key}.json"
+
+
+def _read_fragments_cache(target: Path) -> tuple[str, ...] | None:
+    try:
+        data = json.loads(target.read_bytes())
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != _FRAGMENTS_CACHE_SCHEMA
+        or data.get("version") != VERSION
+    ):
+        return None
+    raw_hashes = data.get("hashes")
+    if not isinstance(raw_hashes, list) or not all(
+        isinstance(item, str) and _HEX64_RE.fullmatch(item) is not None for item in raw_hashes
+    ):
+        return None
+    return tuple(raw_hashes)
+
+
+def _write_fragments_cache(target: Path, hashes: Sequence[str]) -> None:
+    _write_json_cache(
+        target,
+        {"schema": _FRAGMENTS_CACHE_SCHEMA, "version": VERSION, "hashes": list(hashes)},
+    )
+
+
+def _visible_fragment_hashes(
+    take_path: Path | str,
+    take_frames: tuple[int, int],
+    cut_path: Path | str,
+    out_start_s: float,
+    out_end_s: float,
+    source_text_sha256: str,
+    mapped_box: Sequence[float],
+    *,
+    take_sha256: str | None = None,
+    cut_sha256: str | None = None,
+) -> tuple[str, ...]:
+    """Return sorted visible cut-fragment hashes that are >=12-char substrings of the source hit."""
+    if take_frames[1] <= take_frames[0] or out_end_s <= out_start_s:
+        return ()
+    take_source = paths.validate_input(take_path)
+    cut_source = paths.validate_input(cut_path)
+    take_digest = _sha256_file(take_source) if take_sha256 is None else take_sha256
+    cut_digest = _sha256_file(cut_source) if cut_sha256 is None else cut_sha256
+    helper_digest = hashlib.sha256(reader.helper_source().read_bytes()).hexdigest()
+    cache_file = _fragments_cache_path(
+        helper_digest,
+        take_digest,
+        take_frames,
+        cut_digest,
+        out_start_s,
+        out_end_s,
+        source_text_sha256,
+        mapped_box,
+    )
+    cached = _read_fragments_cache(cache_file)
+    if cached is not None:
+        return cached
+
+    take_samples = reader.read_video(take_source, frames=take_frames)
+    source_texts: set[str] = set()
+    for _, image_text in take_samples:
+        for line in image_text.lines:
+            for _, span_start, span_end, digest in _line_hits(line):
+                if digest == source_text_sha256:
+                    normalized = _normalize_text(line.text[span_start:span_end])
+                    if normalized:
+                        source_texts.add(normalized)
+
+    found: set[str] = set()
+    if source_texts:
+        cut_samples = reader.read_video(cut_source, start_s=out_start_s, end_s=out_end_s)
+        for _, image_text in cut_samples:
+            for line in image_text.lines:
+                if not _same_row_overlap(mapped_box, line.box):
+                    continue
+                for _, span_start, span_end, digest in _line_hits(line):
+                    if digest == source_text_sha256:
+                        continue
+                    fragment = _normalize_text(line.text[span_start:span_end])
+                    if len(fragment) < _MIN_FRAGMENT_CHARS:
+                        continue
+                    if any(fragment in source_text for source_text in source_texts):
+                        found.add(digest)
+
+    source_texts.clear()
+    result = tuple(sorted(found))
+    _write_fragments_cache(cache_file, result)
+    return result
 
 
 def detect_source(
@@ -737,6 +878,7 @@ def _scan_screen_recording_takes(
             take_sources[source_id] = (take_path, info.width, info.height, take_sha)
 
     mapped: list[Region] = []
+    cut_sha: str | None = None
     for piece in plan.segments:
         assert piece.source_id is not None
         take_path, sw, sh, take_sha = take_sources[piece.source_id]
@@ -758,17 +900,22 @@ def _scan_screen_recording_takes(
             out_end_s = round((piece.out_f0 + (clamped_end * FPS - piece.src_f0)) / FPS, 6)
             visible_sha256: tuple[str, ...] = ()
             if clipped and cut.is_file() and out_end_s > out_start_s:
-                cut_hits = detect_source(cut, start_s=out_start_s, end_s=out_end_s)
-                visible_sha256 = tuple(
-                    sorted(
-                        {
-                            cut_item["text_sha256"]
-                            for cut_item in cut_hits
-                            if cut_item["text_sha256"] != item["text_sha256"]
-                            and _same_row_overlap(box, cut_item["box"])
-                        }
+                reg_f0 = max(piece.src_f0, math.floor(clamped_start * FPS))
+                reg_f1 = min(piece.src_f1, math.ceil(clamped_end * FPS))
+                if reg_f1 > reg_f0:
+                    if cut_sha is None:
+                        cut_sha = _sha256_file(paths.validate_input(cut))
+                    visible_sha256 = _visible_fragment_hashes(
+                        take_path,
+                        (reg_f0, reg_f1),
+                        cut,
+                        out_start_s,
+                        out_end_s,
+                        item["text_sha256"],
+                        box,
+                        take_sha256=take_sha,
+                        cut_sha256=cut_sha,
                     )
-                )
             mapped.append(
                 Region(
                     id=region_id(take_sha, item["text_sha256"], out_start_s),

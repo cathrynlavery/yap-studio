@@ -323,7 +323,7 @@ def test_detect_source_caches_without_raw_text_and_handles_stills(
         ]
 
     monkeypatch.setattr(reader, "read_video", fake_read_video)
-    assert regions.VERSION >= 4
+    assert regions.VERSION >= 5
 
     first = detect_source(clip, start_s=1.0, end_s=3.0)
     second = detect_source(clip, start_s=1.0, end_s=3.0)
@@ -1177,12 +1177,13 @@ def test_screen_recording_reads_take_before_crop_maps_box_and_times(
         (take.resolve(), 0.0, None, (0, 30)),
         (take.resolve(), 0.0, None, (60, 150)),
     ]
-    # Clipped crossing_line also checks cut in its output window to record visible_sha256.
-    assert len(calls) == 3
-    assert calls[2][0] == cut.resolve()
-    assert calls[2][1] == pytest.approx(1.5 - 1 / 30, abs=1e-5)
-    assert calls[2][2] == pytest.approx(3.0 + 1 / 30, abs=1e-5)
-    assert calls[2][3] is None
+    # Clipped crossing_line also reads its source frames and cut window to link visible_sha256.
+    assert len(calls) == 4
+    assert calls[2] == (take.resolve(), 0.0, None, (74, 121))
+    assert calls[3][0] == cut.resolve()
+    assert calls[3][1] == pytest.approx(1.5 - 1 / 30, abs=1e-5)
+    assert calls[3][2] == pytest.approx(3.0 + 1 / 30, abs=1e-5)
+    assert calls[3][3] is None
 
     # Offscreen line is dropped; crossing line is mapped and clipped to [0, 1080] x [0, 1920].
     assert len(result["regions"]) == 1
@@ -1700,9 +1701,10 @@ def test_screen_recording_webcam_fit_maps_into_letterbox_without_clipping(
     calls.clear()
     cover_result = picture_regions(root, timeline, cut=cut)
     assert cover_result["measured"] is True
-    # Take OCR hits the cache; clipped cover box now triggers a cut read for visible_sha256.
-    assert len(calls) == 1
-    assert calls[0][0] == cut.resolve()
+    # Take OCR hits the cache; clipped cover box reads region frames and cut for visible_sha256.
+    assert len(calls) == 2
+    assert calls[0] == (take.resolve(), 0.0, None, (14, 46))
+    assert calls[1][0] == cut.resolve()
     assert len(cover_result["regions"]) == 1
     cover_region = cover_result["regions"][0]
     cover_scale = 1920 / 1080
@@ -1713,3 +1715,283 @@ def test_screen_recording_webcam_fit_maps_into_letterbox_without_clipping(
         ((20 + 900 + pad) * cover_scale - crop_x0) / 1080, abs=1e-6
     )
     assert cover_region.box[3] == pytest.approx((50 + 2 * pad) * cover_scale / 1920, abs=1e-6)
+
+    # Second call hits both the region cache and the visible-fragment cache.
+    calls.clear()
+    cover_cached = picture_regions(root, timeline, cut=cut)
+    assert cover_cached == cover_result
+    assert calls == []
+
+
+def test_blur_drop_same_line_cropped_false_positive_keeps_real_key_blurred_and_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import synth
+
+    from yap_studio import ffmpeg
+    from yap_studio.verify import _verify, verify
+
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(cache_root))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = tmp_path / "same-line-cropped-proj"
+    (root / "takes").mkdir(parents=True)
+    (root / "cut").mkdir(parents=True)
+    (root / "final").mkdir(parents=True)
+
+    take = root / "takes/t1.mov"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=1920x1080:r=30:d=3",
+            "-frames:v",
+            "90",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(take),
+        ],
+        timeout_s=30,
+    )
+    cut = root / "cut/cut.mp4"
+    cut.write_bytes(b"same-line-cut-video")
+    final_video = synth.calib_source(root / "final/demo.mov", seconds=2, size="160x90")
+
+    project = Project(
+        name="demo",
+        takes=(Take(id="t1", path="takes/t1.mov", crop_x=0.5),),
+        video_type="screen_recording",
+        shape="vertical",
+    )
+    (root / "project.json").write_text(
+        json.dumps(project.to_dict(), indent=2) + "\n", encoding="utf-8"
+    )
+    (root / "cut/spans.json").write_text(
+        json.dumps(
+            {
+                "sources": {"t1": "../takes/t1.mov"},
+                "fps": "30/1",
+                "segments": [{"source": "t1", "start": "0", "end": "3"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    fp_secret = "s" + "k-test-" + "F1p2A3l4S5e6P7o8S9i0T1i2V3e4"
+    fp_full = f"API_KEY={fp_secret}"
+    fp_fragment = "S5e6P7o8" + "S9i0T1i2" + "V3e4"
+    real_key = "s" + "k-test-" + "R9e8A7l6K5e4Y3v2A1l0U9e8X7z6"
+    assert patterns.find_secrets(fp_fragment) == []
+    assert patterns.edge_token_spans(fp_fragment) == [(0, len(fp_fragment))]
+
+    take_line = TextLine(
+        f"{fp_full} {real_key}",
+        0.99,
+        (120 / 1920, 300 / 1080, 1200 / 1920, 44 / 1080),
+    )
+    cut_line = TextLine(f"{fp_fragment} {real_key}", 0.99, (0.0, 0.28, 0.85, 0.04))
+
+    def fake_read_video(
+        path: Path | str,
+        *,
+        start_s: float = 0.0,
+        end_s: float | None = None,
+        every: float = 0.5,
+        frames: tuple[int, int] | None = None,
+    ) -> list[tuple[float, ImageText]]:
+        del end_s, every, frames
+        p = Path(path).resolve()
+        if p == take.resolve():
+            return [
+                (0.0, ImageText(1920, 1080, ())),
+                (1.0, ImageText(1920, 1080, (take_line,))),
+                (1.5, ImageText(1920, 1080, (take_line,))),
+                (2.0, ImageText(1920, 1080, ())),
+            ]
+        if p == cut.resolve():
+            return [(start_s, ImageText(1080, 1920, (cut_line,)))]
+        if p == final_video.resolve():
+            return [
+                (0.0, ImageText(1080, 1920, ())),
+                (1.0, ImageText(1080, 1920, (cut_line,))),
+                (1.5, ImageText(1080, 1920, ())),
+            ]
+        return []
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+    timeline = ResolvedTimeline((), (), (), 90, 0)
+    monkeypatch.setattr(
+        "yap_studio.project.status.ProjectContext.resolved_timeline",
+        lambda self, **kwargs: timeline,
+    )
+
+    initial = picture_regions(root, timeline, cut=cut)
+    assert len(initial["regions"]) == 2
+    by_hash = {region.text_sha256: region for region in initial["regions"]}
+    fp_hash = patterns.text_sha256(fp_full)
+    real_hash = patterns.text_sha256(real_key)
+    fp_fragment_hash = patterns.text_sha256(fp_fragment)
+    assert set(by_hash) == {fp_hash, real_hash}
+
+    fp_region = by_hash[fp_hash]
+    real_region = by_hash[real_hash]
+    assert fp_region.visible_sha256 == (fp_fragment_hash,)
+    assert real_region.visible_sha256 == ()
+
+    dropped = blur_drop(str(root), fp_region.id)
+    assert dropped["dropped"] == [
+        {
+            "id": fp_region.id,
+            "text_sha256": fp_hash,
+            "also_sha256": [fp_fragment_hash],
+        }
+    ]
+
+    # Real key stays active (still blurred); only the false-positive region is dropped.
+    after_drop = picture_regions(root, timeline, cut=cut)
+    assert [region.id for region in after_drop["regions"]] == [real_region.id]
+    assert after_drop["dropped"] == [fp_region.id]
+
+    # Verify with the plan's allowed hashes still FAILS on the real key.
+    plan = load_plan(root)
+    allowed = regions.dropped_hashes(plan)
+    assert allowed == frozenset({fp_hash, fp_fragment_hash})
+    assert real_hash not in allowed
+
+    via_plan = verify(str(final_video), asr="none", loudness="note")
+    assert via_plan["checks"]["privacy.secret"]["status"] == "fail"
+    plan_findings = [row for row in via_plan["findings"] if row["check"] == "privacy.secret"]
+    assert len(plan_findings) == 1
+    assert plan_findings[0]["evidence"]["kind"] == "key"
+
+    via_explicit = _verify(
+        str(final_video),
+        asr="none",
+        loudness="note",
+        screen_text=True,
+        allowed_text=allowed,
+    )
+    assert via_explicit["checks"]["privacy.secret"]["status"] == "fail"
+    explicit_findings = [
+        row for row in via_explicit["findings"] if row["check"] == "privacy.secret"
+    ]
+    assert len(explicit_findings) == 1
+    assert explicit_findings[0]["evidence"]["kind"] == "key"
+
+    # Cache files must never hold any raw fake-key text.
+    cache_files = list((cache_root / "screen-text").glob("*.json"))
+    assert len(cache_files) >= 2
+    for cache_file in cache_files:
+        raw = cache_file.read_text(encoding="utf-8")
+        lowered = raw.lower()
+        for forbidden in (fp_secret, fp_fragment, real_key, "api_key", "sk-test"):
+            assert forbidden.lower() not in lowered
+
+
+def test_visible_fragment_requires_at_least_12_normalized_chars_and_caches_hashes_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_root = tmp_path / "cache"
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(cache_root))
+
+    take = tmp_path / "take.mp4"
+    take.write_bytes(b"take-bytes")
+    cut = tmp_path / "cut.mp4"
+    cut.write_bytes(b"cut-bytes")
+
+    secret = "s" + "k-test-" + "A1b2C3d4E5f6G7h8I9j0"
+    full_text = f"API_KEY={secret}"
+    source_hash = patterns.text_sha256(full_text)
+
+    short_key = "s" + "k-test-" + "A1b"  # 11 normalized chars (< 12)
+    short_ws_assignment = "API_KEY = " + "s" + "k"  # 12 raw chars, 10 normalized chars (< 12)
+    valid_mid_fragment = "s" + "k-test-" + "A1b2"  # 12 normalized chars (both ends cropped)
+    assert len(regions._normalize_text(short_key)) == 11
+    assert len(regions._normalize_text(short_ws_assignment)) == 10
+    assert len(regions._normalize_text(valid_mid_fragment)) == 12
+    assert patterns.find_secrets(short_key) != []
+    assert patterns.find_secrets(short_ws_assignment) != []
+    assert patterns.find_secrets(valid_mid_fragment) != []
+
+    take_line = TextLine(full_text, 0.99, (0.1, 0.3, 0.6, 0.04))
+    cut_short_key_line = TextLine(short_key, 0.99, (0.0, 0.28, 0.3, 0.04))
+    cut_short_ws_line = TextLine(short_ws_assignment, 0.99, (0.0, 0.28, 0.3, 0.04))
+    cut_valid_line = TextLine(valid_mid_fragment.lower(), 0.99, (0.0, 0.28, 0.3, 0.04))
+    mapped_box = (0.0, 0.26, 0.6, 0.08)
+
+    calls: list[Path] = []
+
+    def fake_read_video(
+        path: Path | str,
+        *,
+        start_s: float = 0.0,
+        end_s: float | None = None,
+        every: float = 0.5,
+        frames: tuple[int, int] | None = None,
+    ) -> list[tuple[float, ImageText]]:
+        del end_s, every, frames
+        p = Path(path).resolve()
+        calls.append(p)
+        if p == take.resolve():
+            return [(1.0, ImageText(1920, 1080, (take_line,)))]
+        if p == cut.resolve():
+            return [
+                (
+                    start_s,
+                    ImageText(
+                        1080,
+                        1920,
+                        (cut_short_key_line, cut_short_ws_line, cut_valid_line),
+                    ),
+                )
+            ]
+        return []
+
+    monkeypatch.setattr(reader, "read_video", fake_read_video)
+
+    first = regions._visible_fragment_hashes(
+        take, (30, 60), cut, 1.0, 2.0, source_hash, mapped_box
+    )
+    assert first == (patterns.text_sha256(valid_mid_fragment),)
+    assert patterns.text_sha256(short_key) not in first
+    assert patterns.text_sha256(short_ws_assignment) not in first
+    assert calls == [take.resolve(), cut.resolve()]
+
+    # Second call hits the fragments cache without calling read_video.
+    calls.clear()
+    second = regions._visible_fragment_hashes(
+        take, (30, 60), cut, 1.0, 2.0, source_hash, mapped_box
+    )
+    assert second == first
+    assert calls == []
+
+    # Cache file contains only 64-hex hashes and zero raw key text.
+    cache_files = list((cache_root / "screen-text").glob("*.json"))
+    assert len(cache_files) == 1
+    raw = cache_files[0].read_text(encoding="utf-8")
+    payload = json.loads(raw)
+    assert payload == {
+        "schema": regions._FRAGMENTS_CACHE_SCHEMA,
+        "version": regions.VERSION,
+        "hashes": [patterns.text_sha256(valid_mid_fragment)],
+    }
+    lowered = raw.lower()
+    for forbidden in (secret, short_key, valid_mid_fragment, "api_key", "sk-test"):
+        assert forbidden.lower() not in lowered
+
+    # Bumping VERSION invalidates the fragments cache.
+    monkeypatch.setattr(regions, "VERSION", regions.VERSION + 1)
+    third = regions._visible_fragment_hashes(
+        take, (30, 60), cut, 1.0, 2.0, source_hash, mapped_box
+    )
+    assert third == first
+    assert calls == [take.resolve(), cut.resolve()]
