@@ -115,19 +115,19 @@ def test_region_frozen_and_to_dict() -> None:
 
 def test_merge_consecutive_samples_and_union_box() -> None:
     d1 = patterns.text_sha256(_fake_key("1"))
-    d2 = patterns.text_sha256(_fake_key("2"))
     samples = [
         (1.0, [("key", d1, (100.0, 200.0, 200.0, 40.0))]),
-        (1.5, [("assignment", d2, (110.0, 204.0, 210.0, 40.0))]),
+        (1.5, [("key", d1, (110.0, 204.0, 210.0, 40.0))]),
         (2.0, [("key", d1, (105.0, 198.0, 205.0, 40.0))]),
+        (2.5, []),
     ]
     merged = merge(samples, every=0.5, duration_s=10.0, width=1000, height=500)
     assert len(merged) == 1
     region = merged[0]
     assert region["kind"] == "key"
     assert region["text_sha256"] == d1
-    assert region["start_s"] == 0.5
-    assert region["end_s"] == 2.5
+    assert region["start_s"] == pytest.approx(1.0 - 1 / 30, abs=1e-5)
+    assert region["end_s"] == pytest.approx(2.5 + 1 / 30, abs=1e-5)
     # Height is 40 -> pad = max(6, 12) = 12 on every side.
     # Union: x1=100-12=88, y1=198-12=186, x2=320+12=332, y2=244+12=256.
     assert region["box"] == pytest.approx([88 / 1000, 186 / 500, 244 / 1000, 70 / 500])
@@ -136,8 +136,9 @@ def test_merge_consecutive_samples_and_union_box() -> None:
 def test_merge_one_missed_sample_bridges_and_two_sample_gap_splits() -> None:
     digest = patterns.text_sha256(_fake_key("3"))
     box = (200.0, 100.0, 150.0, 20.0)
-    # 0.5 is missed (1-sample gap) -> bridges 0.0 and 1.0 into [0.0, 1.5].
-    # 1.5 and 2.0 are missed (2-sample gap) -> 2.5 starts a new group [2.0, 3.0].
+    # 0.5 is missed (1 unmatched frame, hold 0.5 s <= 0.5 s) -> bridges 0.0 and 1.0 into [0.0, 1.5].
+    # 1.5 and 2.0 are missed (2 unmatched frames) -> 2.5 starts a new group.
+    # 3.0 is missed with a 0.8 s hold (> 0.5 s) -> 3.8 starts a third group.
     samples = [
         (0.0, [("key", digest, box)]),
         (0.5, []),
@@ -145,11 +146,66 @@ def test_merge_one_missed_sample_bridges_and_two_sample_gap_splits() -> None:
         (1.5, []),
         (2.0, []),
         (2.5, [("key", digest, box)]),
+        (3.0, []),
+        (3.8, [("key", digest, box)]),
+        (4.2, []),
     ]
     merged = merge(samples, every=0.5, duration_s=10.0, width=1000, height=500)
+    assert len(merged) == 3
+    assert merged[0]["start_s"] == 0.0
+    assert merged[0]["end_s"] == pytest.approx(1.5 + 1 / 30, abs=1e-5)
+    assert merged[1]["start_s"] == pytest.approx(2.5 - 1 / 30, abs=1e-5)
+    assert merged[1]["end_s"] == pytest.approx(3.0 + 1 / 30, abs=1e-5)
+    assert merged[2]["start_s"] == pytest.approx(3.8 - 1 / 30, abs=1e-5)
+    assert merged[2]["end_s"] == pytest.approx(4.2 + 1 / 30, abs=1e-5)
+
+
+def test_merge_brief_three_frame_window_covers_hold_plus_one_frame() -> None:
+    digest = patterns.text_sha256(_fake_key("f"))
+    box = (100.0, 100.0, 200.0, 30.0)
+    # Decimated stream for a 3-frame flash on frames 20..22 of a 30 fps 1.5 s clip.
+    decimated = [
+        (0.0, []),
+        (0.5, []),
+        (round(20 / 30, 6), [("key", digest, box)]),
+        (round(23 / 30, 6), []),
+        (round(38 / 30, 6), []),
+    ]
+    merged_decimated = merge(decimated, duration_s=1.5, width=1000, height=500)
+    assert len(merged_decimated) == 1
+    assert merged_decimated[0]["start_s"] == pytest.approx(19 / 30, abs=1e-5)
+    assert merged_decimated[0]["end_s"] == pytest.approx(24 / 30, abs=1e-5)
+
+    # Matching on each individual frame 20, 21, 22 gives the exact same window.
+    per_frame = [
+        (0.0, []),
+        (0.5, []),
+        (round(20 / 30, 6), [("key", digest, box)]),
+        (round(21 / 30, 6), [("key", digest, box)]),
+        (round(22 / 30, 6), [("key", digest, box)]),
+        (round(23 / 30, 6), []),
+    ]
+    merged_per_frame = merge(per_frame, duration_s=1.5, width=1000, height=500)
+    assert len(merged_per_frame) == 1
+    assert merged_per_frame[0]["start_s"] == pytest.approx(19 / 30, abs=1e-5)
+    assert merged_per_frame[0]["end_s"] == pytest.approx(24 / 30, abs=1e-5)
+
+
+def test_merge_keeps_distinct_hashes_separate_even_when_overlapping() -> None:
+    d1 = patterns.text_sha256(_fake_key("1"))
+    d2 = patterns.text_sha256(_fake_key("2"))
+    same_box = (100.0, 200.0, 200.0, 40.0)
+    samples = [
+        (0.5, [("key", d1, same_box), ("key", d2, same_box)]),
+        (1.0, [("key", d1, same_box), ("key", d2, same_box)]),
+        (1.5, []),
+    ]
+    merged = merge(samples, duration_s=3.0, width=1000, height=500)
     assert len(merged) == 2
-    assert (merged[0]["start_s"], merged[0]["end_s"]) == (0.0, 1.5)
-    assert (merged[1]["start_s"], merged[1]["end_s"]) == (2.0, 3.0)
+    assert {item["text_sha256"] for item in merged} == {d1, d2}
+    for item in merged:
+        assert item["start_s"] == pytest.approx(0.5 - 1 / 30, abs=1e-5)
+        assert item["end_s"] == pytest.approx(1.5 + 1 / 30, abs=1e-5)
 
 
 def test_merge_non_overlapping_boxes_stay_apart() -> None:
@@ -182,14 +238,17 @@ def test_merge_padding_and_clamping_at_frame_and_time_bounds() -> None:
     # Small height (10 px -> 0.3*10=3 < 6) uses minimum 6 px pad; top-left clamps to 0.
     # Tall height (50 px -> 0.3*50=15 > 6) uses 15 px pad; bottom-right clamps to (width, height).
     samples = [
-        (0.2, [("key", digest, (2.0, 3.0, 50.0, 10.0))]),
+        (0.02, [("key", digest, (2.0, 3.0, 50.0, 10.0))]),
+        (0.5, []),
         (1.8, [("key", digest, (960.0, 460.0, 38.0, 50.0))]),
     ]
     merged = merge(samples, every=0.5, duration_s=2.0, width=1000, height=500)
     assert len(merged) == 2
-    assert (merged[0]["start_s"], merged[0]["end_s"]) == (0.0, 0.7)
+    assert merged[0]["start_s"] == 0.0
+    assert merged[0]["end_s"] == pytest.approx(0.5 + 1 / 30, abs=1e-5)
     assert merged[0]["box"] == pytest.approx([0.0, 0.0, 58.0 / 1000, 19.0 / 500])
-    assert (merged[1]["start_s"], merged[1]["end_s"]) == (1.3, 2.0)
+    assert merged[1]["start_s"] == pytest.approx(1.8 - 1 / 30, abs=1e-5)
+    assert merged[1]["end_s"] == 2.0
     assert merged[1]["box"] == pytest.approx([945.0 / 1000, 445.0 / 500, 55.0 / 1000, 55.0 / 500])
 
 
@@ -242,9 +301,11 @@ def test_detect_source_caches_without_raw_text_and_handles_stills(
         return [
             (1.0, ImageText(1000, 500, (line,))),
             (1.5, ImageText(1000, 500, (line,))),
+            (2.0, ImageText(1000, 500, ())),
         ]
 
     monkeypatch.setattr(reader, "read_video", fake_read_video)
+    assert regions.VERSION >= 2
 
     first = detect_source(clip, start_s=1.0, end_s=3.0)
     second = detect_source(clip, start_s=1.0, end_s=3.0)
@@ -253,8 +314,8 @@ def test_detect_source_caches_without_raw_text_and_handles_stills(
     assert len(first) == 1
     assert first[0]["id"].startswith("sb-")
     assert first[0]["kind"] == "assignment"
-    assert first[0]["start_s"] == 0.5
-    assert first[0]["end_s"] == 2.0
+    assert first[0]["start_s"] == pytest.approx(1.0 - 1 / 30, abs=1e-5)
+    assert first[0]["end_s"] == pytest.approx(2.0 + 1 / 30, abs=1e-5)
 
     # Cache files must never hold the raw matched secret text.
     cache_files = list((cache_root / "screen-text").glob("*.json"))
@@ -488,6 +549,56 @@ def test_picture_regions_scans_sources_respects_video_type_and_skips_dropped(
     assert [r.source for r in talking["regions"]] == ["ins-1", "ovl-1"]
 
 
+def test_picture_regions_two_secrets_same_line_dropping_one_keeps_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+
+    root = _write_project(tmp_path / "proj", video_type="screen_recording")
+    cut = root / "cut/cut.mp4"
+    cut.parent.mkdir(parents=True, exist_ok=True)
+    cut.write_bytes(b"two-secret-cut")
+
+    secret_a = _fake_key("a")
+    secret_b = _fake_key("b")
+    line = TextLine(f"{secret_a} {secret_b}", 0.99, (0.1, 0.2, 0.6, 0.05))
+    empty = ImageText(1280, 720, ())
+
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1280, 720, (line,))),
+            (1.0, ImageText(1280, 720, (line,))),
+            (1.5, empty),
+        ],
+    )
+    timeline = ResolvedTimeline((), (), (), 120, 0)
+    monkeypatch.setattr(
+        "yap_studio.project.status.ProjectContext.resolved_timeline",
+        lambda self, **kwargs: timeline,
+    )
+
+    initial = picture_regions(root, timeline, cut=cut)
+    assert len(initial["regions"]) == 2
+    by_hash = {region.text_sha256: region for region in initial["regions"]}
+    assert set(by_hash) == {patterns.text_sha256(secret_a), patterns.text_sha256(secret_b)}
+    region_a = by_hash[patterns.text_sha256(secret_a)]
+    region_b = by_hash[patterns.text_sha256(secret_b)]
+    assert region_a.id != region_b.id
+
+    blur_drop(str(root), region_a.id)
+    after = picture_regions(root, timeline, cut=cut)
+    assert [region.id for region in after["regions"]] == [region_b.id]
+    assert after["dropped"] == [region_a.id]
+
+    listed = blur_list(str(root))
+    dropped_by_id = {item["id"]: item["dropped"] for item in listed["regions"]}
+    assert dropped_by_id == {region_a.id: True, region_b.id: False}
+
+
 def test_blur_list_add_and_drop_operations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -515,12 +626,19 @@ def test_blur_list_add_and_drop_operations(
         name = Path(path).name
         if name == "cut.mp4":
             line = TextLine(cut_secret, 0.99, (0.1, 0.1, 0.3, 0.04))
-            return [(1.0, ImageText(1080, 1920, (line,)))]
+            return [
+                (0.0, ImageText(1080, 1920, ())),
+                (1.0, ImageText(1080, 1920, (line,))),
+                (1.5, ImageText(1080, 1920, ())),
+            ]
         if name == "clip.mp4":
             # Clip is used at [10.0, 16.0] with speed=2.0 on output [3.0, 6.0].
-            # Match at t=10.0 merges to [9.5, 10.5]; mapped -> clamped [3.0, 3.25].
+            # Match at t=10.0 holds to t=11.0; padded by 1/30 s -> mapped to output [3.0, ~3.5167].
             line = TextLine(clip_secret, 0.99, (0.2, 0.2, 0.3, 0.05))
-            return [(10.0, ImageText(1920, 1080, (line,)))]
+            return [
+                (10.0, ImageText(1920, 1080, (line,))),
+                (11.0, ImageText(1920, 1080, ())),
+            ]
         if name == "page.png":
             line = TextLine(still_secret, 0.99, (0.1, 0.2, 0.4, 0.05))
             return [(0.0, ImageText(1000, 1000, (line,)))]
@@ -557,8 +675,10 @@ def test_blur_list_add_and_drop_operations(
     assert listed["added"] == []
     by_source = {item["source"]: item for item in listed["regions"]}
     assert set(by_source) == {"cut", "ins-1", "bg-1"}
-    assert by_source["cut"]["video_s"] == [0.5, 1.5]
-    assert by_source["ins-1"]["video_s"] == [3.0, 3.25]
+    assert by_source["cut"]["video_s"] == pytest.approx([1.0 - 1 / 30, 1.5 + 1 / 30], abs=1e-5)
+    assert by_source["ins-1"]["video_s"] == pytest.approx(
+        [3.0, 3.0 + (1.0 + 1 / 30) / 2.0], abs=1e-5
+    )
     assert by_source["bg-1"]["video_s"] == [6.0, 8.0]
     assert all(item["dropped"] is False for item in listed["regions"])
 

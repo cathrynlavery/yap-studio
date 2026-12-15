@@ -323,14 +323,19 @@ def test_screen_recording_cut_blur_and_zoom_from_cut(
 
     secret = _fake_secret("z")
     line = TextLine(f"API_KEY={secret}", 0.99, (430 / 1080, 850 / 1920, 220 / 1080, 120 / 1920))
-    # Samples at 1.0 s and 1.5 s merge with every=0.5 into [0.5, 2.0] (frames 15..60).
+    empty = ImageText(1080, 1920, ())
+    # Kept frames at 0.5..1.5 s hold through 2.0 s (frames 15..60), then clear at 2.0 s.
     monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
     monkeypatch.setattr(
         reader,
         "read_video",
         lambda *_args, **_kwargs: [
+            (0.0, empty),
+            (0.5, ImageText(1080, 1920, (line,))),
             (1.0, ImageText(1080, 1920, (line,))),
             (1.5, ImageText(1080, 1920, (line,))),
+            (2.0, empty),
+            (2.5, empty),
         ],
     )
 

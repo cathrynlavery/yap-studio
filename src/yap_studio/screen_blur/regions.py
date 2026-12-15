@@ -22,9 +22,11 @@ from yap_studio.screen_blur import patterns, reader
 if TYPE_CHECKING:
     from yap_studio.stages.timeline import ResolvedElement, ResolvedTimeline
 
-VERSION = 1
+VERSION = 2
 DEFAULT_EVERY = 0.5
 FPS = 30.0
+_MAX_BRIDGE_S = 0.5
+_FRAME_PAD_S = 1.0 / FPS
 PLAN_FILE = "plans/screen-blur.json"
 PLAN_SCHEMA = "yap-studio/screen-blur@1"
 _CACHE_SCHEMA = "yap-studio/screen-text-cache@1"
@@ -75,7 +77,8 @@ class _Group:
     kind: str
     text_sha256: str
     first_t: float
-    last_t: float
+    last_end_t: float
+    last_index: int
     x1: float
     y1: float
     x2: float
@@ -98,6 +101,80 @@ def _intersects(a: tuple[float, float, float, float], b: tuple[float, float, flo
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 
 
+def _collapse_line_hits(
+    hits: Sequence[tuple[str, int, int, str]],
+) -> list[tuple[str, int, int, str]]:
+    """Keep one highest-priority widest hit per overlapping character span on a line."""
+    if len(hits) <= 1:
+        return list(hits)
+    ordered = sorted(
+        enumerate(hits),
+        key=lambda item: (-(item[1][2] - item[1][1]), item[0]),
+    )
+    kept: list[tuple[int, tuple[str, int, int, str]]] = []
+    for index, hit in ordered:
+        _, start, end, _ = hit
+        if any(start < k_end and k_start < end for _, (_, k_start, k_end, _) in kept):
+            continue
+        kept.append((index, hit))
+    kept.sort(key=lambda item: (item[1][1], item[0]))
+    return [hit for _, hit in kept]
+
+
+def match_frames(
+    frames: Sequence[tuple[float, reader.ImageText]],
+    *,
+    allowed: frozenset[str] = frozenset(),
+) -> list[tuple[float, list[tuple[str, str, tuple[float, float, float, float]]]]]:
+    """Extract non-overlapping secret matches per kept frame, honoring allowed hashes."""
+    matched_samples: list[
+        tuple[float, list[tuple[str, str, tuple[float, float, float, float]]]]
+    ] = []
+    for sample_t, image_text in frames:
+        frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
+        for line in image_text.lines:
+            hits = patterns.find_secrets(line.text)
+            if not hits:
+                continue
+            hashed_hits = [
+                (
+                    kind,
+                    span_start,
+                    span_end,
+                    patterns.text_sha256(line.text[span_start:span_end]),
+                )
+                for kind, span_start, span_end in hits
+            ]
+            if allowed:
+                allowed_spans = [
+                    (span_start, span_end)
+                    for _, span_start, span_end, digest in hashed_hits
+                    if digest in allowed
+                ]
+                hashed_hits = [
+                    hit
+                    for hit in hashed_hits
+                    if hit[3] not in allowed
+                    and not any(
+                        hit[1] < a_end and a_start < hit[2]
+                        for a_start, a_end in allowed_spans
+                    )
+                ]
+            if not hashed_hits:
+                continue
+            nx, ny, nw, nh = line.box
+            pixel_box = (
+                nx * image_text.width,
+                ny * image_text.height,
+                nw * image_text.width,
+                nh * image_text.height,
+            )
+            for kind, _, _, digest in _collapse_line_hits(hashed_hits):
+                frame_matches.append((kind, digest, pixel_box))
+        matched_samples.append((sample_t, frame_matches))
+    return matched_samples
+
+
 def merge(
     samples: Sequence[
         tuple[float, Sequence[tuple[str, str, tuple[float, float, float, float]]]]
@@ -108,7 +185,7 @@ def merge(
     width: int,
     height: int,
 ) -> list[dict[str, Any]]:
-    """Pad, clamp, and merge overlapping secret matches across sampled frames."""
+    """Pad, clamp, and merge overlapping same-hash secret matches across kept frames."""
     if not math.isfinite(every) or every <= 0:
         raise ValueError("every must be a finite number > 0")
     if width <= 0 or height <= 0:
@@ -116,24 +193,48 @@ def merge(
     if duration_s is not None and (not math.isfinite(duration_s) or duration_s < 0):
         raise ValueError("duration_s must be None or a finite number >= 0")
 
+    ordered = sorted(samples, key=lambda item: float(item[0]))
+    if not ordered:
+        return []
+
+    times = [float(sample_t) for sample_t, _ in ordered]
+    if duration_s is None:
+        hold_ends = list(times)
+    else:
+        clip_end = float(duration_s)
+        hold_ends = [
+            times[index + 1] if index + 1 < len(times) else max(times[index], clip_end)
+            for index in range(len(times))
+        ]
+    hold_durs = [max(0.0, hold_ends[index] - times[index]) for index in range(len(times))]
+
     groups: list[_Group] = []
-    for sample_t, matches in sorted(samples, key=lambda item: item[0]):
-        t = float(sample_t)
+    for index, (_, matches) in enumerate(ordered):
+        t = times[index]
+        hold_end = hold_ends[index]
         for kind, digest, pixel_box in matches:
             padded = _pad_and_clamp(pixel_box, width, height)
             target = next(
                 (
                     group
                     for group in groups
-                    if group.last_t + 1e-9 >= t - 2 * every
+                    if group.text_sha256 == digest
+                    and (
+                        index - group.last_index <= 1
+                        or (
+                            index - group.last_index == 2
+                            and hold_durs[group.last_index + 1] <= _MAX_BRIDGE_S + 1e-5
+                        )
+                    )
                     and _intersects((group.x1, group.y1, group.x2, group.y2), padded)
                 ),
                 None,
             )
             if target is None:
-                groups.append(_Group(kind, digest, t, t, *padded))
+                groups.append(_Group(kind, digest, t, hold_end, index, *padded))
             else:
-                target.last_t = max(target.last_t, t)
+                target.last_index = index
+                target.last_end_t = max(target.last_end_t, hold_end)
                 target.x1 = min(target.x1, padded[0])
                 target.y1 = min(target.y1, padded[1])
                 target.x2 = max(target.x2, padded[2])
@@ -145,8 +246,9 @@ def merge(
             start_s: float | None = None
             end_s: float | None = None
         else:
-            start_s = round(min(float(duration_s), max(0.0, group.first_t - every)), 6)
-            end_s = round(min(float(duration_s), max(start_s, group.last_t + every)), 6)
+            clip_end = float(duration_s)
+            start_s = round(min(clip_end, max(0.0, group.first_t - _FRAME_PAD_S)), 6)
+            end_s = round(min(clip_end, max(start_s, group.last_end_t + _FRAME_PAD_S)), 6)
         results.append(
             {
                 "kind": group.kind,
@@ -185,14 +287,12 @@ def _cache_path(
     source_sha256: str,
     start_s: float,
     end_s: float | None,
-    every: float,
 ) -> Path:
     key_parts = [
         helper_digest,
         source_sha256,
         round(float(start_s), 6),
         None if end_s is None else round(float(end_s), 6),
-        round(float(every), 6),
         VERSION,
     ]
     key = hashlib.sha256(
@@ -249,41 +349,23 @@ def detect_source(
     every: float = DEFAULT_EVERY,
 ) -> list[dict[str, Any]]:
     """Detect and merge secret regions for one media file, cached without raw text."""
+    del every
     source = paths.validate_input(path)
     source_sha256 = _sha256_file(source)
     helper_digest = hashlib.sha256(reader.helper_source().read_bytes()).hexdigest()
-    cache_file = _cache_path(helper_digest, source_sha256, start_s, end_s, every)
+    cache_file = _cache_path(helper_digest, source_sha256, start_s, end_s)
     cached = _read_cache(cache_file)
     if cached is not None:
         return [dict(item, box=list(item["box"])) for item in cached]
 
-    frames = reader.read_video(source, start_s=start_s, end_s=end_s, every=every)
+    frames = reader.read_video(source, start_s=start_s, end_s=end_s)
     if not frames:
         _write_cache(cache_file, [])
         return []
 
     width = frames[0][1].width
     height = frames[0][1].height
-    matched_samples: list[
-        tuple[float, list[tuple[str, str, tuple[float, float, float, float]]]]
-    ] = []
-    for sample_t, image_text in frames:
-        frame_matches: list[tuple[str, str, tuple[float, float, float, float]]] = []
-        for line in image_text.lines:
-            hits = patterns.find_secrets(line.text)
-            if not hits:
-                continue
-            nx, ny, nw, nh = line.box
-            pixel_box = (
-                nx * image_text.width,
-                ny * image_text.height,
-                nw * image_text.width,
-                nh * image_text.height,
-            )
-            for kind, span_start, span_end in hits:
-                digest = patterns.text_sha256(line.text[span_start:span_end])
-                frame_matches.append((kind, digest, pixel_box))
-        matched_samples.append((sample_t, frame_matches))
+    matched_samples = match_frames(frames)
 
     is_still, probed_duration = _probe_media(source)
     if is_still:
@@ -295,11 +377,10 @@ def detect_source(
     elif probed_duration is not None:
         duration_s = probed_duration
     else:
-        duration_s = max(t for t, _ in frames) + every
+        duration_s = max(t for t, _ in frames) + DEFAULT_EVERY
 
     merged = merge(
         matched_samples,
-        every=every,
         duration_s=duration_s,
         width=width,
         height=height,

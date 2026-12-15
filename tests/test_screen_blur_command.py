@@ -70,7 +70,11 @@ def test_cli_blur_list_add_drop_json_and_text(
     ) -> list[tuple[float, ImageText]]:
         del path, start_s, end_s, every
         line = TextLine(secret, 0.99, (0.1, 0.2, 0.3, 0.05))
-        return [(1.0, ImageText(1920, 1080, (line,)))]
+        return [
+            (0.0, ImageText(1920, 1080, ())),
+            (1.0, ImageText(1920, 1080, (line,))),
+            (1.5, ImageText(1920, 1080, ())),
+        ]
 
     monkeypatch.setattr(reader, "read_video", fake_read_video)
     monkeypatch.setattr(
@@ -89,7 +93,7 @@ def test_cli_blur_list_add_drop_json_and_text(
     assert len(listed["regions"]) == 1
     region = listed["regions"][0]
     assert region["source"] == "cut"
-    assert region["video_s"] == [0.5, 1.5]
+    assert region["video_s"] == pytest.approx([1.0 - 1 / 30, 1.5 + 1 / 30], abs=1e-5)
     assert region["dropped"] is False
 
     assert main(["blur", "list", str(root)]) == 0
@@ -99,7 +103,7 @@ def test_cli_blur_list_add_drop_json_and_text(
     assert region["id"] in captured.out
     assert "cut" in captured.out
     assert region["kind"] in captured.out
-    assert "0.50-1.50s" in captured.out
+    assert "0.97-1.53s" in captured.out
     assert "box=" in captured.out
 
     assert main([
@@ -270,30 +274,38 @@ def test_versions_snapshot_screen_blur_and_manifest_validation(
     v1_doc = json.loads((v1.path / "manifest.json").read_text(encoding="utf-8"))
     assert "screen_blur" not in v1_doc["snapshots"]
 
+    box_entry = {"id": "add-1", "start_s": 1.0, "end_s": 2.0, "box": [10, 20, 100, 40]}
     _json(root / PLAN_FILE, {
         "schema": PLAN_SCHEMA,
-        "added": [{"id": "add-1", "start_s": 1.0, "end_s": 2.0, "box": [10, 20, 100, 40]}],
+        "added": [box_entry],
         "dropped": [{"id": "sb-12345678", "text_sha256": "a" * 64}],
     })
     _update_cut(root, label="v2 blur")
     v2 = save_version(root)
-    assert v2.snapshots["screen_blur"] == {
-        "added": ["add-1"],
+    expected_snapshot = {
+        "added": [box_entry],
         "dropped": ["sb-12345678"],
     }
+    assert v2.snapshots["screen_blur"] == expected_snapshot
     loaded = load_versions(root)
-    assert loaded[1].snapshots["screen_blur"] == {
-        "added": ["add-1"],
-        "dropped": ["sb-12345678"],
-    }
+    assert loaded[1].snapshots["screen_blur"] == expected_snapshot
 
     manifest_path = v2.path / "manifest.json"
     original = manifest_path.read_text(encoding="utf-8")
     bad_snapshots: list[object] = [
         None,
         {"added": [], "dropped": [], "extra": []},
-        {"added": ["add-0"], "dropped": []},
-        {"added": ["add-1", "add-1"], "dropped": []},
+        {"added": ["add-1"], "dropped": []},
+        {"added": [{**box_entry, "id": "add-0"}], "dropped": []},
+        {"added": [box_entry, {**box_entry, "start_s": 3.0, "end_s": 4.0}], "dropped": []},
+        {"added": [{**box_entry, "start_s": -1.0}], "dropped": []},
+        {"added": [{**box_entry, "end_s": 1.0}], "dropped": []},
+        {"added": [{**box_entry, "start_s": True}], "dropped": []},
+        {"added": [{**box_entry, "box": [10, 20, 100]}], "dropped": []},
+        {"added": [{**box_entry, "box": [10.5, 20, 100, 40]}], "dropped": []},
+        {"added": [{**box_entry, "box": [True, 20, 100, 40]}], "dropped": []},
+        {"added": [{**box_entry, "box": [-1, 20, 100, 40]}], "dropped": []},
+        {"added": [{**box_entry, "box": [10, 20, 7, 40]}], "dropped": []},
         {"added": [], "dropped": ["sb-short"]},
         {"added": [], "dropped": ["sb-12345678", "sb-12345678"]},
     ]
@@ -304,7 +316,7 @@ def test_versions_snapshot_screen_blur_and_manifest_validation(
         with pytest.raises(InputError):
             load_version(root, "v2")
     manifest_path.write_text(original, encoding="utf-8")
-    assert load_version(root, "v2").snapshots["screen_blur"]["added"] == ["add-1"]
+    assert load_version(root, "v2").snapshots["screen_blur"]["added"] == [box_entry]
 
     (root / PLAN_FILE).write_text("{broken", encoding="utf-8")
     _update_cut(root, label="v3 broken plan")
@@ -322,6 +334,9 @@ def test_changes_reports_screen_blur_diffs(
             manifest.snapshots["screen_blur"] = blur
         return manifest
 
+    box1 = {"id": "add-1", "start_s": 0.5, "end_s": 1.5, "box": [10, 20, 100, 40]}
+    box2 = {"id": "add-2", "start_s": 2.0, "end_s": 3.0, "box": [50, 60, 120, 40]}
+
     v_missing = manifest_with("v1", None)
     v_missing_2 = manifest_with("v2", None)
     v_empty = manifest_with("v2", {"added": [], "dropped": []})
@@ -330,14 +345,14 @@ def test_changes_reports_screen_blur_diffs(
     assert diff_versions(v_empty, v_missing) == []
 
     v_same_order = manifest_with(
-        "v1", {"added": ["add-1", "add-2"], "dropped": ["sb-11111111"]}
+        "v1", {"added": [box1, box2], "dropped": ["sb-11111111"]}
     )
     v_reordered = manifest_with(
-        "v2", {"added": ["add-2", "add-1"], "dropped": ["sb-11111111"]}
+        "v2", {"added": [box2, box1], "dropped": ["sb-11111111"]}
     )
     assert diff_versions(v_same_order, v_reordered) == []
 
-    v_add = manifest_with("v2", {"added": ["add-1"], "dropped": []})
+    v_add = manifest_with("v2", {"added": [box1], "dropped": []})
     changes_first_plan = diff_versions(v_missing, v_add)
     assert len(changes_first_plan) == 1
     assert changes_first_plan[0]["kind"] == "screen_blur"
@@ -347,6 +362,22 @@ def test_changes_reports_screen_blur_diffs(
     assert changes_add[0]["kind"] == "screen_blur"
     assert changes_add[0]["text"] == "Blur boxes: 1 added"
 
+    # Reusing add-1 with different coordinates or times reports a blur box change.
+    v_moved_box = manifest_with(
+        "v2",
+        {"added": [{**box1, "box": [200, 300, 100, 40]}], "dropped": []},
+    )
+    assert [c["text"] for c in diff_versions(v_add, v_moved_box)] == [
+        "Blur boxes: 1 added, 1 dropped"
+    ]
+    v_retimed_box = manifest_with(
+        "v2",
+        {"added": [{**box1, "end_s": 2.5}], "dropped": []},
+    )
+    assert [c["text"] for c in diff_versions(v_add, v_retimed_box)] == [
+        "Blur boxes: 1 added, 1 dropped"
+    ]
+
     v_drop_sb = manifest_with("v2", {"added": [], "dropped": ["sb-aaaaaaaa"]})
     changes_drop_sb = diff_versions(v_empty, v_drop_sb)
     assert [c["text"] for c in changes_drop_sb] == ["Blur boxes: 1 dropped"]
@@ -354,25 +385,33 @@ def test_changes_reports_screen_blur_diffs(
     changes_drop_add = diff_versions(v_add, v_empty)
     assert [c["text"] for c in changes_drop_add] == ["Blur boxes: 1 dropped"]
 
-    v_both_old = manifest_with("v1", {"added": ["add-1"], "dropped": ["sb-aaaaaaaa"]})
+    v_both_old = manifest_with("v1", {"added": [box1], "dropped": ["sb-aaaaaaaa"]})
     v_both_new = manifest_with(
-        "v2", {"added": ["add-1", "add-2"], "dropped": ["sb-aaaaaaaa", "sb-bbbbbbbb"]}
+        "v2", {"added": [box1, box2], "dropped": ["sb-aaaaaaaa", "sb-bbbbbbbb"]}
     )
     changes_both = diff_versions(v_both_old, v_both_new)
     assert [c["text"] for c in changes_both] == ["Blur boxes: 1 added, 1 dropped"]
 
-    # End-to-end: v1 has no screen-blur plan; first blur_add before v2 reports 1 added.
+    # End-to-end: v1 has add-1 at one place; dropping it and re-adding add-1 elsewhere for v2
+    # reports the blur boxes changed even though the id add-1 was reused.
     root = version_project
-    v1 = save_version(root)
-    assert "screen_blur" not in v1.snapshots
     blur_add(str(root), 0.5, 1.5, 10, 20, 100, 40)
-    _update_cut(root, label="v2 with manual blur")
+    v1 = save_version(root)
+    assert v1.snapshots["screen_blur"]["added"] == [
+        {"id": "add-1", "start_s": 0.5, "end_s": 1.5, "box": [10, 20, 100, 40]}
+    ]
+    blur_drop(str(root), "add-1")
+    blur_add(str(root), 2.0, 3.5, 200, 300, 120, 50)
+    _update_cut(root, label="v2 moved manual blur")
     v2 = save_version(root)
+    assert v2.snapshots["screen_blur"]["added"] == [
+        {"id": "add-1", "start_s": 2.0, "end_s": 3.5, "box": [200, 300, 120, 50]}
+    ]
     assert v2.changes is not None
     blur_lines = [item for item in v2.changes if item["kind"] == "screen_blur"]
-    assert [item["text"] for item in blur_lines] == ["Blur boxes: 1 added"]
+    assert [item["text"] for item in blur_lines] == ["Blur boxes: 1 added, 1 dropped"]
     assert [item["text"] for item in diff_versions(v1, v2) if item["kind"] == "screen_blur"] == [
-        "Blur boxes: 1 added"
+        "Blur boxes: 1 added, 1 dropped"
     ]
 
 

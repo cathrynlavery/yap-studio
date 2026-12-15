@@ -678,16 +678,25 @@ def _taste_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     return [_change("taste", f"Taste rules: {', '.join(parts)}")]
 
 
+def _blur_box_key(entry: dict) -> tuple[str, float, float, tuple[int, ...]]:
+    return (
+        entry["id"],
+        float(entry["start_s"]),
+        float(entry["end_s"]),
+        tuple(entry["box"]),
+    )
+
+
 def _screen_blur_changes(old: VersionManifest, new: VersionManifest) -> list[dict]:
     old_blur = old.snapshots.get("screen_blur")
     new_blur = new.snapshots.get("screen_blur")
     if old_blur is None and new_blur is None:
         return []
-    empty: dict[str, list[str]] = {"added": [], "dropped": []}
+    empty: dict[str, list] = {"added": [], "dropped": []}
     old_blur = empty if old_blur is None else old_blur
     new_blur = empty if new_blur is None else new_blur
-    old_added = set(old_blur["added"])
-    new_added = set(new_blur["added"])
+    old_added = {_blur_box_key(entry) for entry in old_blur["added"]}
+    new_added = {_blur_box_key(entry) for entry in new_blur["added"]}
     old_dropped = set(old_blur["dropped"])
     new_dropped = set(new_blur["dropped"])
     added = len(new_added - old_added) + len(old_dropped - new_dropped)

@@ -14,13 +14,14 @@ import synth
 
 from yap_studio import ffmpeg, tools
 from yap_studio.checks.model import CHECK_IDS
-from yap_studio.errors import ProcessingError, YapError
+from yap_studio.errors import ProcessingError, ValidationError, YapError
 from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY
 from yap_studio.report import _CHECK_LABELS
 from yap_studio.screen_blur import patterns, reader, regions
 from yap_studio.screen_blur.reader import ImageText, TextLine
 from yap_studio.stages import assemble
+from yap_studio.stages import cut as cut_stage
 from yap_studio.verify import _verify, verify
 
 
@@ -55,16 +56,19 @@ def test_readable_fake_key_fails_with_time_box_and_no_secret_in_report(
     secret = _fake_key("1")
     line_text = f"API_KEY={secret}"
     line = TextLine(line_text, 0.98, (0.1, 0.2, 0.4, 0.05))
-    seen: list[tuple[Path, float]] = []
+    empty = ImageText(1280, 720, ())
+    seen: list[Path] = []
 
     def fake_read_video(
         path: Path | str, *, start_s: float = 0.0, end_s: float | None = None, every: float = 0.5,
     ) -> list[tuple[float, ImageText]]:
-        del start_s, end_s
-        seen.append((Path(path), every))
+        del start_s, end_s, every
+        seen.append(Path(path))
         return [
+            (0.0, empty),
             (0.5, ImageText(1280, 720, (line,))),
             (1.0, ImageText(1280, 720, (line,))),
+            (1.5, empty),
         ]
 
     monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
@@ -72,7 +76,7 @@ def test_readable_fake_key_fails_with_time_box_and_no_secret_in_report(
 
     result = verify(str(short_render), asr="none", loudness="note")
 
-    assert seen == [(short_render.resolve(), 0.5)]
+    assert seen == [short_render.resolve()]
     assert result["status"] == "fail"
     assert result["checks"]["privacy.secret"] == {
         "ran": True,
@@ -83,22 +87,22 @@ def test_readable_fake_key_fails_with_time_box_and_no_secret_in_report(
     assert len(findings) == 1
     finding = findings[0]
     assert finding["severity"] == "fail"
-    assert finding["time_s"] == 0.0
+    assert finding["time_s"] == pytest.approx(0.5 - 1 / 30, abs=1e-5)
     assert "assignment" in finding["message"]
-    assert "0:00.0" in finding["message"]
+    assert "0:00.4" in finding["message"]
     assert "0:01.5" in finding["message"]
 
     evidence = finding["evidence"]
     assert set(evidence) == {"kind", "start_s", "end_s", "box"}
     assert evidence["kind"] == "assignment"
-    assert evidence["start_s"] == 0.0
-    assert evidence["end_s"] == 1.5
+    assert evidence["start_s"] == pytest.approx(0.5 - 1 / 30, abs=1e-5)
+    assert evidence["end_s"] == pytest.approx(1.5 + 1 / 30, abs=1e-5)
     box = evidence["box"]
     assert len(box) == 4 and all(type(coord) is int for coord in box)
     # 0.1*1280=128, 0.2*720=144, 0.4*1280=512, 0.05*720=36 -> pad=10.8 -> [117, 133, 534, 58].
     assert box == [117, 133, 534, 58]
     assert finding["suggested_action"] == (
-        "Blur it: yap-studio blur add PROJECT --start 0 --end 1.5 "
+        "Blur it: yap-studio blur add PROJECT --start 0.47 --end 1.53 "
         "--box 117 133 534 58, then run again."
     )
 
@@ -266,12 +270,158 @@ def test_verify_fails_closed_when_screen_text_helper_fails(
     assert "again" in caught.value.suggested_action.lower()
 
 
+def test_advise_mode_warns_on_secret_and_skips_on_reader_error(
+    short_render: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = _fake_key("5")
+    line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
+    empty = ImageText(1280, 720, ())
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1280, 720, (line,))),
+            (1.0, empty),
+        ],
+    )
+
+    advised = _verify(str(short_render), asr="none", loudness="note", secrets="advise")
+    assert advised["status"] == "warn"
+    assert advised["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "warn",
+        "reason": None,
+    }
+    findings = [row for row in advised["findings"] if row["check"] == "privacy.secret"]
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["severity"] == "warn"
+    assert finding["time_s"] == pytest.approx(0.5 - 1 / 30, abs=1e-5)
+    assert finding["evidence"]["box"] == [117, 133, 534, 58]
+    assert "Assembly blurs" in finding["message"]
+    assert "blur box" in finding["message"]
+
+    checked = _verify(str(short_render), asr="none", loudness="note", secrets="check")
+    assert checked["status"] == "fail"
+    assert checked["checks"]["privacy.secret"]["status"] == "fail"
+
+    # A reader failure in advise mode becomes ran=False with the plain sentence and no exception.
+    expected = (
+        "Couldn't read the screen text to check for secrets; "
+        "run it again when the Mac is less busy."
+    )
+    helper = tmp_path / "failing-helper-advise"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('Vision failed at image 0\\n')\n"
+        "sys.exit(4)\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o700)
+    monkeypatch.undo()
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "helper_executable", lambda: helper)
+
+    skipped = _verify(str(short_render), asr="none", loudness="note", secrets="advise")
+    assert skipped["status"] != "fail"
+    assert skipped["checks"]["privacy.secret"] == {
+        "ran": False,
+        "status": "skipped",
+        "reason": expected,
+    }
+    assert [row for row in skipped["findings"] if row["check"] == "privacy.secret"] == []
+
+    with pytest.raises(ProcessingError) as caught:
+        _verify(str(short_render), asr="none", loudness="note", secrets="check")
+    assert caught.value.message == expected
+
+    with pytest.raises(ValidationError) as bad_mode:
+        _verify(str(short_render), asr="none", loudness="note", secrets="invalid")  # type: ignore[arg-type]
+    assert bad_mode.value.parameter == "secrets"
+
+
+def test_cut_stage_does_not_block_on_unblurred_secret(
+    short_render: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_cut import make_project, write_edit
+
+    root = make_project(tmp_path / "cut-proj", [short_render])
+    write_edit(
+        root,
+        [{"id": "s1", "take": "t1", "from": {"word": "t1:0"}, "to": {"word": "t1:2"}}],
+    )
+
+    secret = _fake_key("6")
+    line = TextLine(f"API_KEY={secret}", 0.99, (0.1, 0.2, 0.4, 0.05))
+    empty = ImageText(1280, 720, ())
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1280, 720, (line,))),
+            (1.0, empty),
+        ],
+    )
+
+    result = cut_stage.cut(root)
+    assert result["status"] == "verified"
+    verify_report = json.loads((root / "cut/verify.json").read_text(encoding="utf-8"))
+    assert verify_report["status"] != "fail"
+    assert verify_report["checks"]["privacy.secret"] == {
+        "ran": True,
+        "status": "warn",
+        "reason": None,
+    }
+    secret_findings = [
+        row for row in verify_report["findings"] if row["check"] == "privacy.secret"
+    ]
+    assert len(secret_findings) == 1
+    assert secret_findings[0]["severity"] == "warn"
+
+
+def test_verify_two_secrets_on_same_line_allowing_one_still_fails_on_other(
+    short_render: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret_a = _fake_key("a")
+    secret_b = _fake_key("b")
+    line = TextLine(f"{secret_a} {secret_b}", 0.99, (0.1, 0.2, 0.6, 0.05))
+    empty = ImageText(1280, 720, ())
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(
+        reader,
+        "read_video",
+        lambda *_a, **_kw: [
+            (0.0, empty),
+            (0.5, ImageText(1280, 720, (line,))),
+            (1.0, empty),
+        ],
+    )
+
+    result = _verify(
+        str(short_render),
+        asr="none",
+        loudness="note",
+        allowed_text=frozenset({patterns.text_sha256(secret_a)}),
+    )
+    assert result["checks"]["privacy.secret"]["status"] == "fail"
+    findings = [row for row in result["findings"] if row["check"] == "privacy.secret"]
+    assert len(findings) == 1
+
+
 def test_public_verify_signature_registry_schema_and_lazy_import() -> None:
     assert "privacy.secret" in CHECK_IDS
     assert _CHECK_LABELS["privacy.secret"] == "Secrets readable on screen"
 
     public_params = list(inspect.signature(verify).parameters)
     assert "allowed_text" not in public_params
+    assert "secrets" not in public_params
     assert public_params == [
         "media",
         "edl",
@@ -286,13 +436,16 @@ def test_public_verify_signature_registry_schema_and_lazy_import() -> None:
         "platform",
         "loudness",
     ]
-    private_param = inspect.signature(_verify).parameters["allowed_text"]
-    assert private_param.kind is inspect.Parameter.KEYWORD_ONLY
-    assert private_param.default is None
+    private_params = inspect.signature(_verify).parameters
+    assert private_params["allowed_text"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert private_params["allowed_text"].default is None
+    assert private_params["secrets"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert private_params["secrets"].default == "check"
 
     schema = REGISTRY["verify"].input_schema()
     assert list(schema["properties"]) == public_params
     assert "allowed_text" not in schema["properties"]
+    assert "secrets" not in schema["properties"]
 
     probe = subprocess.run(
         [

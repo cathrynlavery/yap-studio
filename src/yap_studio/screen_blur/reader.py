@@ -7,6 +7,7 @@ import json
 import math
 import os
 import platform
+import re
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -21,6 +22,8 @@ from yap_studio.cache import cache_dir, cache_root
 from yap_studio.errors import DependencyError, InputError, ProcessingError
 
 BATCH_SIZE = 200
+_KEEP_EVERY_S = Fraction(1, 2)
+_SHOWINFO_PTS_RE = re.compile(r"\[Parsed_showinfo_\d+[^\]]*\].*?\bpts_time:\s*([0-9.eE+-]+)")
 _IMAGE_CODECS = frozenset({"png", "mjpeg", "webp", "bmp", "tiff", "heic", "heif", "qoi", "jxl"})
 _DIRECT_IMAGE_SUFFIXES = frozenset(
     {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
@@ -261,6 +264,24 @@ def _duration(info: ffmpeg.MediaInfo) -> float | None:
     return None
 
 
+def _mpdecimate_max(fps: Fraction | None) -> int | None:
+    rate = fps if fps is not None and fps > 0 else Fraction(30, 1)
+    max_drop = int(rate * _KEEP_EVERY_S) - 1
+    if max_drop < 1:
+        return None
+    return min(max_drop, 600)
+
+
+def _parse_showinfo_times(stderr: str) -> list[float]:
+    times: list[float] = []
+    for raw in _SHOWINFO_PTS_RE.findall(stderr):
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(f"non-finite showinfo pts_time: {raw!r}")
+        times.append(max(0.0, round(value, 6)))
+    return times
+
+
 def read_video(
     path: Path | str,
     *,
@@ -268,13 +289,14 @@ def read_video(
     end_s: float | None = None,
     every: float = 0.5,
 ) -> list[tuple[float, ImageText]]:
-    """Sample frames from a video (or single still) and read their on-screen text."""
+    """Read on-screen text from every distinct frame of a video (or a single still)."""
     if not math.isfinite(start_s) or start_s < 0:
         raise ValueError("start_s must be a finite number >= 0")
     if end_s is not None and not math.isfinite(end_s):
         raise ValueError("end_s must be a finite number")
     if not math.isfinite(every) or every <= 0:
         raise ValueError("every must be a finite number > 0")
+    del every
     source = yap_paths.validate_input(path)
     info = ffmpeg.probe(source)
     if not info.has_video:
@@ -309,41 +331,59 @@ def read_video(
     if duration is None or duration <= 0:
         raise InputError(str(source), "screen text reading needs a video with a known duration")
     effective_end = min(end_s, duration) if end_s is not None else duration
-    times = sample_times(start_s, effective_end, every)
-    if not times:
+    if effective_end <= start_s:
         return []
-    step = Fraction.from_float(every).limit_denominator(1_000_000)
-    rate = Fraction(1) / step if step > 0 else Fraction(1_000_000, 1)
-    # Shift PTS so start_s lands at 0.0 before fps rounds buckets upward to sample times.
-    shift = f"setpts=PTS-STARTPTS-{start_s:.6f}/TB" if start_s > 0 else "setpts=PTS-STARTPTS"
-    vf = (
-        f"{shift},fps=fps={rate.numerator}/{rate.denominator}"
-        ":start_time=0:round=up:eof_action=pass"
-    )
+    filters = ["setpts=PTS-STARTPTS"]
+    if start_s > 0 or end_s is not None:
+        trim_args: list[str] = []
+        if start_s > 0:
+            trim_args.append(f"start={max(0.0, start_s - 1e-6):.6f}")
+        if end_s is not None:
+            trim_args.append(f"end={effective_end:.6f}")
+        filters.append(f"trim={':'.join(trim_args)}")
+    max_drop = _mpdecimate_max(info.fps)
+    if max_drop is not None:
+        filters.append(f"mpdecimate=max={max_drop}")
+    filters.append("showinfo=checksum=0")
+    vf = ",".join(filters)
     with tempfile.TemporaryDirectory(prefix="yap-screen-text-") as directory:
         folder = Path(directory)
-        ffmpeg.run(
-            [
-                "ffmpeg",
-                "-v",
-                "error",
-                "-i",
-                str(source),
-                "-map",
-                "0:v:0",
-                "-an",
-                "-vf",
-                vf,
-                "-fps_mode",
-                "passthrough",
-                "-frames:v",
-                str(len(times)),
-                str(folder / "%06d.png"),
-            ],
-            timeout_s=max(120.0, duration * 2.0, 2.0 * len(times)),
+        cmd = [
+            "ffmpeg",
+            "-nostats",
+            "-v",
+            "info",
+            "-i",
+            str(source),
+            "-map",
+            "0:v:0",
+            "-an",
+            "-vf",
+            vf,
+            "-fps_mode",
+            "vfr",
+            str(folder / "%06d.png"),
+        ]
+        span_s = effective_end - start_s
+        completed = ffmpeg.run(
+            cmd,
+            timeout_s=max(120.0, duration * 2.0, span_s * 4.0),
         )
         frames = sorted(folder.glob("*.png"))
         if not frames:
             return []
+        try:
+            times = _parse_showinfo_times(completed.stderr or "")
+        except ValueError as exc:
+            raise ProcessingError(
+                " ".join(cmd), 0, str(exc), code="screen_text_timestamps"
+            ) from exc
+        if len(times) != len(frames):
+            raise ProcessingError(
+                " ".join(cmd),
+                0,
+                f"expected {len(frames)} frame timestamps from showinfo; got {len(times)}",
+                code="screen_text_timestamps",
+            )
         texts = read_images(frames)
-        return list(zip(times[: len(texts)], texts, strict=True))
+        return list(zip(times, texts, strict=True))

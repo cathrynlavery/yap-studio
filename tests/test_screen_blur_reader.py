@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 from yap_studio import ffmpeg, product_feedback, tools
@@ -72,6 +74,11 @@ def test_find_secrets_hits_each_kind() -> None:
     fake_slack = "xox" + "b-FAKE-1234567890"
     fake_aws = "AK" + "IA" + "FAKE" + "0" * 12
     fake_long = "FAKE" + "a1b2c3d4" * 4
+    fake_aws_secret = "FAKE" + "wJalrXUtn" + "/" + "K7MDENG" + "/" + "bPxRfiCY9876543210"
+    fake_b64_plus = "FAKE" + "47DEQpj8H" + "+" + "TImW5JC" + "+" + "QeRkm5NMpJWZG3hS="
+    jwt_header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode()
+    jwt_payload = base64.urlsafe_b64encode(b'{"sub":"FAKE-user-123"}').rstrip(b"=").decode()
+    fake_jwt = f"{jwt_header}.{jwt_payload}." + "FAKE" + "s1gN4tUr3_abC-dEf0123"
     fake_pem = "-----BEGIN " + "RSA PRIVATE KEY-----"
     fake_url = "postgres://" + "admin:FAKEpass123" + "@db.example.invalid:5432/app"
 
@@ -84,7 +91,10 @@ def test_find_secrets_hits_each_kind() -> None:
         (fake_gh, "key"),
         (fake_slack, "key"),
         (fake_aws, "key"),
+        (fake_jwt, "jwt"),
         (fake_long, "long_token"),
+        (fake_aws_secret, "long_token"),
+        (fake_b64_plus, "long_token"),
         (fake_pem, "private_key"),
         (fake_url, "credential_url"),
     ]
@@ -104,9 +114,22 @@ def test_find_secrets_hits_each_kind() -> None:
         "very_long_email_local_part_for_testing_12345@example.invalid",
         "https://docs.example.invalid/guides/getting-started/overview",
         "https://example.invalid:8080/users/alice@example.invalid",
+        "https://example.com/some/long/path/to/a/page.html",
+        "https://example.com/Some/Long/Path123/WithMixedCase456/Segment789",
+        "/usr/local/bin/python3",
+        "~/Developer/project/src/main.py",
         "/Users/demo/Projects/very_long_repository_name_2026/README.md",
+        "/Users/Alice/Projects/App2026/src/Components/Header",
+        "Volumes/CatSSD/Developer/MyApp2/src/BuildArtifacts",
+        "Best+Python+Tutorial+2026+Guide+Advanced",
         "captions.max_characters_per_phrase",
+        "com.example.VeryLongServiceName1234567890.Handler",
         "release_archive_2026_12_14_production_build.tar.gz",
+        "ey" + "J1234.abcdefgh.ijklmnop",
+        "ey" + "J12345.abcdefg.ijklmnop",
+        "ey" + "J12345.abcdefgh.ijklmno",
+        "AAAaaa111/" * 4,
+        "AbCdEfGhIjKlMnOpQrStUvWxYz/AbCdEfGhIjKlM",
     ],
 )
 def test_find_secrets_misses_prose_emails_urls_and_paths(sample: str) -> None:
@@ -353,6 +376,101 @@ def test_read_video_handles_still_and_cleans_temporary_frames(
     # Temporary PNG frames are deleted as soon as read_video returns.
     for path_str in seen[0]:
         assert not Path(path_str).exists()
+
+
+def _png_center_luma(path: Path, width: int, height: int) -> float:
+    raw = ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(path),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        timeout_s=30,
+        binary=True,
+    ).stdout
+    pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height, width, 3)
+    return float(pixels[height // 4 : 3 * height // 4, width // 4 : 3 * width // 4].mean())
+
+
+def test_read_video_catches_brief_three_frame_flash_and_caps_static_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    flash = tmp_path / "flash.mp4"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=160x90:rate=30:duration=1.5",
+            "-vf",
+            "drawbox=x=30:y=15:w=100:h=60:color=white:t=fill:enable='between(n,20,22)'",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(flash),
+        ],
+        timeout_s=30,
+    )
+    captured: list[tuple[Path, float]] = []
+
+    def fake_read_images(paths: list[Path]) -> list[reader.ImageText]:
+        out: list[reader.ImageText] = []
+        for frame_path in paths:
+            captured.append((frame_path, _png_center_luma(frame_path, 160, 90)))
+            out.append(reader.ImageText(160, 90, ()))
+        return out
+
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "read_images", fake_read_images)
+
+    flash_result = reader.read_video(flash)
+    assert len(flash_result) == len(captured)
+    by_time = [
+        (t, luma) for (t, _), (_, luma) in zip(flash_result, captured, strict=True)
+    ]
+    bright = [(t, luma) for t, luma in by_time if luma > 200.0]
+    assert len(bright) >= 1
+    assert any(20 / 30 - 1e-4 <= t <= 22 / 30 + 1e-4 for t, _ in bright), by_time
+    # The frame immediately after the 3-frame flash returns to black at frame 23.
+    after_flash = [(t, luma) for t, luma in by_time if abs(t - 23 / 30) <= 1e-4]
+    assert after_flash and after_flash[0][1] < 20.0, by_time
+    for frame_path, _ in captured:
+        assert not frame_path.exists()
+
+    # A 3-second static clip still yields at most ~2 frames per second.
+    captured.clear()
+    static = tmp_path / "static.mp4"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=160x90:rate=30:duration=3.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(static),
+        ],
+        timeout_s=30,
+    )
+    static_result = reader.read_video(static)
+    assert [t for t, _ in static_result] == [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    assert len(static_result) <= 6
 
 
 def test_read_video_fails_closed_on_helper_error(
