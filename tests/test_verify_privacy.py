@@ -14,6 +14,7 @@ import synth
 
 from yap_studio import ffmpeg, tools
 from yap_studio.checks.model import CHECK_IDS
+from yap_studio.errors import ProcessingError, YapError
 from yap_studio.project.model import Project, Take
 from yap_studio.registry import REGISTRY
 from yap_studio.report import _CHECK_LABELS
@@ -235,6 +236,34 @@ def test_unavailable_reader_skips_privacy_check_with_reason_and_no_finding(
     assert f"  Secrets readable on screen: screen text not read: {reason}" in (
         result["summary"]["text"]
     )
+
+
+def test_verify_fails_closed_when_screen_text_helper_fails(
+    short_render: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = (
+        "Couldn't read the screen text to check for secrets; "
+        "run it again when the Mac is less busy."
+    )
+    helper = tmp_path / "failing-helper"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('Vision failed at image 0: CRImageReaderError error 1\\n')\n"
+        "sys.exit(4)\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o700)
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "helper_executable", lambda: helper)
+
+    with pytest.raises(ProcessingError) as caught:
+        verify(str(short_render), asr="none", loudness="note")
+    assert isinstance(caught.value, YapError)
+    assert caught.value.message == expected
+    assert caught.value.returncode == 4
+    assert caught.value.suggested_action is not None
+    assert "again" in caught.value.suggested_action.lower()
 
 
 def test_public_verify_signature_registry_schema_and_lazy_import() -> None:

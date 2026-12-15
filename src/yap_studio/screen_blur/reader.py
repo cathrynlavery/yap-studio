@@ -25,6 +25,25 @@ _IMAGE_CODECS = frozenset({"png", "mjpeg", "webp", "bmp", "tiff", "heic", "heif"
 _DIRECT_IMAGE_SUFFIXES = frozenset(
     {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".heic", ".heif"}
 )
+_READ_FAILED_MESSAGE = (
+    "Couldn't read the screen text to check for secrets; run it again when the Mac is less busy."
+)
+_READ_FAILED_ACTION = "Run the command again later when the Mac is less busy."
+
+
+class ScreenTextReadError(ProcessingError):
+    """Report a failed screen-text helper run without swallowing it into unmeasured."""
+
+    def __init__(self, error: ProcessingError) -> None:
+        super().__init__(
+            error.command,
+            error.returncode,
+            error.full_stderr,
+            code=error.code,
+            stdout=error.stdout,
+        )
+        self.args = (_READ_FAILED_MESSAGE,)
+        self.suggested_action = _READ_FAILED_ACTION
 
 
 @dataclass(frozen=True)
@@ -188,9 +207,12 @@ def read_images(paths: Sequence[Path]) -> list[ImageText]:
     for start in range(0, len(image_paths), BATCH_SIZE):
         batch = image_paths[start : start + BATCH_SIZE]
         args = [str(path.absolute()) for path in batch]
-        result = tools.run_tool(
-            "yap-screen-text", args, timeout_s=120 + 2.0 * len(batch), executable=helper
-        )
+        try:
+            result = tools.run_tool(
+                "yap-screen-text", args, timeout_s=120 + 10.0 * len(batch), executable=helper
+            )
+        except ProcessingError as exc:
+            raise ScreenTextReadError(exc) from exc
         results.extend(
             _parse_output(result.stdout or "", " ".join([str(helper), *args]), len(batch))
         )

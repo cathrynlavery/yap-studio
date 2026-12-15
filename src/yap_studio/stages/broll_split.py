@@ -174,10 +174,17 @@ def split_frame(
                  size=(WIDTH, layout.seam_y))
     if top_filter is not None:
         top = graph.filter(top, top_filter)
+    cut_blur = ""
+    if cut.blur and cut.info.width and cut.info.height:
+        from yap_studio.stages.assemble_picture import _delogo
+
+        delogo = _delogo(cut.blur, cut.info.width, cut.info.height)
+        if delogo:
+            cut_blur = f"setpts=PTS-STARTPTS,{delogo},"
     x, y, w, h = layout.crop
     bottom = graph.filter(
         graph.input(cut, element=item),
-        f"trim=start_frame={item.start_frame}:end_frame={item.end_frame},"
+        f"{cut_blur}trim=start_frame={item.start_frame}:end_frame={item.end_frame},"
         f"setpts=PTS-STARTPTS,crop={w}:{h}:{x}:{y}:exact=1,"
         f"scale={WIDTH}:{HEIGHT - layout.seam_y}:flags=lanczos,setsar=1,format=yuv444p",
     )

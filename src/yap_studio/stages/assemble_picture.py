@@ -437,13 +437,31 @@ def _delogo(
     width: int,
     height: int,
 ) -> str:
-    """Build comma-joined delogo filters clamped away from frame edges."""
-    filters: list[str] = []
+    """Build comma-joined delogo filters, padding when a box touches a frame edge."""
+    clipped: list[tuple[float, float | None, int, int, int, int]] = []
     for start, end, x, y, w, h in boxes:
-        left = max(1, int(x))
-        top = max(1, int(y))
-        right = min(width - 1, int(x) + int(w))
-        bottom = min(height - 1, int(y) + int(h))
+        left = max(0, int(x))
+        top = max(0, int(y))
+        right = min(width, int(x) + int(w))
+        bottom = min(height, int(y) + int(h))
+        clamped_w, clamped_h = right - left, bottom - top
+        if clamped_w < 4 or clamped_h < 4:
+            continue
+        clipped.append((start, end, left, top, clamped_w, clamped_h))
+    if not clipped:
+        return ""
+    padded = any(
+        x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1
+        for _, _, x, y, w, h in clipped
+    )
+    shift = 2 if padded else 0
+    bound_w, bound_h = width + 2 * shift, height + 2 * shift
+    filters: list[str] = []
+    for start, end, x, y, w, h in clipped:
+        left = max(1, x + shift)
+        top = max(1, y + shift)
+        right = min(bound_w - 1, x + w + shift)
+        bottom = min(bound_h - 1, y + h + shift)
         clamped_w, clamped_h = right - left, bottom - top
         if clamped_w < 4 or clamped_h < 4:
             continue
@@ -452,7 +470,12 @@ def _delogo(
             start_s = 0.0 if start is None else float(start)
             expression += f":enable='between(t,{start_s:.6f},{float(end):.6f})'"
         filters.append(expression)
-    return ",".join(filters)
+    if not filters:
+        return ""
+    chain = ",".join(filters)
+    if padded:
+        return f"pad=iw+4:ih+4:2:2:color=black,{chain},crop=iw-4:ih-4:2:2"
+    return chain
 
 
 def _region_blur(

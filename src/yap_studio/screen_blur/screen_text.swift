@@ -48,13 +48,14 @@ func recognizeText(
     _ cgImage: CGImage, orientation: CGImagePropertyOrientation, index: Int
 ) throws -> [VNRecognizedTextObservation] {
     var lastError: Error?
+    let backoff: [TimeInterval] = [0.5, 1.0, 2.0, 4.0]
     // Vision can fail transiently under heavy load; retry with a fresh request and handler.
-    for attempt in 0..<3 {
+    for attempt in 0..<5 {
         if attempt > 0 {
-            Thread.sleep(forTimeInterval: 0.2)
+            Thread.sleep(forTimeInterval: backoff[attempt - 1])
         }
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
+        request.recognitionLevel = attempt < 4 ? .accurate : .fast
         request.usesLanguageCorrection = false
         // Pin English Latin so Vision does not emit confusable scripts in ASCII identifiers.
         request.recognitionLanguages = ["en-US"]

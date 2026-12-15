@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,9 +33,13 @@ from test_assemble_picture import (
 from test_assemble_picture import (
     pictures as pictures,  # noqa: F401
 )
+from test_broll_split import measured
 from test_cut import write_json
 
 from yap_studio import receipt
+from yap_studio.errors import ProcessingError, YapError
+from yap_studio.faces import project as face_project
+from yap_studio.faces.model import Box
 from yap_studio.project.receipts import projection_sha256
 from yap_studio.project.status import ProjectContext
 from yap_studio.screen_blur import patterns, reader, regions
@@ -42,6 +47,7 @@ from yap_studio.screen_blur.reader import ImageText, TextLine
 from yap_studio.screen_blur.regions import Region
 from yap_studio.stages import assemble
 from yap_studio.stages import assemble_picture as stage
+from yap_studio.stages import broll_split as split
 from yap_studio.stages.captions import captions
 from yap_studio.stages.graphics import graphics
 from yap_studio.stages.music import music
@@ -58,34 +64,56 @@ def test_delogo_clamping_and_enable_text() -> None:
         "delogo=x=10:y=20:w=40:h=30:enable='between(t,1.500000,3.250000)'"
     )
     assert stage._delogo([(0.0, None, 10, 20, 40, 30)], 100, 80) == "delogo=x=10:y=20:w=40:h=30"
-    # Boxes touching any frame edge are clamped to [1, W-1] x [1, H-1].
-    assert stage._delogo([(0.0, None, 0, 0, 20, 15)], 100, 80) == "delogo=x=1:y=1:w=19:h=14"
-    assert stage._delogo([(0.0, None, 80, 60, 25, 25)], 100, 80) == "delogo=x=80:y=60:w=19:h=19"
-    assert stage._delogo([(0.0, None, 0, 0, 100, 80)], 100, 80) == "delogo=x=1:y=1:w=98:h=78"
-    # 4 px after clamping is kept; anything smaller is skipped.
-    assert stage._delogo([(0.0, None, 0, 0, 5, 5)], 100, 80) == "delogo=x=1:y=1:w=4:h=4"
+    assert stage._delogo([(0.0, None, 2, 2, 96, 76)], 100, 80) == "delogo=x=2:y=2:w=96:h=76"
+    # Boxes touching any frame edge (x<=1, y<=1, x+w>=W-1, y+h>=H-1) pad by 2 px and shift +2,+2.
+    assert stage._delogo([(0.0, None, 0, 0, 20, 15)], 100, 80) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=2:w=20:h=15,crop=iw-4:ih-4:2:2"
+    )
+    assert stage._delogo([(0.0, None, 1, 10, 20, 15)], 100, 80) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=3:y=12:w=20:h=15,crop=iw-4:ih-4:2:2"
+    )
+    assert stage._delogo([(0.0, None, 80, 60, 25, 25)], 100, 80) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=82:y=62:w=20:h=20,crop=iw-4:ih-4:2:2"
+    )
+    assert stage._delogo([(0.0, None, 79, 20, 20, 15)], 100, 80) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=81:y=22:w=20:h=15,crop=iw-4:ih-4:2:2"
+    )
+    assert stage._delogo([(0.0, None, 0, 0, 100, 80)], 100, 80) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=2:w=100:h=80,crop=iw-4:ih-4:2:2"
+    )
+    assert stage._delogo([(0.0, None, -5, 10, 20, 15)], 100, 80) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=12:w=15:h=15,crop=iw-4:ih-4:2:2"
+    )
+    # 4 px after clipping is kept; anything smaller is skipped without triggering padding.
+    assert stage._delogo([(0.0, None, 0, 0, 4, 4)], 4, 4) == (
+        "pad=iw+4:ih+4:2:2:color=black,delogo=x=2:y=2:w=4:h=4,crop=iw-4:ih-4:2:2"
+    )
     assert stage._delogo(
         [
-            (0.0, None, 0, 10, 4, 20),
-            (0.0, None, 96, 10, 4, 20),
+            (0.0, None, 0, 10, 3, 20),
+            (0.0, None, 97, 10, 4, 20),
             (0.0, None, 10, 10, 20, 3),
             (0.0, None, 200, 10, 20, 20),
         ],
         100,
         80,
     ) == ""
-    assert stage._delogo([(0.0, None, 0, 0, 4, 4)], 4, 4) == ""
+    assert stage._delogo(
+        [(0.0, None, 200, 10, 20, 20), (0.0, None, 10, 20, 40, 30)], 100, 80
+    ) == "delogo=x=10:y=20:w=40:h=30"
     assert stage._delogo(
         [
             (0.5, 1.5, 0, 10, 20, 10),
-            (0.0, 1.0, 0, 0, 4, 10),
+            (0.0, 1.0, 0, 0, 3, 10),
             (0.0, None, 50, 30, 30, 20),
         ],
         100,
         80,
     ) == (
-        "delogo=x=1:y=10:w=19:h=10:enable='between(t,0.500000,1.500000)',"
-        "delogo=x=50:y=30:w=30:h=20"
+        "pad=iw+4:ih+4:2:2:color=black,"
+        "delogo=x=2:y=12:w=20:h=10:enable='between(t,0.500000,1.500000)',"
+        "delogo=x=52:y=32:w=30:h=20,"
+        "crop=iw-4:ih-4:2:2"
     )
 
 
@@ -97,7 +125,9 @@ def test_prefix_includes_delogo_only_with_blur(pictures: dict[str, Path]) -> Non
 
     timed = replace(source, blur=((0.5, 1.5, 0, 10, 60, 30),))
     assert stage._prefix(timed) == (
-        f"{plain},delogo=x=1:y=10:w=59:h=30:enable='between(t,0.500000,1.500000)'"
+        f"{plain},pad=iw+4:ih+4:2:2:color=black,"
+        "delogo=x=2:y=12:w=60:h=30:enable='between(t,0.500000,1.500000)',"
+        "crop=iw-4:ih-4:2:2"
     )
 
     still = replace(source, blur=((0.0, None, 20, 30, 40, 20),))
@@ -469,3 +499,138 @@ def test_assembly_snapshot_screen_blur_inputs_and_plan_retention(
         "plan": None,
         "measured": False,
     })
+
+
+def test_right_edge_blur_box_leaves_no_bright_streak_at_frame_edge(
+    tmp_path: Path, pictures: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(stage, "CRF", 0)
+    monkeypatch.setattr(stage, "PRESET", "ultrafast")
+    custom = {
+        **pictures,
+        "cut": synth.picture_source(
+            tmp_path / "edge-cut.mov",
+            "color=c=blue:s=1080x1920:r=30,drawbox=x=860:y=600:w=220:h=120:c=yellow:t=fill",
+            60,
+        ),
+    }
+    root = project(tmp_path / "project", custom, frames=60, hold_frames=0)
+    layers(root, pictures, monkeypatch, titles=[])
+    monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
+
+    # Box reaches x = W = 1080 over the yellow bar during [0.5, 1.5] s (frames 15..45).
+    regions.blur_add(str(root), 0.5, 1.5, 840, 580, 240, 160)
+    out, _ = render(root)
+
+    graph = (root / "work/picture.ffgraph").read_text(encoding="utf-8")
+    assert "pad=iw+4:ih+4:2:2:color=black," in graph
+    assert "crop=iw-4:ih-4:2:2" in graph
+
+    # Inside the box window (frame 30): rightmost column x = W - 1 has no yellow streak.
+    inside = synth.picture_pixels(out, 30)
+    edge_col = inside[610:710, -1]
+    assert int(edge_col[:, 0].max()) < 30
+    assert int(edge_col[:, 1].max()) < 30
+    assert int(inside[610:710, 870:, 0].max()) < 30
+
+    # Outside the box window (frame 5): yellow bar still reaches the right edge.
+    outside = synth.picture_pixels(out, 5)
+    assert_colour(outside[610:710, -5:], (255, 255, 0))
+
+
+def test_split_broll_over_screen_recording_cut_blurs_bottom_half_in_window(
+    tmp_path: Path, pictures: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(stage, "CRF", 0)
+    monkeypatch.setattr(stage, "PRESET", "ultrafast")
+    custom = {
+        **pictures,
+        "cut": synth.picture_source(
+            tmp_path / "split-screen-cut.mov",
+            "color=c=blue:s=1080x1920:r=30,drawbox=x=400:y=600:w=280:h=120:c=yellow:t=fill",
+            90,
+        ),
+    }
+    root = project(tmp_path / "project", custom, frames=90, hold_frames=0)
+    data = json.loads((root / "project.json").read_bytes())
+    data["video_type"] = "screen_recording"
+    write_json(root / "project.json", data)
+    layers(root, pictures, monkeypatch, titles=[])
+    monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
+    # Split insert spans frames 15..75 (0.5..2.5 s) over the cut.
+    lane(root, [insert(root, pictures["insert"], 15, 75, fit="split")], name="broll")
+    face = Box(440, 650, 200, 280)
+    faces = measured(((face,),) * 90)
+    monkeypatch.setattr(face_project, "cut_faces", lambda *_args: faces)
+
+    # Cut secret window [1.0, 2.0] s (frames 30..60) sits strictly inside the split [15, 75).
+    cut_region = Region(
+        id="sb-55667788",
+        source="cut",
+        kind="key",
+        text_sha256=patterns.text_sha256(_fake_secret("b")),
+        start_s=1.0,
+        end_s=2.0,
+        box=(380 / 1080, 580 / 1920, 320 / 1080, 160 / 1920),
+    )
+    monkeypatch.setattr(
+        regions,
+        "picture_regions",
+        lambda *_args, **_kwargs: {
+            "measured": True,
+            "reason": None,
+            "regions": [cut_region],
+            "added": [],
+            "dropped": [],
+        },
+    )
+
+    out, _ = render(root)
+    layout = split.calculate_layout("broll-one", [face])
+    mapped = layout.map_box(Box(460, 620, 160, 80))
+    box = (round(mapped.x), round(mapped.y), round(mapped.w), round(mapped.h))
+
+    # Inside split AND inside cut blur window (frame 45 = 1.5 s): top is red, bottom box is blue.
+    assert_colour(synth.picture_pixels(out, 45, box=(500, 400, 40, 40)), (255, 0, 0))
+    assert_colour(synth.picture_pixels(out, 45, box=box), (0, 0, 255))
+
+    # Inside split AND outside cut blur window (frames 20, 70): bottom box stays yellow,
+    # proving delogo ran on the cut clock before trim.
+    for frame in (20, 70):
+        assert_colour(synth.picture_pixels(out, frame, box=(500, 400, 40, 40)), (255, 0, 0))
+        assert_colour(synth.picture_pixels(out, frame, box=box), (255, 255, 0))
+
+
+def test_render_picture_fails_closed_when_screen_text_helper_fails(
+    tmp_path: Path, pictures: dict[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected = (
+        "Couldn't read the screen text to check for secrets; "
+        "run it again when the Mac is less busy."
+    )
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(tmp_path / "cache"))
+    root = project(tmp_path / "project", pictures, frames=30, hold_frames=0)
+    layers(root, pictures, monkeypatch, titles=[])
+    monkeypatch.setattr(stage, "captions", lambda _: {"layer": None})
+    lane(root, [insert(root, pictures["insert"], 0, 30, identifier="broll-one")], name="broll")
+
+    helper = tmp_path / "failing-helper"
+    helper.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "sys.stderr.write('Vision failed at image 0: CRImageReaderError error 1\\n')\n"
+        "sys.exit(4)\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o700)
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "helper_executable", lambda: helper)
+
+    out = root / "work/picture.mp4"
+    with pytest.raises(ProcessingError) as caught:
+        stage.render_picture(root, out, work_dir=out.parent)
+    assert isinstance(caught.value, YapError)
+    assert caught.value.message == expected
+    assert caught.value.returncode == 4
+    assert caught.value.suggested_action is not None
+    assert "again" in caught.value.suggested_action.lower()

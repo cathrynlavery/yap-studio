@@ -13,7 +13,7 @@ import pytest
 
 from yap_studio import ffmpeg, product_feedback, tools
 from yap_studio.cache import cache_dir
-from yap_studio.errors import ProcessingError
+from yap_studio.errors import ProcessingError, YapError
 from yap_studio.screen_blur import patterns, reader
 
 # Capture the real function before conftest's autouse fixture replaces it.
@@ -353,6 +353,62 @@ def test_read_video_handles_still_and_cleans_temporary_frames(
     # Temporary PNG frames are deleted as soon as read_video returns.
     for path_str in seen[0]:
         assert not Path(path_str).exists()
+
+
+def test_read_video_fails_closed_on_helper_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = (
+        "Couldn't read the screen text to check for secrets; "
+        "run it again when the Mac is less busy."
+    )
+    clip = tmp_path / "clip.mp4"
+    ffmpeg.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:size=160x90:rate=30:duration=1.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip),
+        ],
+        timeout_s=30,
+    )
+    helper = _executable(
+        tmp_path / "failing-helper",
+        "import sys\n"
+        "sys.stderr.write('Vision failed at image 0: CRImageReaderError error 1\\n')\n"
+        "sys.exit(4)\n",
+    )
+    monkeypatch.setattr(reader, "unavailable_reason", lambda: None)
+    monkeypatch.setattr(reader, "helper_executable", lambda: helper)
+
+    with pytest.raises(ProcessingError) as caught:
+        reader.read_video(clip, every=0.5)
+    assert isinstance(caught.value, YapError)
+    assert caught.value.message == expected
+    assert str(caught.value) == expected
+    assert caught.value.returncode == 4
+    assert caught.value.code == "yap-screen-text_exit_4"
+    assert caught.value.suggested_action is not None
+    assert "again" in caught.value.suggested_action.lower()
+    assert "later" in caught.value.suggested_action.lower()
+
+    exit3 = _executable(
+        tmp_path / "unreadable-helper",
+        "import sys\nsys.stderr.write('Cannot decode image\\n')\nsys.exit(3)\n",
+    )
+    monkeypatch.setattr(reader, "helper_executable", lambda: exit3)
+    with pytest.raises(ProcessingError) as caught_exit3:
+        reader.read_images([tmp_path / "a.png"])
+    assert caught_exit3.value.message == expected
+    assert caught_exit3.value.returncode == 3
 
 
 def _monospace_font() -> str | None:
