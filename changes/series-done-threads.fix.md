@@ -1,1 +1,0 @@
-- Fold handled notes from earlier versions behind a toggle so open notes stay clear.

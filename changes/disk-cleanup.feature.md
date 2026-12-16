@@ -1,2 +1,0 @@
-- Add `yap-studio disk` to report project and shared-cache usage and clear rebuildable stage outputs with `--clean --yes`.
-- Add `yap-studio archive` and `yap-studio restore` to pack project decisions with take hashes and restore them after verifying raw takes.

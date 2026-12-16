@@ -1,2 +1,0 @@
-- Add `assemble --stills` to build a contact sheet and check every graphic without rendering.
-- Final renders run this check first, stopping on cut-off graphics, cropped B-roll or face overlap.

@@ -2,6 +2,67 @@
 
 ## Unreleased
 
+## 1.6.0 (2026-12-16)
+
+Each video now starts from a short brief, and every version is checked against it and says what changed since the last one, with the note each change answers. Versions can be rolled back whole or mixed, and a footage library finds shots you have used or never used. Agents can ask you a question on the review page. Covers are made after every edit and can be mixed and reviewed in a phone frame. New: shorts from a long video, your webcam in a corner over a screen recording, automatic blur of keys and passwords on screen, and approved videos uploaded to YouTube as private drafts. Rendering moves to HyperFrames 0.10.46.
+
+### Features
+
+- Each video gets a short brief before the cut (point, who it is for, hook, ask, platform, length, must-say lines) with `yap-studio brief show|set|approve`, made from a quick Q&A or a voice memo; the review page shows it at the top and says when a version was made under an older brief.
+- Every version is checked against its brief: length, platform, must-say lines, the ask and the hook. `verify` reports a `brief` section and the review page shows how many were met and what is missing.
+- Each saved version lists what changed since the last one in plain words, with the review note each change answers, on the review page and with `yap-studio versions changes`.
+- Roll back now restores a version's graphics, style, captions, text hook, music and grade as well as its cut.
+- Mix parts of saved versions with `yap-studio versions mix`, for example one version's cut with another's captions; the next saved version says what it mixed.
+- Agents can ask a question on the review page with `yap-studio review ask`; the creator answers with one tap and the answer goes with the next notes.
+- Review pages opened from the list have an All videos button that returns to the list at the item you were on, keeping a note you were typing.
+- When a video finishes, run and versions save make three cover options from your chosen text hook and list them right after the video in its review. Approving one records it against that video. Turn this off with yap-studio auto-covers off.
+- Mix cover looks and headline wordings in file review, preview the composition and Discover tiles, and save exact portrait and square picks on approval.
+- Include the selected cover parts in new notes, decision records and approval hooks, and queue separate look and wording taste proposals.
+- Cover reviews say cover instead of video, show the cover large in a phone frame, and let you tap the cover to pin numbered notes. Copied cover notes list each pin as (x%, y%) with no timestamps.
+- The review list keeps covers right after the video they belong to and labels each item Video or Cover when both are listed.
+- Cover options skip a frame that repeats another option's shot when your no-repeated-shot cover rule is approved.
+- Keep a local library of Discover screenshots with `yap-studio discover add`, `list` and `remove`; each screenshot's cover tile is found automatically.
+- Covers without a feed of their own preview up to three library screenshots, a different pick for each cover.
+- A footage library: each saved version records which takes and B-roll it used and which seconds, so `yap-studio media used`, `unused` and `where FILE` find a shot you already used or never used; `media backfill` records older versions. Also MCP tools.
+- Add `yap-studio disk` to report project and shared-cache usage and clear rebuildable stage outputs with `--clean --yes`.
+- Add `yap-studio archive` and `yap-studio restore` to pack project decisions with take hashes and restore them after verifying raw takes.
+- Blur on-screen API keys, passwords and other secrets automatically on macOS during assembly, fail `verify` on readable secrets (`privacy.secret`), and manage blur boxes with `yap-studio blur list|add|drop` and matching MCP tools.
+- Put your webcam in a rounded corner box over a screen recording with `--webcam FILE`. The two recordings line up by sound, the better sound is used, and captions move up to clear the box.
+- Switch the webcam per stretch between a corner, full frame and screen only with a `webcam` timeline element; `yap-studio webcam corners DIR` suggests the quietest corner.
+- Turn a finished long video into vertical shorts: `yap-studio shorts` lists sentence-aligned 30 to 60 s moments for the agent to pick, then makes one 9:16 project per pick with the parent's takes, words, style and rules.
+- Approve a phrase spelling once to reuse it in future project captions. Project fixes take priority, and you can revoke the rule.
+- Add `assemble --stills` to build a contact sheet and check every graphic without rendering.
+- Final renders run this check first, stopping on cut-off graphics, cropped B-roll or face overlap.
+- Approving a version in a project review (Yap Studio home) now also records the file approval, so decision hooks run for it.
+- Add `yap-studio hooks youtube-draft` to upload approved horizontal videos to your YouTube channel as private videos with their chapter list, and hand vertical or square videos to a `--vertical` scheduler command.
+- Add `yap-studio hooks youtube-draft --login CLIENT_SECRETS` to sign in with a Google Desktop app OAuth client and save credentials locally with mode 0600.
+- Add `on_decision.timeout_s` in `hooks.json` (positive whole seconds, default 120) so long-running hook commands such as video uploads do not time out early.
+
+### Fixes
+
+- Default bottom captions move above the selected destination’s lower controls when there is room. Fixed placement stays put.
+- What changed shows the caption text before and after a correction. Tap its time to see the phrase in the saved video.
+- Tap the first and last words to correct a caption phrase. Both spelling fields now make a complete note on their own.
+- Review, approval and the downloaded check report use the checks saved for the exact final video. Repeated problems link to their first occurrence.
+- A review fix to the last caption of a video no longer stops the render at assemble.
+- On phones, the video, Play and Comment appear before version history. The brief opens on demand and keeps its point and warnings visible.
+- Read screen-recording takes before cropping to the delivery frame and flag token-shaped fragments cut off at a frame edge so cropped secrets are blurred and never slip past `verify`.
+- Fold handled notes from earlier versions behind a toggle so open notes stay clear.
+- Speech checks accept the original spoken phrase behind a corrected spelling and still flag nearby words that differ.
+- Brief checks flag a missing or negated closing request even if the speaker says its key word. An explicit “No ask” leaves the ending out of the score.
+
+### Performance
+
+- When a review round changes only some captions, only the seconds around those captions render again; the rest of the caption layer is reused.
+
+### Dependencies
+
+- Pin the renderer to HyperFrames 0.10.46.
+
+### Docs
+
+- Setup and review instructions open the style and review pages on your computer first, with the phone link as an option. The README covers 1.5.0, and the Claude Desktop install uses the `.mcpb` from each release.
+
 ## 1.5.0 (2026-12-09)
 
 File reviews now have Approve and Send notes buttons, work on a phone with no connection, and let you mark notes done; approved videos move to the bottom of the list. Covers can be reviewed in feed mockups, and a local command or webhook can run when a video is approved or notes are sent. New opt-in hook treatments put text in a box, words behind you or a cutout reveal over your video. Music stays level under your voice and can loop a short track, and verify checks text against the TikTok and Reels safe areas. Rendering moves to HyperFrames 0.10.29 and needs Node 22.19 or newer.

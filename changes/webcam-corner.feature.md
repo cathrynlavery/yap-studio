@@ -1,2 +1,0 @@
-- Put your webcam in a rounded corner box over a screen recording with `--webcam FILE`. The two recordings line up by sound, the better sound is used, and captions move up to clear the box.
-- Switch the webcam per stretch between a corner, full frame and screen only with a `webcam` timeline element; `yap-studio webcam corners DIR` suggests the quietest corner.
