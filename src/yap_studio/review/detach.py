@@ -167,6 +167,14 @@ def _start(
         command.extend(("--public-base", args.public_base))
     if args.phone:
         command.append("--phone")
+    if getattr(args, "covers", False):
+        command.append("--covers")
+    if getattr(args, "tabs", None) is not None:
+        command.extend(("--tabs", str(args.tabs.resolve())))
+    if getattr(args, "tab", None) is not None:
+        command.extend(("--tab", args.tab))
+    if getattr(args, "publish_tab", False):
+        command.append("--publish-tab")
     command.extend(("--json", "--no-open"))
     stopped: list[dict] = []
     for path in background.records("review"):
