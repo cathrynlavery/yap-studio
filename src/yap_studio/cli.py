@@ -476,8 +476,10 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
     allowed_hosts = list(args.allow_host)
     if args.public_base is not None:
         allowed_hosts.append(urlsplit(args.public_base).netloc)
-    media_paths = [] if args.versions else _review_media_paths(args.media, covers=args.covers)
-    if not args.covers:
+    # Library callers pass partial namespaces without the newer --covers flag.
+    covers = getattr(args, "covers", False)
+    media_paths = [] if args.versions else _review_media_paths(args.media, covers=covers)
+    if not covers:
         for media_path in media_paths:
             if cover_reason(media_path) is not None:
                 message = (
