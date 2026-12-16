@@ -26,7 +26,7 @@ def test_video_paths(tmp_path: Path, name: str) -> None:
 
 
 @pytest.mark.parametrize("depth", range(5))
-@pytest.mark.parametrize("key", [None, "png", "square", "svg", "path", "file"])
+@pytest.mark.parametrize("key", [None, "png", "clip", "square", "svg", "path", "file"])
 def test_package_options(tmp_path: Path, depth: int, key: str | None) -> None:
     media = tmp_path.joinpath(*(["nested"] * depth), "option.mp4")
     value = str(media.relative_to(tmp_path))

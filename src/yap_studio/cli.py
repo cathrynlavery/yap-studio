@@ -450,6 +450,12 @@ def _review_media_paths(values: Sequence[str], *, covers: bool = False) -> list[
                 )
             except OSError as exc:
                 raise InputError(value, f"could not read directory: {exc.strerror}") from exc
+            if covers:
+                mockups = {f"{child.stem}-{suffix}" for child in children
+                           for suffix in ("feed-1", "feed-2", "feed-3", "grid")}
+                children = [child for child in children
+                            if child.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+                            or child.stem not in mockups]
             if not children:
                 kind = "media" if covers else "video"
                 raise InputError(value, f"no {kind} files directly inside this directory")
@@ -2104,6 +2110,7 @@ def _parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--stop", action="store_true",
                                help="stop matching background reviews, or all without MEDIA")
     review_parser.add_argument("--detached-record", help=argparse.SUPPRESS)
+    review_parser.add_argument("--refresh-tabs", action="store_true", help=argparse.SUPPRESS)
     review_parser.set_defaults(func=_review)
     from yap_studio.review.hooks import add_parser as add_hooks_parser
 

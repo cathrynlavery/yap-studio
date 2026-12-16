@@ -507,7 +507,7 @@ class ReviewServer:
     def server_close(self) -> None:
         """Release the listening socket."""
         if self.tab_publisher is not None:
-            self.tab_publisher.stopped.set()
+            self.tab_publisher.close()
         self._http.server_close()
 
     def list_status(self, video: ReviewVideo, decision: dict | None) -> dict | None:

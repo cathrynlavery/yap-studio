@@ -4,6 +4,8 @@ import json
 import re
 from pathlib import Path
 
+OPTION_KEYS = ("png", "clip", "square", "svg", "path", "file")
+
 
 def cover_reason(path: Path) -> str | None:
     """Return why a resolved media path belongs in a cover review."""
@@ -21,7 +23,7 @@ def cover_reason(path: Path) -> str | None:
                 continue
             for option in options:
                 values = ([option] if isinstance(option, str) else
-                          [option.get(key) for key in ("png", "square", "svg", "path", "file")]
+                          [option.get(key) for key in OPTION_KEYS]
                           if isinstance(option, dict) else [])
                 for value in values:
                     if (isinstance(value, str) and value

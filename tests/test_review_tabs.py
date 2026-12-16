@@ -14,7 +14,7 @@ from test_review_detach import review_env as review_env
 from test_review_server import socket_access as socket_access
 
 from yap_studio import ffmpeg, receipt
-from yap_studio.cli import main
+from yap_studio.cli import _review_media_paths, main
 from yap_studio.review.media import probe_media
 from yap_studio.review.server import ReviewServer, ReviewVideo
 from yap_studio.review.store import ReviewStore
@@ -213,6 +213,73 @@ def test_publishers_preserve_each_others_entries(tmp_path: Path) -> None:
     assert document["links"] == links
 
 
+def test_displaced_publisher_does_not_overwrite_replacement(tmp_path: Path, caplog) -> None:
+    file = tmp_path / "tabs.json"
+    first = TabPublisher(file, "videos", "https://example.org", lambda: 1)
+    replacement = TabPublisher(file, "videos", "https://example.org", lambda: 1)
+    first.start()
+    replacement.start()
+    try:
+        assert first.owner != replacement.owner
+        assert read_tabs(file)["tabs"][0]["owner"] == replacement.owner
+        before = file.read_bytes()
+        first.waiting = lambda: 9
+        with caplog.at_level("INFO"):
+            first.update()
+            first.update()
+        assert first.stopped.is_set()
+        assert file.read_bytes() == before
+        assert len(caplog.records) == 1
+    finally:
+        first.close()
+        replacement.close()
+
+
+@pytest.mark.parametrize("displaced", [False, True])
+def test_server_close_clears_only_owned_tab(live_review: ReviewServer, displaced: bool) -> None:
+    server = live_review
+    other = {"id": "videos", "label": "Videos", "url": "https://example.org", "waiting": 12}
+    entry = {"id": "covers", "label": "Options", "custom": "keep"}
+    links = {"/media/clip.mp4": {"label": "Gallery", "url": "https://example.org/gallery"}}
+    server.tabs.write_text(json.dumps({"schema": SCHEMA, "tabs": [other, entry], "links": links}))
+    server.publish_tab(server.list_url)
+    assert 'aria-current="page"' in _page(server.list_url)
+    replacement = TabPublisher(server.tabs, "covers", "https://example.org/new", lambda: 7)
+    if displaced:
+        replacement.start()
+    try:
+        before = server.tabs.read_bytes()
+        server.shutdown()
+        server.server_close()
+        server.tab_publisher.update()
+        document = read_tabs(server.tabs)
+        assert document["tabs"][0] == other and document["links"] == links
+        assert document["tabs"][1].items() >= entry.items()
+        assert server.tab_publisher.stopped.is_set()
+        if displaced:
+            assert server.tabs.read_bytes() == before
+        else:
+            assert document["tabs"][1]["url"] is None
+            assert document["tabs"][1]["waiting"] is None
+            assert '<a class="review-tab" aria-current="page">Options</a>' in tab_bar(
+                document, "covers",
+            )
+    finally:
+        replacement.close()
+
+
+@pytest.mark.parametrize("suffix", ["feed-1", "feed-2", "feed-3", "grid"])
+def test_cover_directory_skips_companion_mockups(tmp_path: Path, suffix: str) -> None:
+    option, mockup, other = [tmp_path / name for name in
+                             ("option.png", f"option-{suffix}.png", "other.png")]
+    for file in (option, mockup, other):
+        file.write_bytes(b"image")
+    assert _review_media_paths([str(tmp_path)], covers=True) == [option, other]
+    assert _review_media_paths([str(mockup)], covers=True) == [mockup]
+    option.unlink()
+    assert _review_media_paths([str(tmp_path)], covers=True) == [mockup, other]
+
+
 @pytest.mark.parametrize("directory", [False, True])
 def test_cli_refuses_cover_before_server_start(
     media_files: tuple[Path, Path], directory: bool, monkeypatch, capsys,
@@ -244,16 +311,22 @@ def test_cli_accepts_covers_and_publishes_public_list(
     socket_access,
 ) -> None:
     monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setattr(ReviewServer, "serve_forever", lambda _self: None)
+    published = []
+
+    def serve(server):
+        published.append(read_tabs(server.tabs)["tabs"][0])
+
+    monkeypatch.setattr(ReviewServer, "serve_forever", serve)
     tabs = tmp_path / "tabs.json"
     media = media_files[0] if single else media_files[0].parent
     assert main(["review", str(media), "--covers", "--tabs", str(tabs), "--tab", "covers",
                  "--publish-tab", "--public-base", "https://example.org", "--no-open",
                  "--json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    entry = json.loads(tabs.read_text())["tabs"][0]
+    [entry] = published
     assert output["list"].startswith("https://example.org/?t=")
     assert entry["url"] == output["list"] and entry["waiting"] == (1 if single else 2)
+    assert read_tabs(tabs)["tabs"][0]["url"] is None
 
 
 @pytest.mark.e2e

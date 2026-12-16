@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import tempfile
 import threading
 from collections.abc import Callable
@@ -76,17 +77,21 @@ class TabPublisher:
 
     def __init__(self, path: Path, tab_id: str, url: str, waiting: Callable[[], int]) -> None:
         self.path, self.tab_id, self.url, self.waiting = path, tab_id, url, waiting
+        self.owner = f"{os.getpid()}:{secrets.token_hex(8)}"
+        self.claimed = False
         self.stopped = threading.Event()
         self.warned = False
 
-    def update(self) -> None:
+    def update(self, *, clear: bool = False) -> None:
         """Lock, re-read and atomically replace only when our count or URL changes."""
         try:
             import fcntl
 
-            waiting = self.waiting()
+            url, waiting = (None, None) if clear else (self.url, self.waiting())
             with Path(str(self.path) + ".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                if self.stopped.is_set() and not clear:
+                    return
                 try:
                     document = json.loads(self.path.read_text(encoding="utf-8"))
                 except FileNotFoundError:
@@ -97,15 +102,20 @@ class TabPublisher:
                 tabs = document["tabs"]
                 entry = next((tab for tab in tabs
                               if isinstance(tab, dict) and tab.get("id") == self.tab_id), None)
-                if entry is not None and entry.get("url") == self.url \
-                        and entry.get("waiting") == waiting:
+                if (self.claimed or clear) and (entry is None or entry.get("owner") != self.owner):
+                    if not self.stopped.is_set():
+                        logging.getLogger(__name__).info("review tab %s changed owner", self.tab_id)
+                    self.stopped.set()
+                    return
+                if (entry is not None and entry.get("owner") == self.owner
+                        and entry.get("url") == url and entry.get("waiting") == waiting):
                     return
                 if entry is None:
                     if len(tabs) >= 6:
                         raise ValueError("review tabs file already has 6 tabs")
                     entry = {"id": self.tab_id, "label": self.tab_id[:1].upper() + self.tab_id[1:]}
                     tabs.append(entry)
-                entry.update(url=self.url, waiting=waiting,
+                entry.update(owner=self.owner, url=url, waiting=waiting,
                              updated_at=datetime.now(UTC).isoformat())
                 temporary = None
                 try:
@@ -116,6 +126,7 @@ class TabPublisher:
                         json.dump(document, output, ensure_ascii=False)
                         output.write("\n")
                     os.replace(temporary, self.path)
+                    self.claimed = True
                 finally:
                     if temporary is not None:
                         temporary.unlink(missing_ok=True)
@@ -123,6 +134,11 @@ class TabPublisher:
             if not self.warned:
                 logging.getLogger(__name__).warning("could not publish review tab: %s", exc)
                 self.warned = True
+
+    def close(self) -> None:
+        """Stop updates and clear the link only while we still own the entry."""
+        self.stopped.set()
+        self.update(clear=True)
 
     def start(self) -> None:
         """Publish at startup, then check every 15 seconds until the server closes."""
