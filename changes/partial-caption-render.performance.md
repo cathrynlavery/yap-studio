@@ -1,1 +1,0 @@
-- When a review round changes only some captions, only the seconds around those captions render again; the rest of the caption layer is reused.

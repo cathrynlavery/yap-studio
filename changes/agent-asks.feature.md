@@ -1,1 +1,0 @@
-- Agents can ask a question on the review page with `yap-studio review ask`; the creator answers with one tap and the answer goes with the next notes.

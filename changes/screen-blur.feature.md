@@ -1,1 +1,0 @@
-- Blur on-screen API keys, passwords and other secrets automatically on macOS during assembly, fail `verify` on readable secrets (`privacy.secret`), and manage blur boxes with `yap-studio blur list|add|drop` and matching MCP tools.

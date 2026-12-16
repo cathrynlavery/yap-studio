@@ -1,1 +1,0 @@
-- A review fix to the last caption of a video no longer stops the render at assemble.
