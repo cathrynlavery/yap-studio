@@ -64,6 +64,8 @@ for name in ("ffmpeg", "x265"):
     path.write_text(text)
 EOF
 
+# Homebrew trusts only formulae named on the install line, so trust the verified x265 dependency.
+brew trust --formula "$PIN_TAP/x265"
 retry brew install --formula "$PIN_TAP/ffmpeg" espeak-ng
 
 found="$(ffmpeg -version | head -n 1)"
