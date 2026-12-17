@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import queue
@@ -13,6 +14,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -453,6 +455,63 @@ def test_missing_media_and_invalid_stop_options(review_env: dict[str, str]) -> N
     invalid = command(review_env, "--stop", "--phone")
     assert invalid.returncode == 2
     assert "error:" in invalid.stderr
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_ensure_versions_preserves_published_tab_flags_under_launch_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, automatic: bool,
+) -> None:
+    import fcntl
+
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", str(tmp_path / "data"))
+    folder = background.directory()
+    folder.mkdir(parents=True)
+    record = folder / "review-old.json"
+    flags = ["--covers", "--tabs", str(tmp_path / "tabs.json"), "--tab", "videos", "--publish-tab"]
+    saved = {"pid": 12345, "media": [str(tmp_path)], "versions": True,
+             "command": [sys.executable, "-m", "yap_studio", "review", str(tmp_path), *flags]}
+    record.write_text(json.dumps(saved))
+    monkeypatch.setattr("yap_studio.cli._prepare_review", lambda _args:
+                        (None, [SimpleNamespace(sha256="new")], []))
+    monkeypatch.setattr(detach, "_reusable", lambda *_args: False)
+    spawned = []
+
+    def stop(path, previous):
+        assert previous == saved
+        with (folder / "review-launch.lock").open("w") as lock:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        background.remove_record(path)
+        return True, True
+
+    def spawn(argv, **_kwargs):
+        spawned.append(argv)
+        return None, record, record.with_suffix(".log")
+
+    monkeypatch.setattr(background, "stop_record", stop)
+    monkeypatch.setattr(background, "spawn_record", spawn)
+    monkeypatch.setattr(background, "ready", lambda *_a, **_kw:
+                        {"pid": 54321, "document": {"list": "https://example.org", "videos": []}})
+
+    def run(argv, **_kwargs):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            result = main(argv[3:])
+        return subprocess.CompletedProcess(argv, result, output.getvalue())
+
+    monkeypatch.setattr(detach.subprocess, "run", run)
+    if automatic:
+        assert detach.ensure_versions(tmp_path)["status"] == "ready"
+    else:
+        assert main(["review", str(tmp_path), "--versions", "--detach", "--no-open", "--json",
+                     "--tabs", str(tmp_path / "explicit.json"), "--tab", "explicit"]) == 0
+    [argv] = spawned
+    if automatic:
+        assert argv[-len(flags) - 2:-2] == flags
+    else:
+        assert "--covers" not in argv and "--publish-tab" not in argv
+        assert argv[argv.index("--tabs") + 1] == str(tmp_path / "explicit.json")
+        assert argv[argv.index("--tab") + 1] == "explicit"
 
 
 def test_reusable_matches_series_video_and_saved_covers(

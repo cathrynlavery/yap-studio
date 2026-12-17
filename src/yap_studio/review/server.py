@@ -98,6 +98,7 @@ from yap_studio.review.store import (
     UnknownRoundError,
     round_to_dict,
 )
+from yap_studio.review.tabs import TabPublisher, covers_link, read_tabs, tab_bar
 from yap_studio.review.video_map import video_map
 from yap_studio.review.voice_fixes import clip_bytes, review_fixes
 from yap_studio.taste import TasteRefusal, UnknownProposalError, decide, inbox_view
@@ -408,6 +409,10 @@ class ReviewServer:
         series: ReviewSeries | None = None,
         cover_for: dict | None = None,
         send_runner: Callable[[Callable[[], None]], None] | None = None,
+        covers: bool = False,
+        tabs: Path | None = None,
+        tab: str | None = None,
+        no_covers: bool = False,
     ) -> None:
         from yap_studio.review.phone import is_lan_address
 
@@ -417,6 +422,10 @@ class ReviewServer:
         self.host = host
         self._allowed_hosts = tuple(parse_allowed_host(entry) for entry in allowed_hosts)
         self.store = store
+        self.covers, self.tabs, self.tab = covers, tabs, tab
+        # Set when the CLI already refused cover files: stills are then ordinary items.
+        self.no_covers = no_covers
+        self.tab_publisher: TabPublisher | None = None
         self.owner = {"pid": os.getpid(), "instance": secrets.token_hex(16)}
         self._send_runner = send_runner if send_runner is not None else _start_send
         link = store.series_link(series.id) if series is not None else None
@@ -438,7 +447,9 @@ class ReviewServer:
         )
         if len({video.sha256 for video in self.videos}) != len(self.videos):
             raise ValidationError("media", "duplicate video; give each video's contents only once")
-        self.list_token = secrets.token_urlsafe(24) if len(self.videos) > 1 else None
+        self.list_token = secrets.token_urlsafe(24) if (
+            len(self.videos) > 1 or covers or tabs is not None
+        ) else None
         self._thumbnails: dict[str, bytes] = {}
         self._thumbnail_lock = threading.Lock()
         self._parts_lock = threading.Lock()
@@ -473,7 +484,7 @@ class ReviewServer:
     def video_urls(self) -> tuple[str, ...]:
         """Return each token link in argument order."""
         origin = f"http://{self.host}:{self.port}"
-        if len(self.videos) == 1:
+        if self.list_token is None:
             return (f"{origin}/?t={self.token}",)
         return tuple(
             f"{origin}/v/{number}/?t={video.token}"
@@ -495,7 +506,25 @@ class ReviewServer:
 
     def server_close(self) -> None:
         """Release the listening socket."""
+        if self.tab_publisher is not None:
+            self.tab_publisher.close()
         self._http.server_close()
+
+    def list_status(self, video: ReviewVideo, decision: dict | None) -> dict | None:
+        """Share list status logic with the published waiting count."""
+        return (_series_status(video.series, self.store) if video.series is not None
+                else decision_status(decision))
+
+    def publish_tab(self, url: str) -> None:
+        """Publish the final public list URL and keep its waiting count current."""
+        def waiting() -> int:
+            return sum(
+                (self.list_status(video, self.store.decision(video.sha256)) or {}).get("state")
+                not in {"approved", "scrapped"} for video in self.videos
+            )
+
+        self.tab_publisher = TabPublisher(self.tabs, self.tab, url, waiting)
+        self.tab_publisher.start()
 
     def _media_changed(self, stream=None) -> bool:
         if not hasattr(self, "_known_media"):
@@ -1802,15 +1831,18 @@ class ReviewServer:
                 for number, video in enumerate(review.videos, 1):
                     if video.series is None:
                         decision = review.store.decision(video.sha256)
-                        status = decision_status(decision)
                     else:
                         decision = None
-                        status = _series_status(video.series, review.store)
+                    status = review.list_status(video, decision)
                     videos.append({
                         "number": number, "name": video.media.name, "sha256": video.sha256,
                         "url": f"v/{number}/?t={video.token}#list={review.list_token}",
                         "decision": decision, "status": status,
-                        "cover": is_cover(video.media.path),
+                        # A CLI video list refuses covers at launch, so a still left on it (a
+                        # before/after frame) is a list item, not a cover.
+                        "cover": review.covers or video.cover_for is not None or (
+                            not review.no_covers and is_cover(video.media.path)
+                        ),
                         "cover_for": video.cover_for,
                     })
                 return {"videos": videos, "list": f"?t={review.list_token}"}
@@ -1822,6 +1854,7 @@ class ReviewServer:
                 approved: list[str] = []
                 scrapped: list[str] = []
                 listing = self._list_json()
+                navigation = read_tabs(review.tabs)
                 has_covers = any(item["cover"] for item in listing["videos"])
                 has_videos = any(not item["cover"] for item in listing["videos"])
                 mixed = has_videos and has_covers
@@ -1849,7 +1882,9 @@ class ReviewServer:
                     zip(review.videos, listing["videos"], strict=True), 1
                 ):
                     duration = video.media.duration_s
-                    length = "Unknown duration" if duration is None else f"{duration:.1f} s"
+                    length = ("Still image" if is_cover(video.media.path)
+                              else "Unknown duration" if duration is None
+                              else f"{duration:.1f} s")
                     if review.phone:
                         length += f" · {link_label(review.phone['via'])}"
                     link = escape(item["url"], quote=True)
@@ -1871,6 +1906,7 @@ class ReviewServer:
                         f'data-video="{escape(str(number), quote=True)}" '
                         f'data-token="{escape(video.token, quote=True)}">Undo scrap</button>'
                     ) if state == "scrapped" else ""
+                    secondary = covers_link(navigation, video.media.path)
                     if item["cover"]:
                         if last_video is not None:
                             key: tuple[str, object] = ("video", last_video[0])
@@ -1882,11 +1918,24 @@ class ReviewServer:
                             flush_covers()
                             pending_key = key
                             pending_heading = group_heading
-                        pending_covers.append(
-                            f'<li><a href="{link}"><img class="cover-thumbnail" '
+                        thumbnail = (
+                            '<video class="cover-thumbnail" '
+                            f'src="v/{number}/media?t={escape(video.token, quote=True)}" '
+                            f'poster="v/{number}/api/thumbnail?'
+                            f't={escape(video.token, quote=True)}" '
+                            'muted autoplay loop playsinline preload="metadata" '
+                            'width="180" height="320"></video>'
+                        ) if review.covers and video.media.path.suffix.lower() in {
+                            ".mp4", ".mov", ".m4v", ".mkv", ".webm",
+                        } else (
+                            '<img class="cover-thumbnail" '
                             f'src="v/{number}/api/thumbnail?t={escape(video.token, quote=True)}" '
                             'alt="" loading="lazy" width="180" height="320">'
-                            f'{tags}<small>{escape(video.media.name, quote=True)}</small></a></li>'
+                        )
+                        pending_covers.append(
+                            f'<li><a href="{link}">{thumbnail}'
+                            f'{tags}<small>{escape(video.media.name, quote=True)}</small></a>'
+                            f'{secondary}</li>'
                         )
                         continue
                     flush_covers()
@@ -1898,7 +1947,7 @@ class ReviewServer:
                         '<span class="review-details">'
                         f'<span>{escape(video.media.name, quote=True)}</span>'
                         f'<span class="muted">{escape(length, quote=True)}</span>'
-                        f'{tags}</span></a>{undo}</li>'
+                        f'{tags}</span></a>{secondary}{undo}</li>'
                     )
                     if state == "scrapped":
                         scrapped.append(row)
@@ -1969,6 +2018,7 @@ class ReviewServer:
                     .replace("<!-- approved -->", approved_section)
                     .replace("<!-- scrapped -->", scrapped_section)
                     .replace("<!-- start -->", action)
+                    .replace("<!-- tabs -->", tab_bar(navigation, review.tab))
                 )
                 self._bytes(200, payload, "text/html; charset=utf-8")
 
@@ -2002,7 +2052,8 @@ class ReviewServer:
                 parsed = urlsplit(self.path)
                 path = parsed.path
                 query = parse_qs(parsed.query, keep_blank_values=True)
-                multiple = len(getattr(review, "videos", ())) > 1
+                multiple = (len(getattr(review, "videos", ())) > 1
+                            or getattr(review, "list_token", None) is not None)
                 if multiple:
                     if path == "/":
                         if not self._authorized(query, review.list_token):

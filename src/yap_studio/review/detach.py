@@ -89,7 +89,7 @@ def ensure_versions(project_dir: Path) -> dict:
         result = subprocess.run(
             # Same options as the agent's review command, so its later call reuses this page.
             [sys.executable, "-m", "yap_studio", "review", "--versions", str(project_dir),
-             "--phone", "--detach", "--no-open", "--json"],
+             "--phone", "--detach", "--no-open", "--json", "--refresh-tabs"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=90, check=False,
         )
         if result.returncode == 0:
@@ -167,6 +167,14 @@ def _start(
         command.extend(("--public-base", args.public_base))
     if args.phone:
         command.append("--phone")
+    if getattr(args, "covers", False):
+        command.append("--covers")
+    if getattr(args, "tabs", None) is not None:
+        command.extend(("--tabs", str(args.tabs.resolve())))
+    if getattr(args, "tab", None) is not None:
+        command.extend(("--tab", args.tab))
+    if getattr(args, "publish_tab", False):
+        command.append("--publish-tab")
     command.extend(("--json", "--no-open"))
     stopped: list[dict] = []
     for path in background.records("review"):
@@ -174,6 +182,15 @@ def _start(
         if previous is None:
             background.remove_record(path)
         elif previous.get("media") == media and previous.get("versions") == args.versions:
+            if getattr(args, "refresh_tabs", False):
+                saved_command = iter(previous.get("command", []))
+                flags = []
+                for part in saved_command:
+                    if part in {"--covers", "--publish-tab"}:
+                        flags.append(part)
+                    elif part in {"--tabs", "--tab"}:
+                        flags.extend((part, next(saved_command)))
+                command[-2:-2] = flags
             if args.versions and _reusable(path, previous, command, newest_sha, cover_shas):
                 return _show(previous, args)
             signaled, done = background.stop_record(path, previous)

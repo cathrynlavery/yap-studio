@@ -431,9 +431,11 @@ def _speech_download(_args: argparse.Namespace) -> int:
     return 0
 
 
-def _review_media_paths(values: Sequence[str]) -> list[Path]:
-    """Expand each directory's direct video files while keeping argument order."""
+def _review_media_paths(values: Sequence[str], *, covers: bool = False) -> list[Path]:
+    """Expand direct video files, plus stills for covers, keeping argument order."""
     extensions = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
+    if covers:
+        extensions.update({".png", ".jpg", ".jpeg", ".webp"})
     media_paths: list[Path] = []
     for value in values:
         candidate = Path(value)
@@ -448,8 +450,15 @@ def _review_media_paths(values: Sequence[str]) -> list[Path]:
                 )
             except OSError as exc:
                 raise InputError(value, f"could not read directory: {exc.strerror}") from exc
+            if covers:
+                mockups = {f"{child.stem}-{suffix}" for child in children
+                           for suffix in ("feed-1", "feed-2", "feed-3", "grid")}
+                children = [child for child in children
+                            if child.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+                            or child.stem not in mockups]
             if not children:
-                raise InputError(value, "no video files directly inside this directory")
+                kind = "media" if covers else "video"
+                raise InputError(value, f"no {kind} files directly inside this directory")
             media_paths.extend(paths.validate_input(child) for child in children)
         else:
             media_paths.append(paths.validate_input(value))
@@ -458,6 +467,7 @@ def _review_media_paths(values: Sequence[str]) -> list[Path]:
 
 def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewVideo], list[str]]:
     """Validate and load review videos before a server is started."""
+    from yap_studio.review.cover_media import cover_reason
     from yap_studio.review.launch import version_video
     from yap_studio.review.media import file_identity, probe_media
     from yap_studio.review.server import ReviewVideo
@@ -466,7 +476,20 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
     allowed_hosts = list(args.allow_host)
     if args.public_base is not None:
         allowed_hosts.append(urlsplit(args.public_base).netloc)
-    media_paths = [] if args.versions else _review_media_paths(args.media)
+    # Library callers pass partial namespaces without the newer --covers flag.
+    covers = getattr(args, "covers", False)
+    media_paths = [] if args.versions else _review_media_paths(args.media, covers=covers)
+    if not covers:
+        for media_path in media_paths:
+            if cover_reason(media_path) is not None:
+                message = (
+                    f"{media_path.name} is a cover. Covers go in the cover gallery "
+                    "(cover_gallery.py build), not a video list; use --covers for a "
+                    "covers-only review."
+                )
+                error = ValidationError("media", message)
+                error.message, error.code, error.suggested_action = message, "cover_media", None
+                raise error
     store = ReviewStore(data_dir())
     videos: list[ReviewVideo] = [version_video(args.media, store, _review_media_paths)] \
         if args.versions else []
@@ -542,6 +565,8 @@ def _review_error(exc: YapError, *, json_output: bool) -> None:
     """Print one review error in the requested format."""
     if json_output:
         print(json.dumps({"error": exc.to_dict()}), file=sys.stderr)
+    elif exc.code == "cover_media":
+        print(exc.message, file=sys.stderr)
     else:
         print(f"error: {exc.message}", file=sys.stderr)
         if exc.suggested_action:
@@ -693,6 +718,20 @@ def _review(args: argparse.Namespace) -> int:
     """Start local review sessions for videos on one server."""
     from yap_studio.review import detach
     from yap_studio.review.server import ReviewServer
+    from yap_studio.review.tabs import TAB_ID
+
+    try:
+        if args.covers and args.versions:
+            raise ValidationError("covers", "cannot combine --covers with --versions")
+        if args.tab is not None and args.tabs is None:
+            raise ValidationError("tab", "--tab requires --tabs")
+        if args.tab is not None and not TAB_ID.fullmatch(args.tab):
+            raise ValidationError("tab", "must match [a-z0-9-]{1,32}")
+        if args.publish_tab and args.tab is None:
+            raise ValidationError("publish-tab", "--publish-tab requires --tab")
+    except YapError as exc:
+        _review_error(exc, json_output=args.json)
+        return 2
 
     if (args.stop or args.detach) and not detach.posix_supported():
         _review_error(YapError(
@@ -733,7 +772,8 @@ def _review(args: argparse.Namespace) -> int:
             first.media, first.sha256, first.previous_sha, store, host=host,
             port=args.port, token=first.token, media_identity=first.media_identity,
             allowed_hosts=hosts, additional_videos=videos[1:], series=first.series,
-            cover_for=first.cover_for,
+            cover_for=first.cover_for, covers=args.covers, tabs=args.tabs, tab=args.tab,
+            no_covers=not args.covers and not args.versions,
         )
 
     stopping = False
@@ -805,6 +845,8 @@ def _review(args: argparse.Namespace) -> int:
             for video, url in zip(videos, server.video_urls, strict=True)
         ]
         document = {"list": review_url if server.list_url else None, "videos": video_links}
+        if args.publish_tab:
+            server.publish_tab(document["list"])
         if phone_via is not None:
             document["phone"] = {"via": phone_via, "url": review_url}
             server.phone = document["phone"]
@@ -2035,6 +2077,12 @@ def _parser() -> argparse.ArgumentParser:
         epilog="To mark a note handled: yap-studio review done MEDIA --comment ID --by NAME "
         "[--note TEXT], or --reopen.")
     review_parser.add_argument("media", nargs="*", metavar="MEDIA")
+    review_parser.add_argument("--covers", action="store_true", help="review all MEDIA as covers")
+    review_parser.add_argument("--tabs", type=Path, metavar="FILE",
+                               help="read shared review tabs and cover links from JSON")
+    review_parser.add_argument("--tab", metavar="ID", help="select this tab in --tabs")
+    review_parser.add_argument("--publish-tab", action="store_true",
+                               help="publish this tab's list URL and waiting count")
     review_parser.add_argument(
         "--versions", action="store_true",
         help="treat MEDIA as versions of one video, oldest first, or one project folder "
@@ -2064,6 +2112,7 @@ def _parser() -> argparse.ArgumentParser:
     review_parser.add_argument("--stop", action="store_true",
                                help="stop matching background reviews, or all without MEDIA")
     review_parser.add_argument("--detached-record", help=argparse.SUPPRESS)
+    review_parser.add_argument("--refresh-tabs", action="store_true", help=argparse.SUPPRESS)
     review_parser.set_defaults(func=_review)
     from yap_studio.review.hooks import add_parser as add_hooks_parser
 
