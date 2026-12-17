@@ -2043,6 +2043,7 @@ def _assemble_impl(project_dir: Path, *, force: bool = False,
                 brief_root = _write_brief_root(work / "brief-inputs", snapshot)
                 used_screen_ranges = _screen_ranges(retained, timeline, context.project)
                 report = verify(str(final), edl=str(verify_path),
+                                music_bed=sound.music_bed,
                                 platform=context.project.platform,
                                 asr=context.project.asr["engine"],
                                 asr_model=context.project.asr.get("model"),

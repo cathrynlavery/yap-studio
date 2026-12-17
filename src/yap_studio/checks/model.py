@@ -33,6 +33,7 @@ CHECK_IDS: tuple[str, ...] = (
     "loudness.integrated",
     "loudness.true_peak",
     "loudness.parts",
+    "audio.room_echo",
     "picture.black",
     "picture.freeze",
     "picture.flash",

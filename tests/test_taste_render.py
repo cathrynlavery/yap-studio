@@ -180,7 +180,7 @@ def project_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[P
         timeline = kwargs["timeline"]
         out.write_bytes(b"sound")
         return SimpleNamespace(samples=(timeline.total_frames + timeline.end_hold_frames) * 1600,
-                               click_stem=None,
+                               click_stem=None, music_bed=False,
                                to_dict=lambda: {})
 
     def mux(args: list[str], **kwargs: Any) -> None:

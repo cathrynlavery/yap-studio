@@ -1426,6 +1426,31 @@ def _word_fixes(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audio_check(args: argparse.Namespace) -> int:
+    """Measure every file without writing beside the originals."""
+    from yap_studio.checks.room_echo import EXIT_CODES, check, summary
+
+    results = []
+    for name in args.files:
+        result = check(Path(name))
+        results.append({"file": name, **result})
+        if not args.json:
+            print(f"{name}  Room echo {summary(result)}")
+            for window in result.get("worst_windows", []):
+                print(f"  {window['timecode']}  {window['tail_db']:.2f} dB"
+                      f"  ({window['word_endings']} word endings)")
+            if "word_endings" in result:
+                floor = result["noise_floor_dbfs"]
+                noise = "n/a" if floor is None else f"{floor:.1f} dBFS"
+                correlation = result["lr_correlation"]
+                print(f"  {result['word_endings']} word endings, noise floor {noise},"
+                      f" clipping {result['clipping_pct']:.4f}%,"
+                      f" L/R {correlation if correlation is not None else 'n/a'}")
+    if args.json:
+        print(json.dumps(results, indent=2, allow_nan=False))
+    return max(EXIT_CODES[row["verdict"]] for row in results)
+
+
 def _ingest_words(args: argparse.Namespace) -> int:
     """Analyze takes, check a recording, or print compact word ids."""
     from yap_studio.stages.ingest import IngestRefusal, ingest, preflight, words_listing
@@ -1911,6 +1936,10 @@ def _parser() -> argparse.ArgumentParser:
     status_parser.add_argument("--json", action="store_true")
     status_parser.add_argument("--wait", type=_wait_seconds, metavar="SECONDS")
     status_parser.set_defaults(func=_project)
+    audio_check = subparsers.add_parser("audio-check", help="check room echo across each file")
+    audio_check.add_argument("files", nargs="+", metavar="FILE")
+    audio_check.add_argument("--json", action="store_true")
+    audio_check.set_defaults(func=_audio_check)
     ingest_parser = subparsers.add_parser("ingest", help="analyze takes and produce source words")
     ingest_parser.add_argument("directory", nargs="?", default=".", metavar="DIR")
     ingest_parser.add_argument("--force", action="store_true")

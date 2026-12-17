@@ -9,6 +9,7 @@ import os
 import re
 import tempfile
 import threading
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -210,7 +211,9 @@ def _newer_feedback(batch: Path, version: VersionManifest) -> bool:
 class HomeState:
     """Read workspace state and cache media facts by file identity."""
 
-    def __init__(self, workspace: Path, *, phone: dict | None = None) -> None:
+    def __init__(self, workspace: Path, *, phone: dict | None = None,
+                 on_take: Callable[[Path], None] | None = None) -> None:
+        self._on_take = on_take
         self.workspace = bridge.workspace_dir(workspace)
         self.phone = phone
         self._metadata: dict[tuple, tuple[str, float | None, int | None, int | None]] = {}
@@ -223,6 +226,8 @@ class HomeState:
         with self._lock:
             if key not in self._metadata:
                 self._metadata[key] = probe(path)
+                if self._on_take is not None:
+                    self._on_take(path)
             return self._metadata[key]
 
     def take_entry(self, path: Path) -> dict:
