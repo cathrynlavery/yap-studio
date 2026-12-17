@@ -479,8 +479,13 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
     # Library callers pass partial namespaces without the newer --covers flag.
     covers = getattr(args, "covers", False)
     media_paths = [] if args.versions else _review_media_paths(args.media, covers=covers)
+    from yap_studio.taste.covers import is_cover
+
     if not covers:
+        has_video = False
         for media_path in media_paths:
+            if has_video and is_cover(media_path):
+                continue
             if cover_reason(media_path) is not None:
                 message = (
                     f"{media_path.name} is a cover. Covers go in the cover gallery "
@@ -490,6 +495,7 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
                 error = ValidationError("media", message)
                 error.message, error.code, error.suggested_action = message, "cover_media", None
                 raise error
+            has_video = has_video or not is_cover(media_path)
     store = ReviewStore(data_dir())
     videos: list[ReviewVideo] = [version_video(args.media, store, _review_media_paths)] \
         if args.versions else []
@@ -533,6 +539,7 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
             )
         if len(cover_videos) == len(options):
             videos.extend(cover_videos)
+    parent = None
     seen: set[str] = set()
     for media_path in media_paths:
         result = store.hash_media(media_path)
@@ -550,11 +557,15 @@ def _prepare_review(args: argparse.Namespace) -> tuple[ReviewStore, list[ReviewV
         store.comments(result.sha256)
         if result.previous_sha256 is not None:
             store.comments(result.previous_sha256)
+        still = is_cover(media_path)
         videos.append(
             ReviewVideo(
-                media, result.sha256, result.previous_sha256, media_identity=result.identity
+                media, result.sha256, result.previous_sha256, media_identity=result.identity,
+                cover_for=parent if still else None,
             )
         )
+        if not covers and not still:
+            parent = {"name": media.name, "sha256": result.sha256}
     if args.reviewer is not None:
         store.set_reviewer(args.reviewer)
     store.reviewer()

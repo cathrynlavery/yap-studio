@@ -28,21 +28,28 @@ Joins whose source edges no longer meet in the reviewed version are left out.
 ## Reviewing covers
 
 When a video finishes, `run` and `versions save` make three cover options from your chosen text
-hook (option 1 is the current pick) and append them as image files right after the video in
+hook (option 1 is the current pick) and show them in the video's Cover section in
 `yap-studio review --versions DIR`. Turn this off with `yap-studio auto-covers off` (or
 `YAP_STUDIO_NO_AUTO_COVERS=1`). Approving a cover option records it against that video.
 
-Open cover images directly with `yap-studio review option.png` (PNG, JPG, JPEG or WebP).
-Always put covers up for review as image files in this mode and never render a cover to `.mp4`
-for review. You can pass covers on their own or alongside edits. Directory expansion stays
-video-only so feed mockups beside covers never become review items.
+For a file review, pass each video followed by its cover images (PNG, JPG, JPEG or WebP).
 
-The review list adapts its heading and labels to what you passed: covers only, videos only, or
-both (with a visible Video or Cover label on every row when mixed). Items stay in argument
-order. Consecutive covers form a portrait grid directly after the item before them, headed
-"Covers for <video>" when a video precedes them, or "Covers: <folder>" otherwise. Covers keep
-their status label in place and never move into the collapsed Approved or Scrapped sections.
-Start reviewing still opens an undecided video first, then an undecided cover.
+```console
+yap-studio review first.mp4 first-a.png first-b.png second.mp4 second-a.png
+```
+
+This opens two projects. Each Cover section shows the video's title and a frame from it.
+Tap an option to see the large preview, feed mockups and any mix-and-match controls.
+Approving one option completes the cover step for that project. Use **Change** to revisit
+the choice. The latest cover decision appears in the summary. Pass images explicitly.
+A video directory still expands to videos only.
+
+To review each cover independently, run `yap-studio review --covers covers/` or pass a
+list of image files with `--covers`. The grid keeps every option in place. Approve, Scrap
+and Send notes each open the next undecided cover. Check **Stay on this item** before
+deciding to keep the current page open. At the end, **All done here** links to the next
+waiting review when one is listed in the shared `--tabs FILE` with a positive waiting count.
+Use `--tab ID --publish-tab` with that file to publish this review's link and waiting count.
 
 A cover page says "Review this cover", hides video playback controls and timestamps, and shows
 the cover large inside a 9:16 phone frame. Tap or click anywhere on the cover to open a note
@@ -168,7 +175,7 @@ in name order, ignoring case on the extension. Files and expanded directories ke
 argument order. Duplicate contents are refused, even under different names. With several
 videos, the command opens and prints a private list link with thumbnails, names and durations, then
 prints each video's link. Each video has its own token and comments; sharing one video's
-link grants access to that video. The list link grants access to all videos in this run.
+link grants access to that video and its attached options. The list link grants access to all projects in this run.
 One video keeps its existing page and printed output.
 
 The playback speed menu under the video offers 1×, 1.5× and 2×. Your choice follows you
@@ -181,10 +188,13 @@ records an approval for that exact file content (its SHA-256), with your reviewe
 the time, in the same store as comments. Send notes, next to it, marks the notes on that
 video as sent; it needs at least one Fix note. On a phone both are full-width buttons.
 
-When you open a video from the list, approving it or sending notes opens the next video
-with no decision yet. When every video has a decision, the page goes back to the list. The
-list shows Approved, Notes sent (N fixes) or Not reviewed for each video, and Start
-reviewing opens the first video without a decision. An approved video shows Undo approval.
+Each project has one row with the status of its video, hook and cover when present.
+**Start reviewing** opens the first undecided step. After **Approve**, **Scrap** or
+**Send notes**, you move through Video, Text hook and Cover in order, then to the next
+unfinished project. A note in progress keeps you on the page. Finished steps collapse
+to a summary, such as “Cover: option 3 picked”, even after a reload. Choose **Change**
+to reopen one. When the list is complete, you return to it.
+
 Sending Fix notes on an approved video clears its approval.
 
 If the file changes after you approve it, the approval stays with the earlier content. The
@@ -256,10 +266,26 @@ yap-studio review --versions my-video
 
 ## Text hook
 
-When three ideas are ready, a Text hook panel appears above the comments. Tap an
-idea or write your own, then press Use this. The panel shows your chosen text and
-adds a note. Send notes passes it to your agent. Text that needs more than two balanced
-lines is refused. Nothing is rendered until you choose.
+For a file review, place `first.mp4.text-hook.json` beside `first.mp4`. The shorter
+`first.text-hook.json` also works. Use the same format as `plans/text-hook.json`.
+
+```json
+{
+  "schema": "yap-studio/text-hook@1",
+  "ideas": ["Look closer", "Start here", "Play it back"],
+  "chosen": "Look closer",
+  "source": "idea"
+}
+```
+
+The panel starts with the current hook. Tap an idea, edit the text inline or replace it,
+then choose **Approve hook**. You can also **Scrap** it or write a note and **Send notes**.
+The decision file and JSON export include `text_hook` with `state`, the exact `text`,
+`source`, `reviewer` and `decided_at`. Sending a hook note saves the note in `text`.
+The sidecar and video approval stay unchanged. A missing or invalid sidecar skips the step.
+
+With `--versions`, the panel above the comments still uses **Use this** to update the
+plan and add a note for your editor. Short labels must fit on one line or two balanced lines.
 
 ## Keep it running
 

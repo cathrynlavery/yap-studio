@@ -3328,7 +3328,8 @@ def test_project_with_covers_starts_with_video_and_requires_project_decision(
     assert listing["videos"][0]["decision"] is None
     assert listing["videos"][0]["status"] == {"state": "approved", "label": "Approved"}
     assert "Start reviewing" not in html
-    assert "Every video and cover has a decision." in html
+    assert "All done here." in html
+    assert "Cover: option 3 picked" in html
     _, approved_rows = html.split('<details class="review-approved">', 1)
     assert f'href="v/1/?t={project_video.token}#list=list-token"' in approved_rows
 
@@ -3572,14 +3573,15 @@ def test_cover_approval_with_cover_for_records_video_in_proposal_and_api(
     cover_server.videos = (video_item, cover_item)
     cover_server.list_token = "list-token"
 
-    # /api/list exposes cover_for and the list page heads the group "Covers for demo-v1.mp4".
+    # The API keeps the cover relationship, while the list shows a single project.
     status, _, list_body = _in_process_request(cover_server, "GET", "/api/list", token="list-token")
     assert status == 200
     listed = json.loads(list_body)["videos"]
     assert listed[0]["cover_for"] is None
     assert listed[1]["cover_for"] == cover_for
     html = _in_process_request(cover_server, "GET", "/", token="list-token")[2].decode()
-    assert "<h2>Covers for demo-v1.mp4</h2>" in html
+    assert "demo-v1.mp4" in html and "Cover: Open" in html
+    assert 'href="v/2/' not in html
 
     # /v/2/api/review exposes cover.for.
     status, _, review_body = _in_process_request(

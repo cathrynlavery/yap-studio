@@ -98,7 +98,7 @@ from yap_studio.review.store import (
     UnknownRoundError,
     round_to_dict,
 )
-from yap_studio.review.tabs import TabPublisher, covers_link, read_tabs, tab_bar
+from yap_studio.review.tabs import TabPublisher, covers_link, next_review_link, read_tabs, tab_bar
 from yap_studio.review.video_map import video_map
 from yap_studio.review.voice_fixes import clip_bytes, review_fixes
 from yap_studio.taste import TasteRefusal, UnknownProposalError, decide, inbox_view
@@ -188,6 +188,20 @@ def decision_status(decision: dict | None) -> dict | None:
         fixes = sent["fixes"]
         return {"state": "sent", "label": f"Notes sent ({fixes} fix{'es' if fixes != 1 else ''})"}
     return {"state": "open", "label": "Not reviewed"}
+
+
+def _file_hook(video: ReviewVideo) -> dict | None:
+    if video.series or video.cover_for or is_cover(video.media.path):
+        return None
+    path = video.media.path
+    for sidecar in (Path(f"{path}.text-hook.json"), path.with_suffix(".text-hook.json")):
+        if sidecar.is_file() and not sidecar.is_symlink():
+            try:
+                return parse_document("text-hook", json.loads(sidecar.read_bytes())).to_dict()
+            except (OSError, ValueError, YapError):
+                # A broken optional plan must not block playback or the rest of the queue.
+                return None
+    return None
 
 
 def _check_groups(report: dict) -> list[dict]:
@@ -429,7 +443,7 @@ class ReviewServer:
         self._allowed_hosts = tuple(parse_allowed_host(entry) for entry in allowed_hosts)
         self.store = store
         self.covers, self.tabs, self.tab = covers, tabs, tab
-        # Set when the CLI already refused cover files: stills are then ordinary items.
+        # Unattached stills on a video list remain ordinary items.
         self.no_covers = no_covers
         self.tab_publisher: TabPublisher | None = None
         self.owner = {"pid": os.getpid(), "instance": secrets.token_hex(16)}
@@ -521,13 +535,52 @@ class ReviewServer:
         return (_series_status(video.series, self.store) if video.series is not None
                 else decision_status(decision))
 
+    def project(self, video: ReviewVideo, decision: dict | None, plan: dict | None) -> dict | None:
+        """One ordered set of steps for both the list and the review page."""
+        if self.covers or video.cover_for or is_cover(video.media.path):
+            return None
+        options = []
+        latest = float("-inf")
+        cover = {"state": "open", "label": "Open"}
+        for number, option in enumerate(self.videos, 1):
+            if (option.cover_for or {}).get("sha256") != video.sha256:
+                continue
+            options.append({"number": number, "token": option.token})
+            saved = self.store.decision(option.sha256)
+            status = decision_status(saved)
+            stamp = ((saved["approved"] or {}).get("approved_at")
+                     or (saved["scrapped"] or {}).get("scrapped_at")
+                     or (saved["notes_sent"] or {}).get("sent_at"))
+            if stamp and (when := datetime.fromisoformat(stamp).timestamp()) > latest:
+                latest = when
+                label = "picked" if status["state"] == "approved" else status["label"].lower()
+                cover = {"state": status["state"], "option": len(options),
+                         "label": f"option {len(options)} {label}"}
+        if not plan and not options:
+            return None
+        steps = {"Video": self.list_status(video, decision)}
+        if plan and video.series is None:
+            hook = decision.get("text_hook")
+            steps["Hook"] = ({"state": hook["state"], "label": {
+                "approved": hook["text"], "sent": "Notes sent", "scrapped": "Scrapped",
+            }[hook["state"]]} if hook else {"state": "open", "label": "Open"})
+        if options:
+            steps["Cover"] = cover
+        return {"steps": steps, "options": options, "title": video.media.name}
+
     def publish_tab(self, url: str) -> None:
         """Publish the final public list URL and keep its waiting count current."""
         def waiting() -> int:
-            return sum(
-                (self.list_status(video, self.store.decision(video.sha256)) or {}).get("state")
-                not in {"approved", "scrapped"} for video in self.videos
-            )
+            count = 0
+            for video in self.videos:
+                if video.cover_for:
+                    continue
+                decision = self.store.decision(video.sha256)
+                project = self.project(video, decision, _file_hook(video))
+                steps = (project["steps"].values() if project
+                         else [self.list_status(video, decision)])
+                count += any(step and step["state"] == "open" for step in steps)
+            return count
 
         self.tab_publisher = TabPublisher(self.tabs, self.tab, url, waiting)
         self.tab_publisher.start()
@@ -839,7 +892,7 @@ class ReviewServer:
                            if (cover_for := getattr(self._video, "cover_for", None)) is not None
                            else {}),
                     } if is_cover(self._selected.media.path) else None,
-                    "text_hook": self._text_hook(),
+                    "text_hook": (plan := self._text_hook()),
                     "brief": self._brief_json(),
                     "phone": phone,
                     "home": for_path(self._video.series.project_dir
@@ -866,7 +919,8 @@ class ReviewServer:
                     "earlier_count": earlier_count,
                     "previous": earlier,
                     "series": series,
-                    "decision": self._decision_json(),
+                    "decision": (decision := self._decision_json()),
+                    "project": review.project(self._video, decision, plan if not series else None),
                     "findings": findings_for_media(
                         self._selected.media.path, self._selected.sha256,
                         project_dir=(self._video.series.project_dir
@@ -1044,7 +1098,9 @@ class ReviewServer:
 
             def _text_hook(self) -> dict | None:
                 series = self._video.series
-                if series is None or series.project_dir is None:
+                if series is None:
+                    return None if review.covers else _file_hook(self._video)
+                if series.project_dir is None:
                     return None
                 target = series.project_dir / "plans/text-hook.json"
                 if not target.is_file():
@@ -1096,6 +1152,23 @@ class ReviewServer:
                     "made_under": made_under,
                     "checks": checks,
                 }
+
+            def _file_hook_decision(self) -> None:
+                plan = self._text_hook()
+                body = self._body()
+                state, text, source = (body.get(key) for key in ("state", "text", "source"))
+                if (not plan or set(body) != {"state", "text", "source"}
+                        or state not in ("approved", "sent", "scrapped")
+                        or source not in ("typed", "idea") or not isinstance(text, str)
+                        or len(text) > 4000 or (state != "scrapped" and not text.strip())):
+                    raise ValidationError("text_hook", "Choose a hook or write a note.")
+                if state == "approved":
+                    try:
+                        parse_document("text-hook", {**plan, "chosen": text, "source": source})
+                    except YapError as exc:
+                        raise ValidationError("text_hook", exc.message) from exc
+                review.store.decide_hook(self._selected.sha256, state, text, source)
+                self._json(200, {"decision": self._decision_json()})
 
             def _choose_text_hook(self, body: dict):
                 series = self._video.series
@@ -1508,6 +1581,8 @@ class ReviewServer:
                         value["approved"] = decision["approved"]
                         value["scrapped"] = decision["scrapped"]
                         value["notes_sent"] = decision["notes_sent"]
+                        if "text_hook" in decision:
+                            value["text_hook"] = decision["text_hook"]
                     payload = (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode(
                         "utf-8"
                     )
@@ -1840,12 +1915,16 @@ class ReviewServer:
                     else:
                         decision = None
                     status = review.list_status(video, decision)
+                    project = review.project(video, decision, _file_hook(video))
+                    if project and any(step["state"] == "open"
+                                       for step in project["steps"].values()):
+                        status = {"state": "open", "label": "Not reviewed"}
                     videos.append({
+                        **({"steps": project["steps"]} if project else {}),
                         "number": number, "name": video.media.name, "sha256": video.sha256,
                         "url": f"v/{number}/?t={video.token}#list={review.list_token}",
                         "decision": decision, "status": status,
-                        # A CLI video list refuses covers at launch, so a still left on it (a
-                        # before/after frame) is a list item, not a cover.
+                        # A standalone before/after frame can still be a regular list item.
                         "cover": review.covers or video.cover_for is not None or (
                             not review.no_covers and is_cover(video.media.path)
                         ),
@@ -1861,10 +1940,15 @@ class ReviewServer:
                 scrapped: list[str] = []
                 listing = self._list_json()
                 navigation = read_tabs(review.tabs)
-                has_covers = any(item["cover"] for item in listing["videos"])
+                rows = [item for item in listing["videos"] if not item["cover_for"]]
+                has_covers = any(item["cover"] for item in rows)
                 has_videos = any(not item["cover"] for item in listing["videos"])
                 mixed = has_videos and has_covers
                 copy = _list_copy(has_videos=has_videos, has_covers=has_covers)
+                if any("steps" in item for item in rows):
+                    copy.update(heading="Choose a project", list_aria="Projects to review",
+                                subtitle="Review the video, text hook and cover together.",
+                                all_decided="All done here.")
                 pending_covers: list[str] = []
                 pending_key: tuple[str, object] | None = None
                 pending_heading = ""
@@ -1887,6 +1971,8 @@ class ReviewServer:
                 for number, (video, item) in enumerate(
                     zip(review.videos, listing["videos"], strict=True), 1
                 ):
+                    if item["cover_for"]:
+                        continue
                     duration = video.media.duration_s
                     length = ("Still image" if is_cover(video.media.path)
                               else "Unknown duration" if duration is None
@@ -1900,6 +1986,12 @@ class ReviewServer:
                         f'<span class="review-status {state}">'
                         f'{escape(status["label"], quote=True)}</span>'
                     ) if status else ""
+                    if "steps" in item:
+                        label = "".join(
+                            f'<span class="review-status {step["state"]}">{name}: '
+                            f'{escape(step["label"])}</span>'
+                            for name, step in item["steps"].items()
+                        )
                     kind_label = (
                         f'<span class="review-kind">{"Cover" if item["cover"] else "Video"}</span>'
                     ) if mixed else ""
@@ -1988,7 +2080,7 @@ class ReviewServer:
                             '<ul class="review-list">' + "\n".join(short_rows) + "</ul>"
                             "</section></li>"
                         )
-                ordered = sorted(listing["videos"], key=lambda item: item["cover"])
+                ordered = sorted(rows, key=lambda item: item["cover"])
                 start = next((item for item in ordered
                               if item["status"] and item["status"]["state"] == "open"), None)
                 if start is not None:
@@ -2001,6 +2093,9 @@ class ReviewServer:
                     )
                 else:
                     action = ""
+                if start is None and (review.covers or any("steps" in row for row in rows)):
+                    action = '<p id="start-reviewing">All done here.</p>'
+                    action += next_review_link(navigation, review.tab)
                 approved_aria = escape(copy["approved_aria"], quote=True)
                 scrapped_aria = escape(copy["scrapped_aria"], quote=True)
                 approved_section = (
@@ -2101,7 +2196,8 @@ class ReviewServer:
                     allowed = {"GET", "HEAD"}
                 elif path in {"/api/approve", "/api/scrap"}:
                     allowed = {"POST", "DELETE"}
-                elif path in {"/api/comments", "/api/rounds", "/api/questions/answer",
+                elif path in {"/api/text-hook", "/api/comments", "/api/rounds",
+                              "/api/questions/answer",
                               "/api/restore", "/api/cut", "/api/rollback", "/api/taste",
                               "/api/final", "/api/caption-fixes", "/api/voice-fixes"} or retry:
                     allowed = {"POST"}
@@ -2135,7 +2231,7 @@ class ReviewServer:
                     )
                     return
                 file_review = getattr(self._video, "series", None) is None
-                if path == "/api/scrap" and not file_review:
+                if path in {"/api/scrap", "/api/text-hook"} and not file_review:
                     self._error(404, "not_found", "route not found")
                     return
                 if path in {"/api/rollback", "/api/approve", "/api/download",
@@ -2153,7 +2249,8 @@ class ReviewServer:
                                     "/api/questions/answer", "/api/restore", "/api/cut",
                                     "/api/captions", "/api/caption-fixes", "/api/thumbnail",
                                     "/api/cover-mockup", "/api/cover-compose", "/api/cover-feed"}
-                           or (file_review and path in {"/api/approve", "/api/scrap"})
+                           or (file_review and path in {
+                               "/api/approve", "/api/scrap", "/api/text-hook"})
                            or match is not None or retry is not None)
                 if guarded and self._selected._media_changed():
                     self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
@@ -2178,6 +2275,8 @@ class ReviewServer:
                     self._voice_fix_audio(query)
                 elif path == "/api/review":
                     self._json(200, self._review_json())
+                elif path == "/api/text-hook":
+                    self._file_hook_decision()
                 elif path == "/api/approve" and file_review:
                     self._file_approve()
                 elif path == "/api/scrap" and file_review:
