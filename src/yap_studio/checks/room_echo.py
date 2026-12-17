@@ -6,6 +6,7 @@ import json
 import sys
 from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 
@@ -20,7 +21,7 @@ FRAME = SAMPLE_RATE // 100
 EXIT_CODES = {"DRY": 0, "SOME ECHO": 1, "ECHO": 2, "UNKNOWN": 3}
 
 
-def _blocks(source: Path, channels: int, duration: float):
+def _blocks(source: Path, channels: int, duration: float, stop: Event | None):
     command = [
         "ffmpeg", "-v", "error", "-xerror", "-i", str(source), "-map", "0:a:0",
         "-ac", str(channels), "-ar", str(SAMPLE_RATE), "-f", "f32le", "-",
@@ -30,6 +31,8 @@ def _blocks(source: Path, channels: int, duration: float):
     timeout = max(ffmpeg.DEFAULT_TIMEOUT_S, 120 + 1.5 * duration)
     with closing(ffmpeg.run_stream(command, timeout_s=timeout)) as chunks:
         for chunk in chunks:
+            if stop is not None and stop.is_set():
+                raise InterruptedError
             pending.extend(chunk)
             if len(pending) >= size:
                 yield np.frombuffer(pending[:size], "<f4").reshape(-1, channels)
@@ -55,13 +58,13 @@ def _tails(levels: np.ndarray, start: int) -> np.ndarray:
     ])
 
 
-def _scan(source: Path, info: ffmpeg.MediaInfo, music: bool) -> dict:
+def _scan(source: Path, info: ffmpeg.MediaInfo, music: bool, stop: Event | None) -> dict:
     channels = 2 if info.channels == 2 else 1
     energies = []
     clipped = samples = 0
     sums = np.zeros(channels)
     products = np.zeros((channels, channels))
-    for block in _blocks(source, channels, info.duration_s or 0):
+    for block in _blocks(source, channels, info.duration_s or 0, stop):
         if not np.isfinite(block).all():
             raise ValueError("invalid samples")
         samples += len(block)
@@ -90,6 +93,8 @@ def _scan(source: Path, info: ffmpeg.MediaInfo, music: bool) -> dict:
     windows = []
     count = 0
     for start in range(0, len(levels), WINDOW_S * 100):
+        if stop is not None and stop.is_set():
+            raise InterruptedError
         tails = _tails(levels, start)
         count += len(tails)
         # Keep the original minimum support for a local median.
@@ -125,14 +130,15 @@ def _scan(source: Path, info: ffmpeg.MediaInfo, music: bool) -> dict:
     }
 
 
-def check(path: Path, *, info: ffmpeg.MediaInfo | None = None, music: bool = False) -> dict:
+def check(path: Path, *, info: ffmpeg.MediaInfo | None = None, music: bool = False,
+          stop: Event | None = None) -> dict:
     """Return a read-only result. Never score an incomplete decode."""
     try:
         source = paths.validate_input(path)
         info = info or ffmpeg.probe(source, count_frames=False)
         if not info.has_audio:
             return {"verdict": "UNKNOWN", "reason": "no audio track"}
-        return _scan(source, info, music)
+        return _scan(source, info, music, stop)
     except (OSError, ValueError, YapError):
         return {"verdict": "UNKNOWN", "reason": "could not decode audio"}
 
@@ -145,14 +151,14 @@ def summary(result: dict) -> str:
     return f"{result['verdict']} ({worst['tail_db']:.1f} dB at {worst['timecode']})"
 
 
-def write_sidecar(path: Path) -> None:
+def write_sidecar(path: Path, *, stop: Event | None = None) -> None:
     """Keep advisory diagnostics separate from the ingest receipt and JSON stdout."""
     try:
         before = file_identity(path)
-        if before is None or path.is_symlink():
+        if before is None or path.is_symlink() or (stop is not None and stop.is_set()):
             return
-        result = check(path)
-        if file_identity(path) != before:
+        result = check(path, stop=stop)
+        if (stop is not None and stop.is_set()) or file_identity(path) != before:
             return  # Home will probe the new file identity after a drop finishes.
         print(f"{path.name}  Room echo {summary(result)}", file=sys.stderr)
         paths.atomic_write_text(

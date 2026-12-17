@@ -353,17 +353,35 @@ def test_audio_check_on_upload_and_folder_drop(home, monkeypatch):
     checked = []
     ready = threading.Event()
 
-    def record(path):
+    def record(path, *, stop):
         checked.append(path.name)
         if len(checked) == 2:
             ready.set()
 
     monkeypatch.setattr(module, "write_sidecar", record)
     assert upload(home)[0] == 201
-    (home.workspace / "inbox" / "other.wav").write_bytes(b"synthetic")
-    assert request(home)[0] == request(home)[0] == 200
+    for chunk in (b"first", b"first and second"):
+        (home.workspace / "inbox" / "other.wav").write_bytes(chunk)
+        assert request(home)[0] == 200
     assert ready.wait(5)
     assert checked == ["clip.mp4", "other.wav"]
+
+
+def test_close_cancels_inbox_check(home, monkeypatch):
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def record(path, *, stop):
+        started.set()
+        if stop.wait(5):
+            cancelled.set()
+
+    monkeypatch.setattr(module, "write_sidecar", record)
+    assert upload(home)[0] == 201
+    assert started.wait(5)
+    home.shutdown()
+    home.server_close()
+    assert cancelled.is_set()
 
 
 def test_upload_and_collision(home, monkeypatch):

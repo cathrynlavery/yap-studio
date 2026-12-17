@@ -11,7 +11,8 @@ import secrets
 import shutil
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+import threading
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
@@ -29,6 +30,7 @@ from yap_studio.homepage.state import (
     public_value,
 )
 from yap_studio.local_http import LocalHTTPServer
+from yap_studio.review.media import file_identity
 from yap_studio.style.answers import ANSWERS_SCHEMA, apply_answers, load_answers, validate_answers
 
 _STATIC = Path(__file__).parent / "static"
@@ -122,7 +124,9 @@ class HomeServer:
                     root / "seen.json", bridge._seed(*bridge._history(self.workspace))
                 )
         # Browser uploads and files dropped directly into the inbox share this probe.
-        self._audio = ThreadPoolExecutor(max_workers=1)
+        self._audio_stop = threading.Event()
+        self._audio_changed = threading.Condition()
+        self._pending: dict[Path, tuple[float, tuple]] = {}
         self.state = HomeState(self.workspace, phone=phone, on_take=self._check_take)
         self.host = host
         self.allowed_hosts = {name.lower() for name in allowed_hosts}
@@ -134,8 +138,34 @@ class HomeServer:
         link_host = "127.0.0.1" if host == "0.0.0.0" else host
         self.url = f"http://{link_host}:{self.port}/?t={quote(self.token, safe='')}"
 
+        self._audio = threading.Thread(target=self._scan_inbox, daemon=True)
+        self._audio.start()
+
     def _check_take(self, path: Path) -> None:
-        self._audio.submit(write_sidecar, path)
+        identity = file_identity(path)
+        if identity is not None:
+            with self._audio_changed:
+                self._pending[path] = (time.monotonic() + 1, identity)
+                self._audio_changed.notify()
+
+    def _scan_inbox(self) -> None:
+        """Wait for a stable file, coalescing repeated probes during a copy."""
+        while True:
+            with self._audio_changed:
+                self._audio_changed.wait_for(lambda: self._pending or self._audio_stop.is_set())
+                if self._audio_stop.is_set():
+                    return
+                path = min(self._pending, key=self._pending.__getitem__)
+                due, identity = self._pending[path]
+                remaining = due - time.monotonic()
+                if remaining > 0:
+                    self._audio_changed.wait(remaining)
+                    continue
+                del self._pending[path]
+            if file_identity(path) == identity:
+                write_sidecar(path, stop=self._audio_stop)
+            else:
+                self._check_take(path)
 
     def serve_forever(self) -> None:
         """Serve until explicitly stopped."""
@@ -148,7 +178,10 @@ class HomeServer:
     def server_close(self) -> None:
         """Release the listening socket."""
         self._http.server_close()
-        self._audio.shutdown(wait=False, cancel_futures=True)
+        with self._audio_changed:
+            self._audio_stop.set()
+            self._audio_changed.notify()
+        self._audio.join(timeout=1)
 
     def _handler_type(self) -> type[BaseHTTPRequestHandler]:
         home = self
