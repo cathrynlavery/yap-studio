@@ -23,7 +23,7 @@ export function renderTextHook(panel, plan, save, disabled = false, file = false
   input.id = 'text-hook-text';
   input.rows = 2;
   input.maxLength = file || plan.kind === 'opening' ? 1000 : 80;
-  input.value = plan.chosen ?? '';
+  input.defaultValue = input.value = plan.chosen ?? '';
   const use = node('button', file ? 'Approve hook' : 'Use this');
   use.type = 'button';
   use.className = 'primary';
@@ -45,12 +45,12 @@ export function renderTextHook(panel, plan, save, disabled = false, file = false
   const error = node('p');
   error.setAttribute('role', 'alert');
   error.className = 'form-error';
-  let source = 'typed';
+  let source = plan.chosen && plan.source === 'idea' ? 'idea' : 'typed';
   const buttons = plan.ideas.map((idea) => {
     const button = node('button', idea);
     button.type = 'button';
     button.disabled = disabled;
-    button.setAttribute('aria-pressed', 'false');
+    button.setAttribute('aria-pressed', String(source === 'idea' && idea === plan.chosen));
     button.addEventListener('click', () => {
       input.value = idea;
       source = 'idea';

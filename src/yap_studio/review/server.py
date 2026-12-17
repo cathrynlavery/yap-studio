@@ -204,6 +204,18 @@ def _file_hook(video: ReviewVideo) -> dict | None:
     return None
 
 
+def _plan_id(plan: dict) -> str:
+    return hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+
+
+def _active_decision(store: ReviewStore, sha256: str, plan: dict | None) -> dict:
+    decision = store.decision(sha256)
+    hook = decision.get("text_hook")
+    if hook and (not plan or hook["plan_sha256"] != _plan_id(plan)):
+        del decision["text_hook"]
+    return decision
+
+
 def _check_groups(report: dict) -> list[dict]:
     """Send one jump per problem. The download keeps every occurrence."""
     from yap_studio.report import _CHECK_LABELS
@@ -566,7 +578,8 @@ class ReviewServer:
             }[hook["state"]]} if hook else {"state": "open", "label": "Open"})
         if options:
             steps["Cover"] = cover
-        return {"steps": steps, "options": options, "title": video.media.name}
+        return {"steps": steps, "options": options, "title": video.media.name,
+                **({"plan_sha256": _plan_id(plan)} if plan else {})}
 
     def publish_tab(self, url: str) -> None:
         """Publish the final public list URL and keep its waiting count current."""
@@ -575,8 +588,9 @@ class ReviewServer:
             for video in self.videos:
                 if video.cover_for:
                     continue
-                decision = self.store.decision(video.sha256)
-                project = self.project(video, decision, _file_hook(video))
+                plan = None if self.covers else _file_hook(video)
+                decision = _active_decision(self.store, video.sha256, plan)
+                project = self.project(video, decision, plan)
                 steps = (project["steps"].values() if project
                          else [self.list_status(video, decision)])
                 count += any(step and step["state"] == "open" for step in steps)
@@ -919,7 +933,7 @@ class ReviewServer:
                     "earlier_count": earlier_count,
                     "previous": earlier,
                     "series": series,
-                    "decision": (decision := self._decision_json()),
+                    "decision": (decision := self._decision_json(plan)),
                     "project": review.project(self._video, decision, plan if not series else None),
                     "findings": findings_for_media(
                         self._selected.media.path, self._selected.sha256,
@@ -930,12 +944,12 @@ class ReviewServer:
                     ),
                 }
 
-            def _decision_json(self) -> dict | None:
+            def _decision_json(self, plan: dict | None = None) -> dict | None:
                 if getattr(self._video, "series", None) is not None:
                     return None
                 previous = getattr(self._video, "previous_sha", None)
                 return {
-                    **review.store.decision(self._selected.sha256),
+                    **_active_decision(review.store, self._video.sha256, plan or self._text_hook()),
                     "previous_approved": bool(
                         previous and review.store.decision(previous)["approved"]),
                 }
@@ -1157,18 +1171,21 @@ class ReviewServer:
                 plan = self._text_hook()
                 body = self._body()
                 state, text, source = (body.get(key) for key in ("state", "text", "source"))
-                if (not plan or set(body) != {"state", "text", "source"}
+                if (not plan or set(body) != {"state", "text", "source", "plan_sha256"}
                         or state not in ("approved", "sent", "scrapped")
                         or source not in ("typed", "idea") or not isinstance(text, str)
                         or len(text) > 4000 or (state != "scrapped" and not text.strip())):
                     raise ValidationError("text_hook", "Choose a hook or write a note.")
+                if body["plan_sha256"] != _plan_id(plan):
+                    self._error(409, "hook_changed", "Hook ideas changed. Reload to review them.")
+                    return
                 if state == "approved":
                     try:
                         parse_document("text-hook", {**plan, "chosen": text, "source": source})
                     except YapError as exc:
                         raise ValidationError("text_hook", exc.message) from exc
-                review.store.decide_hook(self._selected.sha256, state, text, source)
-                self._json(200, {"decision": self._decision_json()})
+                review.store.decide_hook(self._selected.sha256, state, text, source, _plan_id(plan))
+                self._json(200, self._review_json())
 
             def _choose_text_hook(self, body: dict):
                 series = self._video.series
@@ -1577,7 +1594,9 @@ class ReviewServer:
                     value["series"] = (series_export(review.store, series, self._version_number)
                                        if series is not None else None)
                     if series is None:
-                        decision = review.store.decision(facts.sha256)
+                        decision = (review.store.decision(facts.sha256)
+                                    if query.get("version") == ["previous"] else
+                                    _active_decision(review.store, facts.sha256, self._text_hook()))
                         value["approved"] = decision["approved"]
                         value["scrapped"] = decision["scrapped"]
                         value["notes_sent"] = decision["notes_sent"]
@@ -1910,12 +1929,11 @@ class ReviewServer:
             def _list_json(self) -> dict:
                 videos = []
                 for number, video in enumerate(review.videos, 1):
-                    if video.series is None:
-                        decision = review.store.decision(video.sha256)
-                    else:
-                        decision = None
+                    plan = None if review.covers else _file_hook(video)
+                    decision = (_active_decision(review.store, video.sha256, plan)
+                                if video.series is None else None)
                     status = review.list_status(video, decision)
-                    project = review.project(video, decision, _file_hook(video))
+                    project = review.project(video, decision, plan)
                     if project and any(step["state"] == "open"
                                        for step in project["steps"].values()):
                         status = {"state": "open", "label": "Not reviewed"}

@@ -21,8 +21,10 @@ async function run(list, covers, shots) {
     const step = (name) => page.waitForFunction((value) =>
       document.querySelector('[aria-current=step] span')?.textContent === value, {}, name);
     const summary = () => page.$$eval('.project-step.done span', (rows) => rows.map((r) => r.textContent));
-    await page.setViewport({width: 1200, height: 900});
+    await page.setViewport({width: 1200, height: 900, hasTouch: true});
     await page.goto(list);
+    await page.waitForFunction(() => [...document.querySelectorAll('.review-thumbnail')]
+      .every((image) => image.naturalWidth > 0));
     await shot('0-list');
     await click('#start-reviewing');
     await step('Video');
@@ -39,6 +41,9 @@ async function run(list, covers, shots) {
       node.value = '';
       node.dispatchEvent(new Event('input'));
     });
+    await page.type('#text-hook-text', ' now');
+    await click('[aria-label="Review Cover"]');
+    assert.equal(await page.$eval('#text-hook-text', (node) => node.value), 'Look closer now');
     await click('.text-hook-ideas button:nth-child(2)');
     await click('#hook-editor .primary');
     await step('Cover');
@@ -47,6 +52,14 @@ async function run(list, covers, shots) {
     await page.waitForFunction(() => [...document.querySelectorAll('#project-covers img, #cover-image')]
       .every((image) => image.naturalWidth > 0));
     await shot('3-cover');
+    await click('.offline-save');
+    await page.waitForFunction(() => /Ready offline/.test(document.querySelector('.offline-status').textContent));
+    const standalone = await page.$eval('#cover-image', (image) => image.src.replace('/media?', '/?'));
+    const copy = await browser.newPage();
+    await copy.setOfflineMode(true);
+    await copy.goto(standalone);
+    await copy.waitForFunction(() => document.querySelector('#cover-image')?.naturalWidth > 0);
+    await copy.close();
     await click('#file-approve');
     await page.waitForFunction(() => document.querySelectorAll('.project-step.done').length === 3);
     const expected = ['Video: Approved', 'Hook: Start here', 'Cover: option 3 picked'];
@@ -56,6 +69,15 @@ async function run(list, covers, shots) {
     await step('Video');
     await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
     await shot('5-next');
+    await click('#new-comment');
+    await page.type('#compose-text', 'Keep this draft');
+    await click('#compose-submit');
+    await ready('#file-send:enabled');
+    await click('[aria-label="Review Hook"]');
+    await click('#hook-editor .primary');
+    await step('Video');
+    assert.deepEqual(await summary(), ['Hook: Look closer']);
+    await ready('#file-send:enabled');
     await page.goto(list);
     await click('.review-approved summary');
     await click('.review-approved li a');

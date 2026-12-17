@@ -397,7 +397,10 @@ class ReviewStore:
             if "text_hook" in data:
                 hook = data["text_hook"]
                 if (not isinstance(hook, dict)
-                        or set(hook) != {"state", "text", "source", "reviewer", "decided_at"}
+                        or set(hook) != {"state", "text", "source", "reviewer", "decided_at",
+                                         "plan_sha256"}
+                        or not isinstance(hook["plan_sha256"], str)
+                        or not _SHA256.fullmatch(hook["plan_sha256"])
                         or hook["state"] not in {"approved", "scrapped", "sent"}
                         or hook["source"] not in {"idea", "typed"}
                         or not isinstance(hook["text"], str)
@@ -472,12 +475,13 @@ class ReviewStore:
             comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
             return self._decision_view(decision, comments)
 
-    def decide_hook(self, sha256: str, state: str, text: str, source: str) -> None:
+    def decide_hook(self, sha256: str, state: str, text: str, source: str,
+                    plan_sha256: str) -> None:
         """Keep the reviewed wording separate from video approval and sent fixes."""
         with self._write_lock():
             decision = self._decision(sha256)
             decision["text_hook"] = {
-                "state": state, "text": text, "source": source,
+                "state": state, "text": text, "source": source, "plan_sha256": plan_sha256,
                 "reviewer": self._reviewer_unlocked(), "decided_at": self._timestamp(),
             }
             self._write(self._decision_path(sha256), decision)

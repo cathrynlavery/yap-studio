@@ -2553,7 +2553,9 @@ function restoreDraft() {
 }
 
 function hasDraft() {
-  return draftOpen() || Boolean($('hook-note')?.value?.trim() || el.rangeNote?.value?.trim());
+  const hook = currentStep === 'Hook' && $('text-hook-text');
+  return draftOpen() || (hook && hook.value !== hook.defaultValue)
+    || Boolean($('hook-note')?.value?.trim() || el.rangeNote?.value?.trim());
 }
 
 function firstStep(project) {
@@ -2610,8 +2612,9 @@ function renderProject() {
   $('project-progress').textContent = currentStep ? '' : 'All done here.';
   if (!editor.hidden) {
     const saved = decision.text_hook;
-    const chosen = saved?.state === 'approved' ? saved.text : plan.chosen;
-    renderTextHook(editor, {...plan, chosen}, saveHook, offline || parentReview.media_changed, true);
+    const displayed = saved?.state === 'approved'
+      ? {...plan, chosen: saved.text, source: saved.source} : plan;
+    renderTextHook(editor, displayed, saveHook, offline || parentReview.media_changed, true);
   } else editor.replaceChildren();
   covers.replaceChildren();
   if (!covers.hidden) {
@@ -2656,8 +2659,7 @@ async function showStep(step, index = (parentReview.project.steps.Cover?.option 
     token = nextToken;
     if (review !== fresh) {
       el.video.pause();
-      renderReview(fresh);
-      el.videoMap.hidden = !fresh.series?.project;
+      await loadReview(fresh.series?.current ?? null, fresh);
     }
     renderProject();
     $('project-steps').scrollIntoView({block: 'start'});
@@ -2671,12 +2673,17 @@ async function saveHook(body) {
   cancelNextVideo();
   decisionBusy = true;
   try {
-    await api('api/text-hook', {method: 'POST', body});
+    parentReview = await api('api/text-hook', {method: 'POST',
+      body: {...body, plan_sha256: parentReview.project.plan_sha256}});
     $('hook-note').value = '';
+    $('text-hook-text').defaultValue = $('text-hook-text').value;
   } finally {
     decisionBusy = false;
   }
-  await openNextVideo();
+  if (parentReview.decision.unsent_fixes) {
+    await showStep('Video');
+    showStatus('Send your video notes to continue.');
+  } else await openNextVideo(parentReview);
 }
 
 function cancelNextVideo() {
@@ -2689,12 +2696,12 @@ function cancelNextVideo() {
   }
 }
 
-async function openNextVideo() {
-  if (hasDraft() || $('stay-here')?.checked || review?.decision?.unsent_fixes) return;
+async function openNextVideo(updated = null) {
+  if (hasDraft() || $('stay-here')?.checked || (updated ?? review)?.decision?.unsent_fixes) return;
   const current = currentVideoNumber();
   if (parentReview) {
     const pending = ++nextVideoRequest;
-    const fresh = await request('api/review', {}, pageToken);
+    const fresh = updated ?? await request('api/review', {}, pageToken);
     if (pending !== nextVideoRequest || hasDraft() || $('stay-here')?.checked || offline) return;
     if (!fresh.project) return;
     parentReview = fresh;
@@ -3806,11 +3813,11 @@ function renderReview(fresh, preserveStatus = false) {
   updateTimeline();
 }
 
-async function loadReview(version = selectedVersion) {
+async function loadReview(version = selectedVersion, loaded = null) {
   const generation = ++loadVersion;
   const voiceFixes = review?.series?.voice_fixes;
   try {
-    const fresh = await api(versionUrl('api/review', version));
+    const fresh = loaded ?? await api(versionUrl('api/review', version));
     if (generation !== loadVersion) return;
     const initial = fresh.project && !parentReview;
     if (fresh.project) parentReview = fresh;
@@ -4126,7 +4133,8 @@ async function setupOffline() {
   });
   await offlineKit.refreshWorker().catch(() => false);
   // The address changes when a version is chosen, so read it when it is needed.
-  const page = () => `${location.pathname}${location.search}`;
+  const page = () => mediaPrefix ? versionUrl(mediaPrefix, null, token)
+    : `${location.pathname}${location.search}`;
   offlineKit.mountOfflineTools(el.offlineTools, {pages: () => [{page: page(), show() {}}], entries: async () => {
     if (!review) throw new Error('Wait for the review to load, then press Download again.');
     return [{page: page(), token, ...offlineKit.offlineUrls(mediaPrefix, token, review)}];

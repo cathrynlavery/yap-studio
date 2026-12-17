@@ -282,7 +282,8 @@ The panel starts with the current hook. Tap an idea, edit the text inline or rep
 then choose **Approve hook**. You can also **Scrap** it or write a note and **Send notes**.
 The decision file and JSON export include `text_hook` with `state`, the exact `text`,
 `source`, `reviewer` and `decided_at`. Sending a hook note saves the note in `text`.
-The sidecar and video approval stay unchanged. A missing or invalid sidecar skips the step.
+The sidecar and video approval stay unchanged. Replacing the ideas or current wording
+reopens just the hook step. A missing or invalid sidecar skips the step.
 
 With `--versions`, the panel above the comments still uses **Use this** to update the
 plan and add a note for your editor. Short labels must fit on one line or two balanced lines.

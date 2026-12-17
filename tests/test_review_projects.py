@@ -67,7 +67,9 @@ def test_file_hook_and_project_status(projects):
         api(server, 1, "POST", "/api/approve", {})
         assert listing(server)["videos"][0]["status"]["state"] == "open"
         custom = "  My  own hook! "
-        body = {"state": "approved", "source": "typed", "text": custom}
+        project = api(server, 1, "GET", "/api/review")["project"]
+        body = {"state": "approved", "source": "typed", "text": custom,
+                "plan_sha256": project["plan_sha256"]}
         route = "/v/1/api/text-hook"
         assert call(server, "POST", route, server.videos[1].token, body)[0] == 403
         assert call(server, "POST", route, server.token, dict(body, source="idea"))[0] == 400
@@ -83,6 +85,14 @@ def test_file_hook_and_project_status(projects):
         for state in ("sent", "scrapped"):
             api(server, 1, "POST", "/api/text-hook", dict(body, state=state))
             assert listing(server)["videos"][0]["steps"]["Hook"]["state"] == state
+        sidecar = Path(f"{projects[0]}.text-hook.json")
+        plan = json.loads(sidecar.read_text())
+        sidecar.write_text(json.dumps(dict(plan, chosen="Start here")))
+        revised = api(server, 1, "GET", "/api/review")
+        assert revised["project"]["steps"]["Hook"]["state"] == "open"
+        assert revised["decision"]["approved"] and "text_hook" not in revised["decision"]
+        assert "text_hook" not in api(server, 1, "GET", "/api/export.json")
+        assert call(server, "POST", route, server.token, body)[0] == 409
     finally:
         stop_server(server)
 
@@ -104,6 +114,7 @@ def test_project_and_cover_browser(projects, tmp_path):
             capture_output=True, text=True, timeout=120)
         assert result.returncode == 0, result.stderr
         assert server.store.decision(server.sha256)["text_hook"]["text"] == "My  own words"
+        assert server.store.decision(server.videos[4].sha256)["text_hook"]["source"] == "idea"
         assert covers.store.decision(covers.sha256)["notes_sent"]["fixes"] == 1
     finally:
         stop_server(covers)
