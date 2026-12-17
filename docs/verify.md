@@ -124,6 +124,7 @@ Each finding gives the time on the output, the problem and a fix.
 | `structure.audio_timestamps` | The audio timestamps jump ahead or step back somewhere in the file. A player that follows them inserts silence or overlaps sound there. The finding lists each break with its time and size. | Encode the audio once for the whole video and mux it again. |
 | `loudness.integrated` | Overall loudness misses the target. | Adjust the final mix toward the stated target. |
 | `loudness.true_peak` | The true peak is above -1 dBTP. | Lower the limiter ceiling. |
+| `audio.room_echo` | [Room echo](audio.md#room-echo) is audible or the measurement is inconclusive. | Listen at the reported time and compare takes. |
 | `loudness.parts` | Two neighbouring parts from different sources differ by more than 3 LU. Without an edit list, only parts at least 3 s long are compared. | Normalize the loudness of that part to match the rest. |
 | `picture.black` | A black interval was found. | Replace unintended black frames. |
 | `picture.freeze` | A long frozen interval was found. | Replace the held frames if they are not intentional. |

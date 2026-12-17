@@ -664,6 +664,7 @@ def test_model_contract() -> None:
         "loudness.integrated",
         "loudness.true_peak",
         "loudness.parts",
+        "audio.room_echo",
         "picture.black",
         "picture.freeze",
         "picture.flash",

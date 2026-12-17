@@ -214,6 +214,12 @@ def _check_groups(report: dict) -> list[dict]:
         first = group["time_s"]
         if type(time) in (float, int) and 0 <= time and (first is None or time < first):
             group["time_s"] = time
+    echo = report["verify"].get("checks", {}).get("audio.room_echo", {})
+    if echo.get("note"):
+        group = groups.setdefault(("warn", "audio.room_echo"), {
+            "severity": "info", "count": 1, "time_s": None,
+        })
+        group["label"] = echo["note"]
     return list(groups.values())
 
 

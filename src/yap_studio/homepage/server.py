@@ -11,11 +11,13 @@ import secrets
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 from yap_studio import release_notice, video_type
+from yap_studio.checks.room_echo import write_sidecar
 from yap_studio.errors import ValidationError, YapError
 from yap_studio.homepage import bridge
 from yap_studio.homepage.state import (
@@ -119,7 +121,9 @@ class HomeServer:
                 bridge.write_json(
                     root / "seen.json", bridge._seed(*bridge._history(self.workspace))
                 )
-        self.state = HomeState(self.workspace, phone=phone)
+        # Browser uploads and files dropped directly into the inbox share this probe.
+        self._audio = ThreadPoolExecutor(max_workers=1)
+        self.state = HomeState(self.workspace, phone=phone, on_take=self._check_take)
         self.host = host
         self.allowed_hosts = {name.lower() for name in allowed_hosts}
         self.token = secrets.token_urlsafe(24)
@@ -129,6 +133,9 @@ class HomeServer:
         self.cookie_name = f"yap_home_{self.port}"
         link_host = "127.0.0.1" if host == "0.0.0.0" else host
         self.url = f"http://{link_host}:{self.port}/?t={quote(self.token, safe='')}"
+
+    def _check_take(self, path: Path) -> None:
+        self._audio.submit(write_sidecar, path)
 
     def serve_forever(self) -> None:
         """Serve until explicitly stopped."""
@@ -141,6 +148,7 @@ class HomeServer:
     def server_close(self) -> None:
         """Release the listening socket."""
         self._http.server_close()
+        self._audio.shutdown(wait=False, cancel_futures=True)
 
     def _handler_type(self) -> type[BaseHTTPRequestHandler]:
         home = self

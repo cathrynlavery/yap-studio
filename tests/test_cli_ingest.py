@@ -29,7 +29,10 @@ def test_ingest_and_words_text(
 ) -> None:
     root, _ = fixture_project
     assert main(["ingest", str(root)]) == 0
-    assert "Ingest verified." in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert "Ingest verified." in captured.out
+    assert "Room echo UNKNOWN" in captured.err
+    assert json.loads((root / "take.mkv.audio.json").read_text())["verdict"] == "UNKNOWN"
     assert main(["words", str(root)]) == 0
     assert capsys.readouterr().out == (
         "t1:0-t1:5  0.200-2.000  Here's the thing nobody tells you.\n"
@@ -165,6 +168,8 @@ def test_copy_and_asr_options(
     assert main(["ingest", str(root), "--copy", "--asr", "parakeet-mlx", "--json"]) == 0
     assert seen == ["parakeet-mlx"]
     assert json.loads(capsys.readouterr().out)["takes"][0]["copy"] == "ingest/takes/t1.mkv"
+    assert (root / "ingest/takes/t1.mkv.audio.json").is_file()
+    assert not (tmp_path / "external.mkv.audio.json").exists()
 
 
 def test_plain_warnings_printed(

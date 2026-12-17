@@ -349,6 +349,23 @@ def test_edit_shape_validation_and_payload(home, monkeypatch, shape, width, heig
         assert any(word in row["error"]["message"] for word in ("shape", "take", "Choose"))
 
 
+def test_audio_check_on_upload_and_folder_drop(home, monkeypatch):
+    checked = []
+    ready = threading.Event()
+
+    def record(path):
+        checked.append(path.name)
+        if len(checked) == 2:
+            ready.set()
+
+    monkeypatch.setattr(module, "write_sidecar", record)
+    assert upload(home)[0] == 201
+    (home.workspace / "inbox" / "other.wav").write_bytes(b"synthetic")
+    assert request(home)[0] == request(home)[0] == 200
+    assert ready.wait(5)
+    assert checked == ["clip.mp4", "other.wav"]
+
+
 def test_upload_and_collision(home, monkeypatch):
     monkeypatch.setattr(home.state, "metadata", lambda p: ("take", 1.0, 1080, 1920))
     for expected in ("clip.mp4", "clip (2).mp4"):

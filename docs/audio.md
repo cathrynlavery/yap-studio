@@ -4,6 +4,31 @@ Music and sound effects are optional. Use your own track, or generate with your 
 ElevenLabs account. Setup is in
 [install.md](install.md#elevenlabs-for-music-and-sound-effects).
 
+## Room echo
+
+Run `yap-studio audio-check take.mp4 master.mp4` to compare recordings. Add
+`--json` for an array in file order. Home checks new inbox files in the background.
+Ingest also prints a verdict and saves `take.mp4.audio.json` beside each take.
+An echo warning or a read-only folder never stops ingest. For a finished video,
+look for **Room echo** in review or `verify`.
+
+The check scans the first audio track in 20-second windows. It compares the level
+60–150 ms after each speech ending with the last 50 ms of speech. The highest
+median among windows with at least eight endings decides the result. The report
+lists up to three worst windows, the noise floor (10th percentile of 10 ms frame
+levels), the percentage of full-scale samples at 16 kHz and stereo correlation.
+
+| Verdict | Tail relative to speech | Exit code |
+| --- | --- | --- |
+| DRY | At or below −8 dB | 0 |
+| SOME ECHO | Between −8 and −5 dB | 1 |
+| ECHO | At or above −5 dB | 2 |
+| UNKNOWN | Music detected, fewer than 20 endings overall, no usable window or unreadable audio | 3 |
+
+A batch returns the highest code. Music detection looks for sustained tones and
+can miss quiet backing tracks. Assembly also checks whether a music bed was used.
+Listen to flagged sections on headphones before choosing a take.
+
 ## Voice fixes
 
 A voice fix first looks for clean matching words in your project's recordings, including

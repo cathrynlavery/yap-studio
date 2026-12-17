@@ -17,6 +17,7 @@ from typing import Any, Literal
 import numpy as np
 
 from yap_studio import audio, ffmpeg, paths, receipt
+from yap_studio.checks import room_echo
 from yap_studio.checks.brief_checks import brief_report
 from yap_studio.checks.caption_contrast import (
     CONTRAST_SUFFIX,
@@ -845,6 +846,7 @@ def _verify(
     transitions: Sequence[TransitionWindow | Mapping[str, Any]] | None = None,
     click_audio: str | Path | None = None,
     words_audio: str | Path | None = None,
+    music_bed: bool = False,
     project_dir: str | Path | None = None,
     allowed_text: frozenset[str] | None = None,
     secrets: Literal["check", "advise"] = "check",
@@ -1080,6 +1082,18 @@ def _verify(
                                 "ran": False,
                                 "reason": "no cuts found in the picture",
                             }
+
+            echo = room_echo.check(media_path, info=info, music=music_bed)
+            note = f"Room echo {room_echo.summary(echo)}"
+            coverage["audio.room_echo"] = {
+                "ran": echo["verdict"] != "UNKNOWN", "reason": echo.get("reason"),
+                "note": note, "evidence": echo,
+            }
+            if echo["verdict"] in {"SOME ECHO", "ECHO"}:
+                findings.append(Finding(
+                    "audio.room_echo", "warn", note, time_s=echo["worst_windows"][0]["start_s"],
+                    suggested_action="Listen on headphones and compare with another take.",
+                ))
 
             if loudness == "note":
                 notes = _loudness_notes(structure, thresholds)

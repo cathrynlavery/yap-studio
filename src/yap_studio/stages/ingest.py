@@ -16,6 +16,8 @@ from typing import Any
 import numpy as np
 
 from yap_studio import ffmpeg, paths, receipt, transcript
+from yap_studio.checks.music import MUSIC_THRESHOLDS, SAMPLE_RATE, music_windows
+from yap_studio.checks.room_echo import write_sidecar
 from yap_studio.checks.structure import _loudness
 from yap_studio.errors import DependencyError, InputError, ProcessingError, YapError
 from yap_studio.project.lock import ConflictError, project_lock
@@ -25,19 +27,6 @@ from yap_studio.project.status import ProjectContext, ingest_inputs
 from yap_studio.stages import coverage, edges
 from yap_studio.transcript import shared
 
-SAMPLE_RATE = 16_000
-MUSIC_THRESHOLDS = {
-    "sample_rate": SAMPLE_RATE,
-    "frame_samples": 512,
-    "hop_s": 0.01,
-    "window_s": 5.0,
-    "band_hz": [100, 5000],
-    "gap_db": 20,
-    "gap20_max": 0.05,
-    "quiet_flatness_max": 0.03,
-    "floor10_min_dbfs": -45,
-    "speech_words_per_s": 0.5,
-}
 _REFERENCE_FILES = ("edit.json", "timeline/agent.json", "timeline/broll.json")
 
 
@@ -240,48 +229,12 @@ def _speech_clip(samples: np.ndarray, window: tuple[float, float], target: Path)
 def _music(wav: Path, words: tuple[Word, ...], offset_s: float) -> dict[str, Any]:
     """Measure continuous tonal sound in bounded, non-overlapping windows."""
     samples = _float_wav(wav)
-    frame_size = MUSIC_THRESHOLDS["frame_samples"]
-    hop = round(MUSIC_THRESHOLDS["hop_s"] * SAMPLE_RATE)
-    window_size = round(MUSIC_THRESHOLDS["window_s"] * SAMPLE_RATE)
-    hann = np.hanning(frame_size)
-    frequencies = np.fft.rfftfreq(frame_size, 1 / SAMPLE_RATE)
-    band = (frequencies >= 100) & (frequencies <= 5000)
     windows: list[dict[str, Any]] = []
     ranges: list[dict[str, Any]] = []
-    for start in range(0, len(samples), window_size):
-        end = min(start + window_size, len(samples))
-        # A frame belongs to the window containing its start; keep its full tail.
-        block = np.asarray(samples[start : min(end + frame_size - hop, len(samples))])
-        if len(block) < frame_size:
-            continue
-        frames = np.lib.stride_tricks.sliding_window_view(block, frame_size)[::hop]
-        power = np.abs(np.fft.rfft(frames * hann, axis=1))[:, band] ** 2
-        power = np.maximum(power, 1e-24)
-        flatness = np.exp(np.mean(np.log(power), axis=1)) / np.mean(power, axis=1)
-        levels = 10 * np.log10(np.maximum(np.mean(frames.astype(np.float64) ** 2, axis=1), 1e-24))
-        p95 = float(np.percentile(levels, 95))
-        gap20 = float(np.mean(levels < p95 - MUSIC_THRESHOLDS["gap_db"]))
-        floor10 = float(np.percentile(levels, 10))
-        quiet = np.argsort(levels)[: max(1, math.ceil(len(levels) * 0.2))]
-        quiet_flatness = float(np.median(flatness[quiet]))
-        tonal = (
-            gap20 < MUSIC_THRESHOLDS["gap20_max"]
-            and quiet_flatness < MUSIC_THRESHOLDS["quiet_flatness_max"]
-            and floor10 > MUSIC_THRESHOLDS["floor10_min_dbfs"]
-        )
-        t0, t1 = start / SAMPLE_RATE + offset_s, end / SAMPLE_RATE + offset_s
-        windows.append(
-            {
-                "start": _rounded(t0),
-                "end": _rounded(t1),
-                "p95_dbfs": p95,
-                "gap20": gap20,
-                "floor10_dbfs": floor10,
-                "quiet_flatness": quiet_flatness,
-                "music": tonal,
-            }
-        )
-        if not tonal:
+    for window in music_windows(samples):
+        t0, t1 = window["start"] + offset_s, window["end"] + offset_s
+        windows.append({**window, "start": _rounded(t0), "end": _rounded(t1)})
+        if not window["music"]:
             continue
         density = sum(t0 <= word.start < t1 for word in words) / (t1 - t0)
         kind = (
@@ -721,8 +674,9 @@ def ingest(
                     ],
                 },
             )
-            for take in context.project.takes:
+            for take, facts in zip(context.project.takes, take_facts, strict=True):
                 source = decoded[take.id].source
+                write_sidecar(root / facts["copy"] if facts.get("copy") else source)
                 try:
                     entry = context.identity.known_entry(source)
                     if entry is not None and entry["sha256"] == inputs[f"take:{take.id}"]:

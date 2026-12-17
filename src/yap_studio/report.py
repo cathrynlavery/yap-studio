@@ -94,6 +94,7 @@ _CHECK_LABELS = {
     "loudness.integrated": "Overall loudness",
     "loudness.true_peak": "True peak",
     "loudness.parts": "Loudness between parts",
+    "audio.room_echo": "Room echo",
     "picture.black": "Black picture",
     "picture.freeze": "Frozen picture",
     "picture.flash": "Flash frames at the cuts",
@@ -522,6 +523,8 @@ def _not_checked(report: dict[str, Any]) -> list[str]:
         for check, row in report["checks"].items()
         if not row["ran"]
     }
+    if report["checks"].get("audio.room_echo", {}).get("note"):
+        skipped.pop("audio.room_echo", None)
     if report["summary"]["mode"] == "edit_list":
         skipped.pop("detect.cuts", None)
     # Holds are checked only where an edit list declares them.
@@ -675,6 +678,9 @@ def summarize(report: dict[str, Any]) -> str:
         )
     elif not report["checks"]["loudness.integrated"]["ran"]:
         extras.append("  Loudness not measured")
+    echo = report["checks"].get("audio.room_echo", {})
+    if echo.get("note") and echo.get("status") != "warn":
+        extras.append(f"  {echo['note']}")
     black = report["structure"].get("black", 0)
     freeze = report["structure"].get("freeze", 0)
     black = len(black) if isinstance(black, list) else black

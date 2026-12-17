@@ -1193,9 +1193,10 @@ function renderChecks(version) {
     const n = groups.reduce((sum, g) => sum + (g.severity === severity ? g.count : 0), 0);
     if (n) totals.push(`${n} ${name}${n === 1 ? '' : 's'}`);
   }
-  el.checksTitle.textContent = `Final video · ${totals.join(', ')}`;
+  el.checksTitle.textContent = totals.length ? `Final video · ${totals.join(', ')}` : 'Final video';
   for (const group of groups) {
-    const label = `${group.severity === 'fail' ? 'Failed · ' : ''}${group.label} × ${group.count}`;
+    const label = group.severity === 'info' ? group.label
+      : `${group.severity === 'fail' ? 'Failed · ' : ''}${group.label} × ${group.count}`;
     const time = group.time_s;
     const row = document.createElement('div');
     row.textContent = label;
