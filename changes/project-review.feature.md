@@ -1,1 +1,0 @@
-- Review a video, its text hook and its cover options on one page. Decisions collapse and open the next unfinished step, including in covers-only reviews.

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 1.7.0 (2026-12-17)
+
+Review a video, its text hook and its cover options on one page. Each decision opens the next unfinished step.
+
+### Features
+
+- Start reviewing opens the first unfinished project. Finished steps collapse to a summary and stay that way after reload. Choose Change to revisit a decision.
+- Put `clip.mp4.text-hook.json` beside `clip.mp4` to offer hook ideas. Pick one, edit it or write your own. The decision keeps your exact wording.
+- Pass each video followed by its cover images, as in `yap-studio review clip.mp4 a.png b.png`. The Cover section shows the video title and a frame from it.
+- Use `yap-studio review --covers` for a grid of independent covers. Approve, Scrap and Send notes advance to the next undecided cover. A draft holds your place.
+- Connect review lists and galleries with `--tabs FILE`, `--tab ID` and `--publish-tab`. The shared tabs show how many projects are waiting and link to the next review.
+- Check room echo on incoming takes and finished videos. Run `yap-studio audio-check FILE...` to compare recordings and find the worst sections.
+
 ## 1.6.0 (2026-12-16)
 
 Each video now starts from a short brief, and every version is checked against it and says what changed since the last one, with the note each change answers. Versions can be rolled back whole or mixed, and a footage library finds shots you have used or never used. Agents can ask you a question on the review page. Covers are made after every edit and can be mixed and reviewed in a phone frame. New: shorts from a long video, your webcam in a corner over a screen recording, automatic blur of keys and passwords on screen, and approved videos uploaded to YouTube as private drafts. Rendering moves to HyperFrames 0.10.46.
