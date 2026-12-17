@@ -71,6 +71,7 @@ class AudioResult:
     words_stem: Path | None = None
     bleep: dict[str, Any] | None = None
     bleep_voice: Path | None = None
+    music_bed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return audio policy and measurements without process objects."""
@@ -344,6 +345,7 @@ def render_audio(project_dir: Path, out: Path, *, work_dir: Path,
                            + (f"asplit={len(clean)}" if len(clean) > 1 else "anull")
                            + "".join(f"[{label}]" for label in clean))
             index += 1
+    music_bed = False
     if bed is not None:
         bed = paths.validate_input(bed)
         bed_samples = decode(bed, commands, channels=2)
@@ -371,7 +373,10 @@ def render_audio(project_dir: Path, out: Path, *, work_dir: Path,
         if word_envelope is not None:
             envelope *= word_envelope
         raw_bed = work_dir / "leveled-bed.f32le"
-        raw_bed.write_bytes((bed_samples * envelope[:, None]).astype("<f4").tobytes())
+        leveled = (bed_samples * envelope[:, None]).astype("<f4")
+        music_bed = bool(np.any(leveled))
+        raw_bed.write_bytes(leveled.tobytes())
+        del leveled
         command.extend(["-f", "f32le", "-ar", str(RATE), "-ac", "2", "-i", str(raw_bed)])
         if duck_mode == "level":
             threshold = float(music["duck_threshold"])
@@ -679,4 +684,5 @@ def render_audio(project_dir: Path, out: Path, *, work_dir: Path,
                         "repairs": repairs,
                         "filters": chain},
                        music_receipt,
-                       sfx_receipt, click_stem, words_stem, bleep_receipt, bleep_voice)
+                       sfx_receipt, click_stem, words_stem, bleep_receipt, bleep_voice,
+                       music_bed=music_bed)

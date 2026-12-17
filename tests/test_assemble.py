@@ -1475,15 +1475,18 @@ def test_assembly_renders_transition_from_retained_cut_and_records_window(
     np.testing.assert_allclose(pixels.mean(axis=(0, 1)), (255, 0, 0), atol=8)
 
 
-@pytest.mark.parametrize("bed", [False, True])
+@pytest.mark.parametrize("bed", [False, True, "muted"])
 @pytest.mark.parametrize("effects", [False, True])
 def test_final_verify_receives_click_stem_when_present(
-    project: Path, monkeypatch: pytest.MonkeyPatch, bed: bool, effects: bool,
+    project: Path, monkeypatch: pytest.MonkeyPatch, bed: bool | str, effects: bool,
 ) -> None:
-    if effects:
+    if effects or bed == "muted":
         style_path = project / "assembly-style.json"
         style = json.loads(style_path.read_text())
-        style["music"]["sound_effects"] = "made"
+        if effects:
+            style["music"]["sound_effects"] = "made"
+        if bed == "muted":
+            style["music"]["level"] = 0
         write_json(style_path, style)
     if bed:
         time = np.arange(8 * 48000) / 48000
@@ -1506,7 +1509,8 @@ def test_final_verify_receives_click_stem_when_present(
     monkeypatch.setattr(stage, "verify", verify_final)
     stage.assemble(project)
     assert len(seen) == 1
-    assert ("click_audio" in seen[0]) is (bed or effects)
+    assert seen[0]["music_bed"] is (bed is True)
+    assert ("click_audio" in seen[0]) is bool(bed or effects)
     assert ("words_audio" in seen[0]) is effects
     if effects:
         assert seen[0]["words_audio"].endswith("/no-effects-stem.wav")

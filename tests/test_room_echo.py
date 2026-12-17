@@ -36,7 +36,7 @@ def wav(path, samples):
 
 
 @pytest.mark.parametrize(("tail", "verdict", "code"), [
-    (0, "DRY", 0), (0.17, "SOME ECHO", 1), (0.23, "ECHO", 2),
+    (0, "DRY", 0), (0.17, "SOME ECHO", 1), (0.23, "ECHO", 2), (0.35, "ECHO", 2),
 ])
 def test_cli(tmp_path, capsys, tail, verdict, code):
     path = wav(tmp_path / "take.wav", bursts(tail))
@@ -46,6 +46,13 @@ def test_cli(tmp_path, capsys, tail, verdict, code):
     assert result["word_endings"] == 40
     assert result["lr_correlation"] is None
     assert list(tmp_path.iterdir()) == [path]
+
+
+def test_close_words_do_not_count_as_reflections(tmp_path):
+    close = bursts().reshape(40, -1)[:, :4160].ravel()  # Only 60 ms between words.
+    result = check(wav(tmp_path / "close.wav", close))
+    assert result["verdict"] == "UNKNOWN"
+    assert result["word_endings"] == 0
 
 
 def test_late_echo_and_partial_window(tmp_path, capsys):
@@ -85,9 +92,13 @@ def test_stereo_metrics_and_sidecar_safety(tmp_path, capsys):
     assert result["lr_correlation"] == pytest.approx(1)
     assert result["clipping_pct"] == pytest.approx(1)
     assert result["noise_floor_dbfs"] < -15
-    report.write_text("keep")
+    wav(path, bursts(0.23))
     write_sidecar(path)
-    assert report.read_text() == "keep"
+    assert json.loads(report.read_text())["verdict"] == "ECHO"
+    for saved in ("keep", '{"schema":"yap-studio/verify-report@1"}'):
+        report.write_text(saved)
+        write_sidecar(path)
+        assert report.read_text() == saved
     assert "Could not save" in capsys.readouterr().err
 
 

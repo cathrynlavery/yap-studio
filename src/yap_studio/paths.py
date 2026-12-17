@@ -36,6 +36,7 @@ _SENSITIVE_HOME_FOLDERS = frozenset({
     ".ssh", ".gnupg", ".aws", ".azure", ".oci", ".docker", ".kube", ".config",
 })
 _DEFAULT_EXISTING_SUFFIXES = frozenset({".json"})
+_ExistingJSON = Literal["yap", "verify-report", "audio-check"]
 
 
 _MAX_REPORT_BYTES = 64 * 1024 * 1024
@@ -198,7 +199,7 @@ def _guard_write(path: str | os.PathLike[str]) -> tuple[str, str]:
 
 
 def _is_yap_json(
-    path: str, existing_json: Literal["yap", "verify-report"]
+    path: str, existing_json: _ExistingJSON
 ) -> bool:
     try:
         if os.path.getsize(path) > _MAX_REPORT_BYTES:
@@ -213,6 +214,8 @@ def _is_yap_json(
     if not isinstance(report, dict):
         return False
     schema = report.get("schema")
+    if existing_json == "audio-check":
+        return schema == "yap-studio/audio-check@1"
     if existing_json == "yap":
         return isinstance(schema, str) and schema.startswith("yap-studio/")
     required = {"media", "summary", "checks", "findings"}
@@ -237,7 +240,7 @@ def _is_yap_wav(path: str) -> bool:
 def _is_yap_output(
     path: str,
     suffix: str,
-    existing_json: Literal["yap", "verify-report"],
+    existing_json: _ExistingJSON,
 ) -> bool:
     if suffix == ".json":
         return _is_yap_json(path, existing_json)
@@ -325,7 +328,7 @@ def _checked_output(
     path: str | os.PathLike[str],
     allowed_existing_suffixes: frozenset[str] = _DEFAULT_EXISTING_SUFFIXES,
     *,
-    existing_json: Literal["yap", "verify-report"] = "yap",
+    existing_json: _ExistingJSON = "yap",
     owner_receipts: Sequence[str | os.PathLike[str]] = (),
     created_temporary: bool = False,
 ) -> tuple[str, str]:
@@ -353,7 +356,8 @@ def _checked_output(
                 "Existing file type is not one this command replaces; choose a new path.",
                 code="unsafe_path",
             )
-        if (not owned and not _record_contains(_CREATED_REALPATHS, resolved, checked_path=checked)
+        if (not owned and (existing_json == "audio-check" or not _record_contains(
+                _CREATED_REALPATHS, resolved, checked_path=checked))
                 and not _is_yap_output(checked, suffix, existing_json)):
             raise OutputPathError(
                 "Existing file is not a yap-studio output; choose a new path.", code="unsafe_path"
@@ -366,7 +370,7 @@ def _validate_output(
     path: str | os.PathLike[str],
     allowed_existing_suffixes: frozenset[str] = _DEFAULT_EXISTING_SUFFIXES,
     *,
-    existing_json: Literal["yap", "verify-report"] = "yap",
+    existing_json: _ExistingJSON = "yap",
     owner_receipts: Sequence[str | os.PathLike[str]] = (),
     created_temporary: bool = False,
 ) -> Path:
@@ -381,7 +385,7 @@ def validate_output(
     path: str | os.PathLike[str],
     allowed_existing_suffixes: frozenset[str] = _DEFAULT_EXISTING_SUFFIXES,
     *,
-    existing_json: Literal["yap", "verify-report"] = "yap",
+    existing_json: _ExistingJSON = "yap",
     owner_receipts: Sequence[str | os.PathLike[str]] = (),
 ) -> Path:
     """Validate an output, permitting receipt-owned files with matching hashes."""
@@ -412,7 +416,7 @@ def atomic_output(
     path: str | os.PathLike[str],
     allowed_existing_suffixes: frozenset[str] = _DEFAULT_EXISTING_SUFFIXES,
     *,
-    existing_json: Literal["yap", "verify-report"] = "yap",
+    existing_json: _ExistingJSON = "yap",
     owner_receipts: Sequence[str | os.PathLike[str]] = (),
 ) -> Iterator[Path]:
     """Yield a temporary file and atomically replace a rechecked target."""
@@ -452,7 +456,7 @@ def atomic_write_text(
     text: str,
     allowed_existing_suffixes: frozenset[str] = _DEFAULT_EXISTING_SUFFIXES,
     *,
-    existing_json: Literal["yap", "verify-report"] = "yap",
+    existing_json: _ExistingJSON = "yap",
 ) -> Path:
     """Write UTF-8 text through an atomic output file."""
     with atomic_output(

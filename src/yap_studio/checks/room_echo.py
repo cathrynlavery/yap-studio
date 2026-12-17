@@ -46,16 +46,28 @@ def _tails(levels: np.ndarray, start: int) -> np.ndarray:
     window = levels[start:start + WINDOW_S * 100]
     threshold = np.percentile(window, 95) - 12
     # Read across boundaries, assigning each ending to exactly one window.
-    left = max(0, start - 10)
+    left = max(0, start - 30)
     local = levels[left:start + len(window) + 14]
     on = local > threshold
     ends = np.flatnonzero(on[:-1] & ~on[1:]) + 1
-    return np.array([
-        local[i + 6:i + 15].mean() - local[i - 5:i].mean()
-        for i in ends
-        if start <= left + i < start + len(window)
-        and i >= 10 and i + 15 <= len(local) and on[i - 10:i].all()
-    ])
+    tails = []
+    for end in ends:
+        if not start <= left + end < start + len(window):
+            continue
+        # A strong tail can cross the gate midway through a smooth decay.
+        i = end - 1
+        while i > 0 and 0 < local[i - 1] - local[i] < 1:
+            i -= 1
+        if end - i < 5:
+            i = end
+        if i < 10 or i + 15 > len(local) or not on[i - 10:i].all():
+            continue
+        # A return to speech after a deep gap is a new onset, not room sound.
+        after = local[i:i + 15]
+        if np.any((after > threshold) & (after - np.minimum.accumulate(after) >= 24)):
+            continue
+        tails.append(after[6:].mean() - local[i - 5:i].mean())
+    return np.asarray(tails)
 
 
 def _scan(source: Path, info: ffmpeg.MediaInfo, music: bool, stop: Event | None) -> dict:
@@ -165,7 +177,7 @@ def write_sidecar(path: Path, *, stop: Event | None = None) -> None:
             path.with_name(path.name + ".audio.json"),
             json.dumps({"schema": "yap-studio/audio-check@1", **result}, indent=2,
                        allow_nan=False) + "\n",
-            allowed_existing_suffixes=frozenset({".json"}),
+            existing_json="audio-check",
         )
     except (OSError, ValueError, YapError):
         print(f"{path.name}  Could not save audio check", file=sys.stderr)
