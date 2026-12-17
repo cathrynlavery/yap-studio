@@ -103,6 +103,7 @@ def test_refusal_exit_and_force_orphans(
 ) -> None:
     root, fake = fixture_project
     ingest(root)
+    assert "Room echo UNKNOWN" in capsys.readouterr().err
     add_references(root)
     fake.words = [Word("Changed", 0.2, 0.4)]
     fake.model = "fixture-v2"
