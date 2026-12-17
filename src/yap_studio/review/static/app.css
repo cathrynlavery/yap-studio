@@ -67,6 +67,29 @@
 .brief-must-say { margin: 0; padding-left: 18px; overflow-wrap: anywhere; }
 .brief-must-say li + li { margin-top: 2px; }
 body { margin: 0; }
+#project-progress:not(:empty) { color: var(--done-ink); margin-bottom: 12px; }
+#project-steps, #project-covers, #hook-editor {
+  margin-bottom: 16px; background: var(--surface); border: 1px solid var(--line);
+  border-radius: 12px; overflow: hidden;
+}
+.project-step { display: flex; align-items: center; gap: 12px; padding: 4px 16px; min-height: 50px; }
+.project-step + .project-step { border-top: 1px solid var(--line); }
+.project-step[aria-current] { background: var(--surface-2); box-shadow: inset 4px 0 var(--ink); }
+.project-step span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-step button { margin-left: auto; text-decoration: underline; border: none; background: none; }
+.project-step.done span { color: var(--done-ink); }
+#project-covers { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 14px; }
+#project-covers h2 { font-size: 17px; margin: 0 auto 0 0; overflow-wrap: anywhere; }
+#project-covers button { flex-direction: column; padding: 6px; font-size: 13px; }
+#project-covers button[aria-pressed=true] { box-shadow: inset 0 0 0 2px var(--ink); }
+#hook-editor { max-width: 660px; margin-inline: auto; }
+#hook-editor .form-actions { margin-bottom: 16px; }
+#stay-label { display: flex; align-items: center; gap: 6px; min-height: 44px; }
+.review-tags .review-status { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 600px) {
+  #project-covers h2 { width: calc(100% - 120px); }
+  .project-step { padding-inline: 10px; }
+}
 button, textarea, input, select { font: inherit; color: inherit; }
 button, .button-link {
   border: 1px solid var(--line-2);

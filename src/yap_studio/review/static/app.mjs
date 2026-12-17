@@ -137,7 +137,11 @@ if (phoneLayout) {
   phoneLayout.addEventListener('change', arrange);
 }
 
-const token = new URLSearchParams(location.search).get('t');
+const pageToken = new URLSearchParams(location.search).get('t');
+let token = pageToken;
+let mediaPrefix = '';
+let parentReview = null;
+let currentStep = null;
 let review = null;
 let fps = null;
 let displayedTime = 0;
@@ -258,7 +262,7 @@ async function api(path, options = {}) {
     updateFindingControls();
   }
   try {
-    return await request(path, options);
+    return await request(mediaPrefix + path, options);
   } finally {
     if (writing) {
       activeWrites -= 1;
@@ -267,8 +271,8 @@ async function api(path, options = {}) {
   }
 }
 
-async function request(path, options) {
-  const headers = {'X-Yap-Token': token};
+async function request(path, options, auth = token) {
+  const headers = {'X-Yap-Token': auth};
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   let response;
   try {
@@ -1127,9 +1131,9 @@ function renderHeader() {
   if (el.rangeNote) el.rangeNote.placeholder = `Add a note for ${agentName()}. Needed for Change this; optional for Cut and Keep.`;
   const media = review.media;
   const title = review.series?.project ? (review.series.title || projectTitle(media.name)) : media.name;
-  el.name.textContent = title;
+  el.name.textContent = parentReview?.project.title ?? title;
   if (el.reviewHeading) {
-    el.reviewHeading.hidden = !review.cover;
+    el.reviewHeading.hidden = !review.cover || Boolean(parentReview);
     if (review.cover) el.reviewHeading.textContent = review.cover.for?.name ? `Review this cover for ${review.cover.for.name}` : 'Review this cover';
   }
   document.title = review.cover
@@ -1431,6 +1435,7 @@ async function releaseVersion(action) {
       el.approval.hidden = false;
       el.video.pause();
       el.approval.scrollIntoView({block: 'center'});
+      if (review.project && version === review.series.newest) await openNextVideo();
       return;
     }
     await loadReview(version);
@@ -2358,6 +2363,7 @@ function renderDecision() {
   el.fileDecision.hidden = !decision;
   if (!decision) return;
   const cover = Boolean(review.cover);
+  if ($('stay-label')) $('stay-label').hidden = !reviewListToken && !parentReview;
   const approved = Boolean(decision.approved);
   const scrapped = Boolean(decision.scrapped);
   el.fileDecision.classList.toggle('approved', approved);
@@ -2414,7 +2420,7 @@ function renderAllVideos() {
   if (!el.allVideos) return;
   const href = allVideosUrl();
   el.allVideos.hidden = !href;
-  el.allVideos.textContent = review?.cover ? 'Back to list' : 'All videos';
+  el.allVideos.textContent = parentReview ? 'All projects' : review?.cover ? 'Back to list' : 'All videos';
   if (href) el.allVideos.href = href;
   else el.allVideos.removeAttribute?.('href');
 }
@@ -2546,6 +2552,140 @@ function restoreDraft() {
   updateComposeSubmit();
 }
 
+function hasDraft() {
+  const hook = currentStep === 'Hook' && $('text-hook-text');
+  return draftOpen() || (hook && hook.value !== hook.defaultValue)
+    || Boolean($('hook-note')?.value?.trim() || el.rangeNote?.value?.trim());
+}
+
+function firstStep(project) {
+  return Object.keys(project.steps).find((key) => project.steps[key].state === 'open') ?? null;
+}
+
+function collapseSingle(fresh) {
+  const {decision, cover} = fresh;
+  if (!decision || decision.unsent_fixes || draftOpen()
+      || !(decision.approved || decision.scrapped || decision.notes_sent?.fixes)) return;
+  const nav = $('project-steps');
+  const line = document.createElement('div');
+  line.className = 'project-step done';
+  const label = document.createElement('span');
+  label.textContent = `${cover ? 'Cover' : 'Video'}: ${fileDecisionText(decision, Boolean(cover))}`;
+  line.append(label, makeButton('Change', '', () => {
+    nav.hidden = true;
+    $('workspace').hidden = false;
+    renderPin();
+  }));
+  nav.replaceChildren(line);
+  nav.hidden = false;
+  $('workspace').hidden = true;
+}
+
+function renderProject() {
+  const {project, text_hook: plan, decision} = parentReview;
+  const nav = $('project-steps');
+  const editor = $('hook-editor');
+  const covers = $('project-covers');
+  nav.hidden = false;
+  nav.replaceChildren();
+  for (const [name, step] of Object.entries(project.steps)) {
+    const row = document.createElement('div');
+    const done = step.state !== 'open';
+    row.className = done ? 'project-step done' : 'project-step';
+    const label = document.createElement('span');
+    label.textContent = done ? `${name}: ${step.label}` : name === 'Hook' ? 'Text hook' : name;
+    row.append(label);
+    if (name === currentStep) row.setAttribute('aria-current', 'step');
+    else {
+      const button = makeButton(done ? 'Change' : 'Review', '', () => showStep(name));
+      button.setAttribute('aria-label', `${button.textContent} ${name}`);
+      row.append(button);
+    }
+    nav.append(row);
+  }
+  el.name.textContent = project.title;
+  el.reviewHeading.hidden = true;
+  $('workspace').hidden = !currentStep || currentStep === 'Hook';
+  editor.hidden = currentStep !== 'Hook';
+  covers.hidden = currentStep !== 'Cover';
+  if ($('workspace').hidden) el.video.pause();
+  $('project-progress').textContent = currentStep ? '' : 'All done here.';
+  if (!editor.hidden) {
+    const saved = decision.text_hook;
+    const displayed = saved?.state === 'approved'
+      ? {...plan, chosen: saved.text, source: saved.source} : plan;
+    renderTextHook(editor, displayed, saveHook, offline || parentReview.media_changed, true);
+  } else editor.replaceChildren();
+  covers.replaceChildren();
+  if (!covers.hidden) {
+    const frame = document.createElement('img');
+    frame.src = versionUrl('api/thumbnail', null, pageToken);
+    frame.width = 112;
+    frame.height = 63;
+    frame.alt = 'Frame from the video';
+    const title = document.createElement('h2');
+    title.textContent = `Cover for ${project.title}`;
+    covers.append(frame, title);
+    project.options.forEach((option, index) => {
+      const button = makeButton(`Option ${index + 1}`, '', () => showStep('Cover', index));
+      button.setAttribute('aria-pressed', String(option.token === token));
+      const thumb = document.createElement('img');
+      thumb.alt = '';
+      thumb.width = 54;
+      thumb.height = 96;
+      thumb.src = versionUrl(`../${option.number}/api/thumbnail`, null, option.token);
+      button.prepend(thumb);
+      covers.append(button);
+    });
+  }
+}
+
+async function showStep(step, index = (parentReview.project.steps.Cover?.option ?? 1) - 1) {
+  if (hasDraft() || decisionBusy || activeWrites || composeBusy) {
+    showStatus('Finish your note or current action first.');
+    return;
+  }
+  cancelNextVideo();
+  const generation = ++loadVersion;
+  const option = step === 'Cover' ? parentReview.project.options[index] : null;
+  const prefix = option ? `../${option.number}/` : '';
+  const nextToken = option?.token ?? pageToken;
+  try {
+    const fresh = option ? await request(prefix + 'api/review', {}, nextToken) : parentReview;
+    if (generation !== loadVersion || hasDraft() || activeWrites || decisionBusy || composeBusy) return;
+    currentStep = step;
+    $('stay-here').checked = false;
+    mediaPrefix = prefix;
+    token = nextToken;
+    if (review !== fresh) {
+      el.video.pause();
+      await loadReview(fresh.series?.current ?? null, fresh);
+    }
+    renderProject();
+    $('project-steps').scrollIntoView({block: 'start'});
+  } catch (error) {
+    showStatus(errorMessage(error));
+  }
+}
+
+async function saveHook(body) {
+  if (decisionBusy || offline || draftOpen()) throw new Error('Finish the current action first.');
+  cancelNextVideo();
+  decisionBusy = true;
+  try {
+    parentReview = await api('api/text-hook', {method: 'POST',
+      body: {...body, plan_sha256: parentReview.project.plan_sha256}});
+    $('hook-note').value = '';
+    $('text-hook-text').defaultValue = $('text-hook-text').value;
+  } finally {
+    decisionBusy = false;
+  }
+  if (parentReview.decision.unsent_fixes) {
+    await showStep('Video');
+    showStatus('Send your video notes to continue.');
+  } else await openNextVideo(parentReview);
+}
+
 function cancelNextVideo() {
   nextVideoRequest += 1;
   if (nextVideoTimer === null) return;
@@ -2556,10 +2696,21 @@ function cancelNextVideo() {
   }
 }
 
-async function openNextVideo() {
+async function openNextVideo(updated = null) {
+  if (hasDraft() || $('stay-here')?.checked || (updated ?? review)?.decision?.unsent_fixes) return;
   const current = currentVideoNumber();
+  if (parentReview) {
+    const pending = ++nextVideoRequest;
+    const fresh = updated ?? await request('api/review', {}, pageToken);
+    if (pending !== nextVideoRequest || hasDraft() || $('stay-here')?.checked || offline) return;
+    if (!fresh.project) return;
+    parentReview = fresh;
+    const next = firstStep(fresh.project);
+    await showStep(next);
+    if (next || currentStep !== null || hasDraft()) return;
+  }
   if (!reviewListToken || current === null) return;
-  const request = ++nextVideoRequest;
+  const requestId = ++nextVideoRequest;
   let listing;
   try {
     const response = await fetch('../../api/list', {headers: {'X-Yap-Token': reviewListToken}});
@@ -2569,15 +2720,16 @@ async function openNextVideo() {
     return;
   }
   // Undo, or a note opened while the list loaded, keeps the reviewer here.
-  if (request !== nextVideoRequest || draftOpen()) return;
-  const next = nextUndecided(listing.videos, current);
+  if (requestId !== nextVideoRequest || hasDraft() || $('stay-here')?.checked) return;
+  const next = nextUndecided(listing.videos.filter((item) => !item.cover_for), current);
   const target = `../../${next ? next.url : listing.list}`;
   const opening = next ? `Opening ${next.name}…` : `${allDecidedText(listing.videos)} Opening the list…`;
   const cover = Boolean(review.cover);
+  if (parentReview) $('project-progress').textContent = next ? opening : 'All done here. Opening the list…';
   el.fileDecisionStatus.textContent = `${fileDecisionText(review.decision, cover)} ${opening}`;
   nextVideoTimer = setTimeout(() => {
     nextVideoTimer = null;
-    if (request !== nextVideoRequest || draftOpen()) {
+    if (requestId !== nextVideoRequest || hasDraft() || $('stay-here')?.checked) {
       el.fileDecisionStatus.textContent = fileDecisionText(review.decision, cover);
       return;
     }
@@ -2613,7 +2765,17 @@ async function decideFile(action) {
     coverMixer?.freeze(offline);
     renderDecision();
   }
-  if (decided && !review.decision.approved?.cover_choice) await openNextVideo();
+  try {
+    if (parentReview && (!decided || $('stay-here').checked)) {
+      const fresh = await request('api/review', {}, pageToken);
+      if (fresh.project && !hasDraft() && currentStep !== 'Hook') {
+        parentReview = fresh;
+        renderProject();
+      }
+    } else if (decided) await openNextVideo();
+  } catch (error) {
+    showStatus(errorMessage(error));
+  }
 }
 
 function renderSendBar() {
@@ -2672,6 +2834,7 @@ async function submitRound(round = null) {
   try {
     await api(versionUrl(route, version), {method: 'POST', body: {}});
     await loadReview();
+    if (review.project && version === review.series.newest) await openNextVideo();
   } catch (error) {
     showStatus(errorMessage(error));
   } finally {
@@ -3039,7 +3202,7 @@ function updateAskControls() {
 }
 
 function commentUrl(id) {
-  return new URL(versionUrl(`api/comments/${encodeURIComponent(id)}`, selectedVersion), location.href).href;
+  return new URL(mediaPrefix + versionUrl(`api/comments/${encodeURIComponent(id)}`, selectedVersion), location.href).href;
 }
 
 function applyAskConflict(commentId, body, error) {
@@ -3484,7 +3647,7 @@ function renderCover() {
   if (el.playerPanel) el.playerPanel.setAttribute('aria-label', 'Cover preview');
   if (el.coverFrame) el.coverFrame.hidden = false;
   el.coverImage.hidden = false;
-  el.coverImage.src = versionUrl('media', selectedVersion, token);
+  el.coverImage.src = mediaPrefix + versionUrl('media', selectedVersion, token);
   el.coverImage.alt = `Cover: ${review.media.name}`;
   coverMixer?.dispose();
   coverMixer = null;
@@ -3492,7 +3655,7 @@ function renderCover() {
   if (partsRoot) partsRoot.hidden = true;
   if (review.cover.parts && !offline) {
     coverMixer = mountCoverParts({parts: review.cover.parts, root: partsRoot,
-      image: el.coverImage, token, isBlocked: draftOpen,
+      image: el.coverImage, token, prefix: mediaPrefix, isBlocked: draftOpen,
       onChange: () => { renderDecision(); renderPin(); }});
     coverMixer.freeze(decisionBusy);
   }
@@ -3502,7 +3665,7 @@ function renderCover() {
   el.coverMockups.replaceChildren();
   for (const mockup of mockups) {
     const link = document.createElement('a');
-    link.href = versionUrl(mockup.url, selectedVersion, token);
+    link.href = mediaPrefix + versionUrl(mockup.url, selectedVersion, token);
     link.target = '_blank';
     link.rel = 'noopener';
     link.setAttribute('aria-label', `${mockup.label}, open full size`);
@@ -3520,7 +3683,7 @@ function renderCover() {
     const frame = document.createElement('div');
     frame.className = 'cover-parts-feed';
     const background = document.createElement('img');
-    background.src = versionUrl(item.url, selectedVersion, token);
+    background.src = mediaPrefix + versionUrl(item.url, selectedVersion, token);
     background.alt = `Discover ${index + 1} feed`;
     background.loading = 'lazy';
     background.width = item.width;
@@ -3621,7 +3784,7 @@ function renderReview(fresh, preserveStatus = false) {
     }
   }
   if (el.textHook) {
-    if (fresh.text_hook) renderTextHook(el.textHook, fresh.text_hook, async (body) => {
+    if (fresh.series && fresh.text_hook) renderTextHook(el.textHook, fresh.text_hook, async (body) => {
       if (offline || switchingVersion || composeBusy || roundBusy || releaseBusy || answerBusy) {
         throw new Error('Finish the current action, then choose the text at the top.');
       }
@@ -3650,16 +3813,26 @@ function renderReview(fresh, preserveStatus = false) {
   updateTimeline();
 }
 
-async function loadReview(version = selectedVersion) {
+async function loadReview(version = selectedVersion, loaded = null) {
   const generation = ++loadVersion;
   const voiceFixes = review?.series?.voice_fixes;
   try {
-    const fresh = await api(versionUrl('api/review', version));
+    const fresh = loaded ?? await api(versionUrl('api/review', version));
     if (generation !== loadVersion) return;
+    const initial = fresh.project && !parentReview;
+    if (fresh.project) parentReview = fresh;
+    const single = !review && fresh.project === null;
     if (fresh.series?.current === selectedVersion && voiceFixes !== review?.series?.voice_fixes) {
       fresh.series.voice_fixes = review.series.voice_fixes;
     }
     renderReview(fresh);
+    if (single) collapseSingle(fresh);
+    if (initial) {
+      const step = firstStep(fresh.project);
+      if (step === 'Cover') return showStep(step);
+      currentStep = step;
+      renderProject();
+    }
     el.videoMap.hidden = !fresh.series?.project;
     if (el.videoMap.hidden) return;
     renderVideoMap([], 'Video map loading');
@@ -3811,7 +3984,7 @@ function closeCompose() {
 }
 
 function notesUrl() {
-  return new URL(versionUrl('api/comments', selectedVersion), location.href).href;
+  return new URL(mediaPrefix + versionUrl('api/comments', selectedVersion), location.href).href;
 }
 
 /**
@@ -3960,10 +4133,11 @@ async function setupOffline() {
   });
   await offlineKit.refreshWorker().catch(() => false);
   // The address changes when a version is chosen, so read it when it is needed.
-  const page = () => `${location.pathname}${location.search}`;
+  const page = () => mediaPrefix ? versionUrl(mediaPrefix, null, token)
+    : `${location.pathname}${location.search}`;
   offlineKit.mountOfflineTools(el.offlineTools, {pages: () => [{page: page(), show() {}}], entries: async () => {
     if (!review) throw new Error('Wait for the review to load, then press Download again.');
-    return [{page: page(), token, ...offlineKit.offlineUrls('', token, review)}];
+    return [{page: page(), token, ...offlineKit.offlineUrls(mediaPrefix, token, review)}];
   }});
 }
 
@@ -4106,6 +4280,7 @@ function finishScrub(event) {
 }
 
 function handleKey(event) {
+  if ($('workspace')?.hidden) return;
   if (captionEdit) {
     if (event.code === 'Escape') { event.preventDefault(); closeCaptionFix(); }
     else if (event.code === 'Enter' && event.target === el.captionTo) {
@@ -4347,7 +4522,12 @@ function wireEvents() {
   el.composeCancel.addEventListener('click', closeCompose);
   el.composeClearRange.addEventListener('click', clearSelection);
   el.selectionClear.addEventListener('click', clearSelection);
-  el.allVideos?.addEventListener('click', saveDraftForReturn);
+  el.allVideos?.addEventListener('click', (event) => {
+    if (parentReview && hasDraft()) {
+      event.preventDefault();
+      showStatus('Finish your note before leaving this project.');
+    } else saveDraftForReturn();
+  });
   el.copy.addEventListener('click', () => {
     if (openComments().length) copyText(review.text, openComments().length);
   });

@@ -47,7 +47,7 @@ export function miniPreviewVisible({hasImage, inView, blocked}) {
   return Boolean(hasImage) && inView === false && !blocked;
 }
 
-export function mountCoverParts({parts, root, image, token, onChange = () => {},
+export function mountCoverParts({parts, root, image, token, prefix = '', onChange = () => {},
   isBlocked = () => false}) {
   let selection = defaultSelection(parts);
   let shown = null;
@@ -132,7 +132,7 @@ export function mountCoverParts({parts, root, image, token, onChange = () => {},
     const thumb = make('img');
     thumb.loading = 'lazy';
     thumb.alt = look.label;
-    thumb.src = composeUrl({look: look.id, words: look.words ?? parts.words[0].id}, token);
+    thumb.src = prefix + composeUrl({look: look.id, words: look.words ?? parts.words[0].id}, token);
     button.append(thumb, make('span', look.label));
     button.addEventListener('click', () => select({...selection, look: look.id}));
     looks.append(button);
@@ -149,7 +149,7 @@ export function mountCoverParts({parts, root, image, token, onChange = () => {},
     const figure = make('figure');
     const frame = make('div', '', 'cover-parts-feed');
     const background = make('img');
-    background.src = `${feed.url}${feed.url.includes('?') ? '&' : '?'}t=${encodeURIComponent(token)}`;
+    background.src = prefix + `${feed.url}${feed.url.includes('?') ? '&' : '?'}t=${encodeURIComponent(token)}`;
     background.alt = `Discover ${index + 1} feed`;
     background.loading = 'lazy';
     background.width = feed.width;
@@ -186,7 +186,7 @@ export function mountCoverParts({parts, root, image, token, onChange = () => {},
     controls();
     updateMini();
     onChange();
-    const url = composeUrl(choice, token);
+    const url = prefix + composeUrl(choice, token);
     try {
       const response = await fetch(url);
       if (!response.ok) {

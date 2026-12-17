@@ -66,7 +66,11 @@
     </nav>
     <section id="version-changes" class="version-changes" hidden aria-label="What changed"><ol id="version-chain" class="version-chain"></ol></section>
 
-    <main class="workspace">
+    <div id="project-progress" role="status" aria-live="polite"></div>
+    <nav id="project-steps" aria-label="Project review" hidden></nav>
+    <section id="hook-editor" class="text-hook-panel" aria-label="Text hook" hidden></section>
+    <section id="project-covers" aria-label="Cover" hidden></section>
+    <main id="workspace" class="workspace">
       <div id="players" class="players">
       <section id="player-panel" class="player-panel" aria-label="Video player">
         <div class="video-wrap">
@@ -139,6 +143,7 @@
             <button id="file-unscrap" type="button" hidden>Undo scrap</button>
             <button id="file-send" type="button" disabled>Send notes</button>
           </div>
+          <label id="stay-label" hidden><input id="stay-here" type="checkbox"> Stay on this item</label>
           <p id="file-decision-status" class="file-decision-status" role="status" aria-live="polite"></p>
         </section>
         <section id="caption-fix" class="caption-fix" role="dialog" aria-labelledby="caption-heading" hidden>

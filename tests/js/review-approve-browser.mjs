@@ -78,6 +78,8 @@ async function run(listUrl, resultFile, shots) {
     assert.equal(await phone.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     await shot(phone, '5-phone-list');
     await phone.tap('.review-approved li:first-child a');
+    await phone.waitForSelector('.project-step.done button', {visible: true});
+    await phone.tap('.project-step.done button');
     await videoPage(phone, 1);
     assert.equal(await phone.$eval('#video', (node) => node.playbackRate), 1);
     await phone.select('#playback-speed', '1.5');

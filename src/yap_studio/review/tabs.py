@@ -61,6 +61,18 @@ def tab_bar(document: dict, current: str | None) -> str:
             if links else "")
 
 
+def next_review_link(document: dict, current: str | None) -> str:
+    """Offer the next published review with work left, wrapping once."""
+    tabs = [tab for tab in document.get("tabs", []) if isinstance(tab, dict)]
+    start = next((i + 1 for i, tab in enumerate(tabs) if tab.get("id") == current), 0)
+    for tab in tabs[start:] + tabs[:start]:
+        if (tab.get("id") != current and type(tab.get("waiting")) is int and tab["waiting"] > 0
+                and _url(tab.get("url")) and _label(tab.get("label"))):
+            return (f'<a class="button-link primary" href="{escape(tab["url"], quote=True)}">'
+                    f'Next review: {escape(tab["label"])}</a>')
+    return ""
+
+
 def covers_link(document: dict, path: Path) -> str:
     """Render a secondary link outside a media row's main link."""
     links = document.get("links")

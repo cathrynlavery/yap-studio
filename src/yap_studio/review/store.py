@@ -195,7 +195,7 @@ class ReviewStore:
         if value.tzinfo is None:
             value = value.replace(tzinfo=UTC)
         return value.astimezone(UTC).strftime(
-            "%Y-%m-%dT%H:%M:%S.%fZ" if precise else "%Y-%m-%dT%H:%M:%SZ")
+            "%Y-%m-%dT%H:%M:%S.%fZ" if precise and value.microsecond else "%Y-%m-%dT%H:%M:%SZ")
 
     def _review_path(self, sha256: str) -> Path:
         if not isinstance(sha256, str) or _SHA256.fullmatch(sha256) is None:
@@ -375,7 +375,8 @@ class ReviewStore:
             return False
         decision = self._decision(sha256)
         return (self._has_comments(sha256) or decision["approved"] is not None
-                or decision["notes_sent"] is not None or decision.get("scrapped") is not None)
+                or decision["notes_sent"] is not None or decision.get("scrapped") is not None
+                or "text_hook" in decision)
 
     def _decision_path(self, sha256: str) -> Path:
         self._review_path(sha256)
@@ -389,10 +390,24 @@ class ReviewStore:
                     "notes_sent": None}
         try:
             if (not isinstance(data, dict)
-                    or set(data) not in ({"schema", "sha256", "approved", "notes_sent"},
-                                         {"schema", "sha256", "approved", "notes_sent", "scrapped"})
+                    or set(data) - {"scrapped", "text_hook"} != {
+                        "schema", "sha256", "approved", "notes_sent"}
                     or data["schema"] != _DECISION_SCHEMA or data["sha256"] != sha256):
                 raise ValueError("invalid decision document")
+            if "text_hook" in data:
+                hook = data["text_hook"]
+                if (not isinstance(hook, dict)
+                        or set(hook) != {"state", "text", "source", "reviewer", "decided_at",
+                                         "plan_sha256"}
+                        or not isinstance(hook["plan_sha256"], str)
+                        or not _SHA256.fullmatch(hook["plan_sha256"])
+                        or hook["state"] not in {"approved", "scrapped", "sent"}
+                        or hook["source"] not in {"idea", "typed"}
+                        or not isinstance(hook["text"], str)
+                        or (hook["reviewer"] is not None
+                            and not isinstance(hook["reviewer"], str))):
+                    raise ValueError("invalid hook decision")
+                datetime.fromisoformat(hook["decided_at"])
             approved = data["approved"]
             if approved is not None:
                 if (not isinstance(approved, dict)
@@ -450,6 +465,7 @@ class ReviewStore:
                 "comments": [dict(ref) for ref in sent["comments"]],
             } if sent else None,
             "unsent_fixes": len(unsent),
+            **({"text_hook": dict(decision["text_hook"])} if "text_hook" in decision else {}),
         }
 
     def decision(self, sha256: str) -> dict:
@@ -458,6 +474,17 @@ class ReviewStore:
             decision = self._decision(sha256)
             comments = [comment_from_dict(item) for item in self._review(sha256)["comments"]]
             return self._decision_view(decision, comments)
+
+    def decide_hook(self, sha256: str, state: str, text: str, source: str,
+                    plan_sha256: str) -> None:
+        """Keep the reviewed wording separate from video approval and sent fixes."""
+        with self._write_lock():
+            decision = self._decision(sha256)
+            decision["text_hook"] = {
+                "state": state, "text": text, "source": source, "plan_sha256": plan_sha256,
+                "reviewer": self._reviewer_unlocked(), "decided_at": self._timestamp(),
+            }
+            self._write(self._decision_path(sha256), decision)
 
     def approve_media(self, sha256: str, *, cover_choice: dict | None = None) -> dict:
         """Record that the reviewer approved this exact file content."""
@@ -468,7 +495,7 @@ class ReviewStore:
         with self._write_lock():
             decision = self._decision(sha256)
             decision.pop("scrapped", None)
-            decision["approved"] = {"approved_at": self._timestamp(),
+            decision["approved"] = {"approved_at": self._timestamp(precise=True),
                                     "reviewer": self._reviewer_unlocked()}
             if cover_choice is not None:
                 decision["approved"]["cover_choice"] = cover_choice
@@ -480,7 +507,7 @@ class ReviewStore:
         """Scrap this exact file content without deleting the media."""
         with self._write_lock():
             decision = self._decision(sha256)
-            decision["scrapped"] = {"scrapped_at": self._timestamp(),
+            decision["scrapped"] = {"scrapped_at": self._timestamp(precise=True),
                                     "reviewer": self._reviewer_unlocked()}
             decision["approved"] = None
             self._write(self._decision_path(sha256), decision)
@@ -517,7 +544,7 @@ class ReviewStore:
             decision.pop("scrapped", None)
             decision["approved"] = None
             decision["notes_sent"] = {
-                "sent_at": self._timestamp(),
+                "sent_at": self._timestamp(precise=True),
                 "comments": [{"id": item.id, "revision": item.updated_at, "kind": item.kind}
                              for item in sorted_comments(comments)
                              if item.done is None and not awaiting_answer(item)],
