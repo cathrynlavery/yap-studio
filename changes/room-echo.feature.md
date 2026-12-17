@@ -1,1 +1,0 @@
-- Check room echo on incoming takes and finished videos. Run `yap-studio audio-check FILE...` to compare recordings and find the worst sections.
