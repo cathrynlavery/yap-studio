@@ -48,6 +48,12 @@ def test_cli(tmp_path, capsys, tail, verdict, code):
     assert list(tmp_path.iterdir()) == [path]
 
 
+def test_dry_speech_fades_then_stops_sharply(tmp_path):
+    levels = np.r_[np.ones(15), 10 ** (-0.3 * np.arange(1, 21) / 20), np.zeros(15)]
+    samples = np.tile(np.repeat(levels, 160), 40) * 0.4
+    assert check(wav(tmp_path / "fade.wav", samples))["verdict"] == "DRY"
+
+
 def test_close_words_do_not_count_as_reflections(tmp_path):
     close = bursts().reshape(40, -1)[:, :4160].ravel()  # Only 60 ms between words.
     result = check(wav(tmp_path / "close.wav", close))

@@ -55,7 +55,7 @@ def _tails(levels: np.ndarray, start: int) -> np.ndarray:
         if not start <= left + end < start + len(window):
             continue
         # A strong tail can cross the gate midway through a smooth decay.
-        i = end - 1
+        i = end
         while i > 0 and 0 < local[i - 1] - local[i] < 1:
             i -= 1
         if end - i < 5:
