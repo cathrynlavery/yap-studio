@@ -1287,6 +1287,7 @@ def test_shared_renderer_recovers_after_invalid_session_snapshot(pytester: pytes
     pytester.makeconftest((tests / "conftest.py").read_text())
     pytester.makepyfile(synth=(tests / "synth.py").read_text())
     pytester.makepyfile(test_recovery='''
+        import hashlib
         import json
         import pytest
         from yap_studio.render import hyperframes
@@ -1305,6 +1306,10 @@ def test_shared_renderer_recovers_after_invalid_session_snapshot(pytester: pytes
                 "lock_sha256": hyperframes._lock_sha256(),
                 "browser_path": str(root / "browser"),
             }))
+            gsap = prefix / "node_modules/gsap/dist" / hyperframes.GSAP_SCRIPT
+            gsap.parent.mkdir(parents=True)
+            gsap.write_bytes(b"synthetic gsap")
+            hyperframes.GSAP_SHA256 = hashlib.sha256(b"synthetic gsap").hexdigest()
             return root
 
         @pytest.fixture(scope="session")

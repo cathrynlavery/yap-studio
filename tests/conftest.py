@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -1013,6 +1014,13 @@ def _renderer_install_failure(prefix: Path) -> str | None:
     browser = metadata["browser_path"]
     if not browser or not Path(browser).exists():
         return f"browser missing: {browser}"
+    gsap = prefix / "node_modules" / "gsap" / "dist" / hyperframes.GSAP_SCRIPT
+    try:
+        digest = hashlib.sha256(gsap.read_bytes()).hexdigest()
+    except OSError:
+        digest = None
+    if digest != hyperframes.GSAP_SHA256:
+        return f"pinned GSAP {hyperframes.GSAP_VERSION} missing or altered: {gsap}"
     return None
 
 
