@@ -1,10 +1,48 @@
 """Render preflight diagnostics use synthetic paths and disk measurements."""
 
+import hashlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import conftest
 import pytest
+
+
+def _fake_install(prefix: Path) -> Path:
+    """Write an install that passes every check except the pinned GSAP file."""
+    from yap_studio.render import hyperframes
+
+    browser = prefix.parent / "browser"
+    browser.parent.mkdir(parents=True, exist_ok=True)
+    browser.write_text("synthetic browser")
+    executable = prefix / "node_modules" / ".bin" / "hyperframes"
+    executable.parent.mkdir(parents=True)
+    executable.write_text("#!/bin/sh\n")
+    executable.chmod(0o755)
+    (prefix / "install.json").write_text(json.dumps({
+        "version": hyperframes.HYPERFRAMES_VERSION,
+        "lock_sha256": hyperframes._lock_sha256(),
+        "node_version": "v22.19.0",
+        "browser_path": str(browser),
+    }))
+    return prefix / "node_modules" / "gsap" / "dist" / hyperframes.GSAP_SCRIPT
+
+
+def test_install_without_pinned_gsap_is_not_intact(tmp_path: Path, monkeypatch) -> None:
+    from yap_studio.render import hyperframes
+
+    prefix = tmp_path / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
+    gsap = _fake_install(prefix)
+    reason = conftest._renderer_install_failure(prefix)
+    assert reason is not None and "GSAP" in reason and str(gsap) in reason
+
+    gsap.parent.mkdir(parents=True)
+    gsap.write_text("altered")
+    assert "GSAP" in (conftest._renderer_install_failure(prefix) or "")
+
+    monkeypatch.setattr(hyperframes, "GSAP_SHA256", hashlib.sha256(b"altered").hexdigest())
+    assert conftest._renderer_install_failure(prefix) is None
 
 
 @pytest.mark.parametrize(("free", "minimum", "fails"), [
