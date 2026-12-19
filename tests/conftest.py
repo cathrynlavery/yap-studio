@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -112,6 +113,8 @@ _FolderSnapshot = dict[Path, dict[str, tuple[int, int, int]] | None]
 _OWNER_ROOTS = pytest.StashKey[tuple[Path, ...]]()
 _OWNER_SNAPSHOT = pytest.StashKey[_FolderSnapshot]()
 _OWNER_LAST_SNAPSHOT = pytest.StashKey[_FolderSnapshot]()
+_RENDER_START = pytest.StashKey[Path]()
+_TEST_MIN_FREE_GB = 10
 _OWNER_AUDIT_INSTALLED = False
 _OWNER_AUDIT_ROOTS: tuple[str, ...] = ()
 _OWNER_CURRENT_NODEID: str | None = None
@@ -207,7 +210,7 @@ def _account_home() -> Path:
 
 def _owner_roots() -> tuple[Path, ...]:
     """Resolve the owner's stores without keeping any environment changes."""
-    from yap_studio.cache import cache_root
+    from yap_studio.cache import cache_root, tools_root
     from yap_studio.review.store import data_dir
     from yap_studio.style.library import config_root
 
@@ -216,8 +219,71 @@ def _owner_roots() -> tuple[Path, ...]:
             patch.delenv(name, raising=False)
         patch.setenv("HOME", str(_account_home()))
         return tuple(dict.fromkeys(root.absolute() for root in (
-            cache_root(), config_root(), data_dir(),
+            cache_root(), config_root(), data_dir(), tools_root(),
         )))
+
+
+def _real_tools_root() -> Path:
+    """Resolve the tools root the shared renderer fixtures use, before fixtures change HOME."""
+    from yap_studio.cache import tools_root
+
+    return tools_root().resolve()
+
+
+def _tools_free_gb(root: Path) -> float:
+    """Measure the containing disk even before the tools folder exists."""
+    parent = root
+    while not parent.exists():
+        parent = parent.parent
+    return shutil.disk_usage(parent).free / 1_000_000_000
+
+
+def _render_space_failure(root: Path, free_gb: float, minimum_gb: float) -> str | None:
+    """Describe insufficient space without accessing the filesystem."""
+    if minimum_gb > 0 and free_gb < minimum_gb:
+        return (
+            f"Render tools folder {root}: {free_gb:.2f} GB free, minimum {minimum_gb:g} GB. "
+            "macOS can purge caches when the disk is nearly full. Free space and rerun."
+        )
+    return None
+
+
+def _render_loss_message(prefix: Path, reason: str | None, free_gb: float) -> str | None:
+    """Describe an install lost after a successful preflight."""
+    if reason is None:
+        return None
+    return (
+        f"The renderer install vanished during this run: {prefix}\n"
+        f"Reason: {reason}\nCurrent free space: {free_gb:.2f} GB.\n"
+        "Render failures in this run come from that. Run uv run yap-studio renderer install "
+        "and rerun instead of debugging the tests."
+    )
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    config = session.config
+    if os.environ.get("YAP_STUDIO_RENDER_TESTS") != "1" or hasattr(config, "workerinput"):
+        return
+    from yap_studio.render import hyperframes
+
+    root = _real_tools_root()
+    try:
+        minimum = float(os.environ.get("YAP_STUDIO_TEST_MIN_FREE_GB", _TEST_MIN_FREE_GB))
+        if not 0 <= minimum < float("inf"):
+            raise ValueError
+    except ValueError:
+        pytest.exit("YAP_STUDIO_TEST_MIN_FREE_GB must be a finite nonnegative number",
+                    returncode=pytest.ExitCode.USAGE_ERROR)
+    failure = _render_space_failure(root, _tools_free_gb(root), minimum)
+    if failure:
+        pytest.exit(failure, returncode=pytest.ExitCode.USAGE_ERROR)
+    prefix = root / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
+    reason = _renderer_install_failure(prefix)
+    if reason:
+        pytest.exit(f"Shared renderer install is not intact: {reason}. "
+                    "Run uv run yap-studio renderer install first.",
+                    returncode=pytest.ExitCode.USAGE_ERROR)
+    config.stash[_RENDER_START] = prefix
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -336,6 +402,13 @@ def pytest_runtest_logreport(report: pytest.TestReport) -> None:
 
 def pytest_terminal_summary(terminalreporter) -> None:
     """Show observed changes once without turning them into test failures."""
+    prefix = terminalreporter.config.stash.get(_RENDER_START, None)
+    if prefix is not None:
+        reason = _renderer_install_failure(prefix)
+        if reason:
+            message = _render_loss_message(prefix, reason, _tools_free_gb(prefix))
+            terminalreporter.write_sep("!", "RENDERER INSTALL VANISHED DURING THIS RUN")
+            terminalreporter.write_line(message)
     if _OWNER_FOLDER_CHANGES:
         terminalreporter.write_sep("=", "owner's real Yap Studio folders changed during this run")
         for line in _owner_folder_summary(_OWNER_FOLDER_CHANGES):
@@ -752,7 +825,7 @@ def _owner_folders(
     tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
     _shared_helpers: Path, _shared_renderer_install: Path | None,
-    _shared_cache_root: Path, _shared_hf_home: Path, _npm_cache: Path,
+    _shared_tools_root: Path, _shared_hf_home: Path, _npm_cache: Path,
 ) -> Iterator[Path]:
     """Isolate creator stores and check HOME outside the render and speech suites."""
     from yap_studio import tools
@@ -760,7 +833,7 @@ def _owner_folders(
 
     owner = tmp_path_factory.mktemp("owner")
     shared = _prepare_owner_cache(
-        owner, _shared_helpers, _shared_renderer_install, _shared_cache_root,
+        owner, _shared_helpers, _shared_renderer_install, _shared_tools_root,
     )
 
     # A test may undo its renderer patches. Keep the folder guard independent.
@@ -848,6 +921,14 @@ def _shared_cache_root() -> Path:
 
 
 @pytest.fixture(scope="session")
+def _shared_tools_root() -> Path:
+    """Resolve installed tools before any function fixture changes HOME."""
+    from yap_studio.cache import tools_root
+
+    return tools_root().resolve()
+
+
+@pytest.fixture(scope="session")
 def _shared_hf_home() -> Path:
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return Path(os.environ.get("HF_HOME", cache / "huggingface")).expanduser().resolve()
@@ -870,16 +951,16 @@ def _shared_helpers(
 
 
 @pytest.fixture(scope="session")
-def _shared_renderer_install(_shared_cache_root: Path) -> Path | None:
+def _shared_renderer_install(_shared_tools_root: Path) -> Path | None:
     """Reuse pinned packages only when their metadata, executable and browser are valid."""
     from yap_studio.render import hyperframes
 
-    prefix = _shared_cache_root / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
+    prefix = _shared_tools_root / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
     return prefix if _renderer_install_failure(prefix) is None else None
 
 
 def _prepare_owner_cache(
-    owner: Path, helpers: Path, install: Path | None, shared_cache: Path,
+    owner: Path, helpers: Path, install: Path | None, shared_tools: Path,
 ) -> Path:
     """Reuse shared builds while keeping metadata repairs in temporary folders."""
     from yap_studio.render import hyperframes
@@ -887,7 +968,7 @@ def _prepare_owner_cache(
     renderer = owner / "cache" / "renderer"
     renderer.mkdir(parents=True)
     shared = install or (
-        shared_cache / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
+        shared_tools / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
     )
     # A browser repair can finish after the worker's session snapshot.
     # Recheck before each test, without installing or repairing anything in the real cache.
@@ -901,12 +982,12 @@ def _prepare_owner_cache(
 
 @pytest.fixture(scope="session", autouse=True)
 def _session_owner_folders(
-    tmp_path_factory: pytest.TempPathFactory, _shared_cache_root: Path,
+    tmp_path_factory: pytest.TempPathFactory, _shared_tools_root: Path,
     _shared_helpers: Path, _shared_renderer_install: Path | None,
 ) -> Iterator[None]:
     """Isolate stores and ElevenLabs credentials before higher-scope fixtures run."""
     owner = tmp_path_factory.mktemp("session-owner")
-    _prepare_owner_cache(owner, _shared_helpers, _shared_renderer_install, _shared_cache_root)
+    _prepare_owner_cache(owner, _shared_helpers, _shared_renderer_install, _shared_tools_root)
     with pytest.MonkeyPatch.context() as folders:
         # Sharding ends at collection; nested pytest probes need their whole suite.
         folders.delenv("YAP_STUDIO_TEST_SHARD", raising=False)
@@ -933,6 +1014,13 @@ def _renderer_install_failure(prefix: Path) -> str | None:
     browser = metadata["browser_path"]
     if not browser or not Path(browser).exists():
         return f"browser missing: {browser}"
+    gsap = prefix / "node_modules" / "gsap" / "dist" / hyperframes.GSAP_SCRIPT
+    try:
+        digest = hashlib.sha256(gsap.read_bytes()).hexdigest()
+    except OSError:
+        digest = None
+    if digest != hyperframes.GSAP_SHA256:
+        return f"pinned GSAP {hyperframes.GSAP_VERSION} missing or altered: {gsap}"
     return None
 
 
