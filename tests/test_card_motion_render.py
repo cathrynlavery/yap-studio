@@ -122,9 +122,9 @@ def test_real_none_matches_style_without_motion(tmp_path, renderer_install):
 
 
 def test_real_streak_determinism_rest_and_drawn_entrance(
-    tmp_path, renderer_install, _shared_cache_root, monkeypatch,
+    tmp_path, renderer_install, _shared_tools_root, monkeypatch,
 ):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     assert install.installed("echo-smear") is not None
     plan = _plan()
     assert plan.motion is not None
@@ -184,10 +184,10 @@ def test_real_streak_determinism_rest_and_drawn_entrance(
 
 @pytest.mark.parametrize("name", ["char-slam-explode", "conic-progress-ring"])
 def test_real_registry_entrance_is_unchanged(
-    name, tmp_path, renderer_install, _shared_cache_root, monkeypatch,
+    name, tmp_path, renderer_install, _shared_tools_root, monkeypatch,
 ):
     for item in ("echo-smear", name):
-        _copy_gate_item(item, tmp_path, monkeypatch, _shared_cache_root)
+        _copy_gate_item(item, tmp_path, monkeypatch, _shared_tools_root)
     outputs = []
     for motion in ("none", "streak"):
         plan = _plan(f"hf:{name}", motion)
@@ -220,8 +220,8 @@ def test_real_registry_entrance_is_unchanged(
 
 @pytest.mark.parametrize("kind", sorted(SUPPORTED))
 def test_real_supported_panels_arrive_drawn(kind, tmp_path, renderer_install,
-                                           _shared_cache_root, monkeypatch):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+                                           _shared_tools_root, monkeypatch):
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     style = resolve("preset:clean_minimal")
     style.data["graphics"]["card_motion"] = "streak"
     slots = json.loads((cards.template_dir(kind) / "preview.json").read_text())["slots"]
@@ -250,8 +250,8 @@ def test_real_supported_panels_arrive_drawn(kind, tmp_path, renderer_install,
     assert not rgba[36, :, plan.x + plan.width:, 3].any()
 
 
-def test_live_streak_arrives_drawn(tmp_path, renderer_install, _shared_cache_root, monkeypatch):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+def test_live_streak_arrives_drawn(tmp_path, renderer_install, _shared_tools_root, monkeypatch):
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     plan = _plan()
     composition = cards.prepare_card(plan, tmp_path / "host", install=renderer_install)
     _, reports = _snapshots(composition, plan, renderer_install, tmp_path, 1 / 30)
@@ -261,9 +261,9 @@ def test_live_streak_arrives_drawn(tmp_path, renderer_install, _shared_cache_roo
 
 @pytest.mark.parametrize("cues", [None, [0.3, 1.4, 2.2]], ids=["default", "early-cue"])
 def test_live_entrance_copies_keep_rows_hidden_until_their_cues(
-    cues, tmp_path, renderer_install, _shared_cache_root, monkeypatch,
+    cues, tmp_path, renderer_install, _shared_tools_root, monkeypatch,
 ):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     style = resolve("preset:clean_minimal")
     style.data["graphics"].update(card_motion="streak", specs_rows="on_cue")
     slots = json.loads((cards.template_dir("specs_list") / "preview.json").read_text())["slots"]
@@ -296,9 +296,9 @@ def test_live_entrance_copies_keep_rows_hidden_until_their_cues(
 
 
 def test_live_chart_bars_are_full_on_the_first_moving_frame(
-    tmp_path, renderer_install, _shared_cache_root, monkeypatch,
+    tmp_path, renderer_install, _shared_tools_root, monkeypatch,
 ):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     style = resolve("preset:clean_minimal")
     style.data["graphics"]["card_motion"] = "streak"
     slots = json.loads((cards.template_dir("chart") / "preview.json").read_text())["slots"]
@@ -312,9 +312,9 @@ def test_live_chart_bars_are_full_on_the_first_moving_frame(
 
 @pytest.mark.parametrize("kind,on_cue", [("stat", False), ("stat", True), ("specs_list", True)])
 def test_real_streak_keeps_animation_after_landing(
-    kind, on_cue, tmp_path, renderer_install, _shared_cache_root, monkeypatch,
+    kind, on_cue, tmp_path, renderer_install, _shared_tools_root, monkeypatch,
 ):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     style = resolve("preset:clean_minimal")
     style.data["graphics"].update(card_motion="streak", specs_rows="on_cue"
                                    if on_cue else "together")
@@ -337,9 +337,9 @@ def test_real_streak_keeps_animation_after_landing(
 
 
 def test_real_quote_matches_none_during_common_hold(
-    tmp_path, renderer_install, _shared_cache_root, monkeypatch,
+    tmp_path, renderer_install, _shared_tools_root, monkeypatch,
 ):
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     outputs = []
     for motion in ("none", "streak"):
         plan = _plan(motion=motion)

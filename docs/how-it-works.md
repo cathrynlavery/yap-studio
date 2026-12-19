@@ -46,8 +46,10 @@ and invalid joins stop the pipeline with a reason to fix.
 | `workspace/`, `scripts/build_workspace.py` | Creator workspace and release zip builder |
 | `tests/` | Unit checks and synthetic media integration tests |
 
-Speech models, renderer packages and browser downloads are cached outside project
-folders. Saved styles and approved taste rules live in the local configuration
+Speech models, renderer packages and browser downloads are stored outside project
+folders. On macOS, renderer packages and registry items live in
+`~/Library/Application Support/yap-studio/tools/`.
+Saved styles and approved taste rules live in the local configuration
 store; review data lives in the local application-data store. Environment
 variables can override these locations. There is no required hosted Yap Studio
 account. Optional phone links use Tailscale or the local network.

@@ -33,7 +33,7 @@ pytest_plugins = ["pytester"]
 
 def test_owner_roots_are_temporary(
     tmp_path: Path, _owner_folders: Path, _shared_helpers: Path,
-    _shared_cache_root: Path,
+    _shared_tools_root: Path,
 ) -> None:
     owner = _owner_folders
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -52,7 +52,7 @@ def test_owner_roots_are_temporary(
     assert renderer.is_dir() and not renderer.is_symlink()
     prefix = hyperframes.install_prefix()
     assert prefix.parent == renderer
-    shared = _shared_cache_root / "renderer" / prefix.name
+    shared = _shared_tools_root / "renderer" / prefix.name
     if prefix.exists():
         assert prefix.is_dir() and not prefix.is_symlink()
         assert not (prefix / "install.json").is_symlink()
@@ -112,10 +112,10 @@ def test_missing_helper_build_stays_in_worker_cache(
 
 
 def test_renderer_metadata_and_removal_leave_shared_install_unchanged(
-    tmp_path: Path, _shared_cache_root: Path,
+    tmp_path: Path, _shared_tools_root: Path,
 ) -> None:
     prefix = hyperframes.install_prefix()
-    real_prefix = _shared_cache_root / "renderer" / prefix.name
+    real_prefix = _shared_tools_root / "renderer" / prefix.name
     metadata = hyperframes._install_metadata(real_prefix)
     executable = real_prefix / "node_modules" / ".bin" / "hyperframes"
     if (metadata is None or not executable.is_file() or not os.access(executable, os.X_OK)
@@ -139,7 +139,7 @@ def test_renderer_metadata_and_removal_leave_shared_install_unchanged(
 
 def test_undo_keeps_owner_guards(
     tmp_path: Path, _owner_folders: Path, monkeypatch: pytest.MonkeyPatch,
-    _shared_cache_root: Path,
+    _shared_tools_root: Path,
 ) -> None:
     monkeypatch.setenv("YAP_TEST_LOCAL_PATCH", "temporary")
     monkeypatch.undo()
@@ -154,16 +154,17 @@ def test_undo_keeps_owner_guards(
     assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
     assert tools.find_tool("elevenlabs-pp-cli") is None
     assert tools.find_tool("osxphotos") is None
-    _assert_renderer_tool_caches_are_private(_owner_folders, _shared_cache_root)
+    _assert_renderer_tool_caches_are_private(_owner_folders, _shared_tools_root)
 
 
 def _assert_fake_renderer_install_stays_in_owner_cache(
-    _owner_folders: Path, _shared_cache_root: Path, monkeypatch: pytest.MonkeyPatch,
+    _owner_folders: Path, _shared_tools_root: Path, monkeypatch: pytest.MonkeyPatch,
+    _shared_cache_root: Path,
 ) -> None:
     fake = f"0.0.0-guard-{uuid4().hex}"
     monkeypatch.setattr(hyperframes, "HYPERFRAMES_VERSION", fake)
     calls = stub_install_tools(_owner_folders / "cache", monkeypatch)
-    real_prefix = _shared_cache_root / "renderer" / f"hyperframes-{fake}"
+    real_prefix = _shared_tools_root / "renderer" / f"hyperframes-{fake}"
     assert not real_prefix.exists()
 
     result = hyperframes.ensure_installed(timeout_s=17)
@@ -182,7 +183,8 @@ def _assert_fake_renderer_install_stays_in_owner_cache(
     # Search the complete cache trees used by the engine, npm and browser tools.
     # Other applications' caches can contain hundreds of thousands of folders.
     for root in (
-        _shared_cache_root, real_home / "Library/Caches/yap-studio",
+        _shared_cache_root, _shared_tools_root, real_home / "Library/Caches/yap-studio",
+        real_home / "Library/Application Support/yap-studio/tools",
         real_home / "Library/Caches/hyperframes", real_home / ".cache/yap-studio",
         real_home / ".cache/hyperframes", real_home / ".cache/puppeteer", real_home / ".npm",
     ):
@@ -191,26 +193,28 @@ def _assert_fake_renderer_install_stays_in_owner_cache(
 
 
 def test_fake_renderer_install_stays_in_owner_cache(
-    _owner_folders: Path, _shared_cache_root: Path, monkeypatch: pytest.MonkeyPatch,
+    _owner_folders: Path, _shared_tools_root: Path, monkeypatch: pytest.MonkeyPatch,
+    _shared_cache_root: Path,
 ) -> None:
     _assert_fake_renderer_install_stays_in_owner_cache(
-        _owner_folders, _shared_cache_root, monkeypatch,
+        _owner_folders, _shared_tools_root, monkeypatch, _shared_cache_root,
     )
 
 
 @pytest.mark.render
 def test_fake_renderer_install_with_real_home_stays_in_owner_cache(
-    _owner_folders: Path, _shared_cache_root: Path, monkeypatch: pytest.MonkeyPatch,
+    _owner_folders: Path, _shared_tools_root: Path, monkeypatch: pytest.MonkeyPatch,
+    _shared_cache_root: Path,
 ) -> None:
     assert Path.home().resolve() == Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
     _assert_fake_renderer_install_stays_in_owner_cache(
-        _owner_folders, _shared_cache_root, monkeypatch,
+        _owner_folders, _shared_tools_root, monkeypatch, _shared_cache_root,
     )
 
 
 @pytest.mark.render
 def test_render_uses_owner_folders_and_shared_install(
-    _owner_folders: Path, _shared_renderer_install: Path | None, _shared_cache_root: Path,
+    _owner_folders: Path, _shared_renderer_install: Path | None, _shared_tools_root: Path,
     _npm_cache: Path,
 ) -> None:
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
@@ -221,17 +225,17 @@ def test_render_uses_owner_folders_and_shared_install(
     for root in (data_dir(), config_root(), cache.cache_root()):
         assert not root.resolve().is_relative_to(real_home)
     prefix = hyperframes.install_prefix()
-    shared = _shared_cache_root / "renderer" / prefix.name
+    shared = _shared_tools_root / "renderer" / prefix.name
     session = "no shared install at session start; " if _shared_renderer_install is None else ""
     assert hyperframes.installed() is not None, session + (
         _renderer_install_failure(shared) or _renderer_install_failure(prefix)
         or "browser disappeared after validation"
     )
-    _assert_renderer_tool_caches_are_private(_owner_folders, _shared_cache_root)
+    _assert_renderer_tool_caches_are_private(_owner_folders, _shared_tools_root)
     assert Path(os.environ["npm_config_cache"]) == _npm_cache
 
 
-def _assert_renderer_tool_caches_are_private(owner: Path, shared_cache: Path) -> None:
+def _assert_renderer_tool_caches_are_private(owner: Path, shared_tools: Path) -> None:
     for name in (
         "npm_config_userconfig", "npm_config_logs_dir", "PUPPETEER_CACHE_DIR",
         "NODE_COMPILE_CACHE", "NODE_REPL_HISTORY", "COREPACK_HOME", "XDG_CACHE_HOME",
@@ -241,17 +245,17 @@ def _assert_renderer_tool_caches_are_private(owner: Path, shared_cache: Path) ->
         assert Path(os.environ[name]).is_relative_to(owner), name
     assert Path(os.environ["npm_config_userconfig"]).read_bytes() == b""
     assert os.environ["npm_config_update_notifier"] == "false"
-    shared = shared_cache / "renderer" / hyperframes.install_prefix().name
+    shared = shared_tools / "renderer" / hyperframes.install_prefix().name
     metadata = hyperframes._install_metadata(shared)
     if metadata and metadata["browser_path"] and Path(metadata["browser_path"]).exists():
         assert os.environ["HYPERFRAMES_BROWSER_PATH"] == metadata["browser_path"]
 
 
 def test_renderer_tool_caches_are_private(
-    _owner_folders: Path, _shared_cache_root: Path, _npm_cache: Path,
+    _owner_folders: Path, _shared_tools_root: Path, _npm_cache: Path,
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    _assert_renderer_tool_caches_are_private(_owner_folders, _shared_cache_root)
+    _assert_renderer_tool_caches_are_private(_owner_folders, _shared_tools_root)
     assert Path(os.environ["npm_config_cache"]) == _npm_cache
     assert _npm_cache.is_relative_to(tmp_path_factory.getbasetemp())
     assert not _npm_cache.is_relative_to(_owner_folders)
@@ -515,6 +519,9 @@ def test_real_folder_leak_fails_with_test_and_path(
     scope: str, when: str, marker: str,
 ) -> None:
     _copy_owner_conftest(pytester, pytester.path / "account")
+    # These marker probes exercise folder guards without running a renderer.
+    with (pytester.path / "conftest.py").open("a", encoding="utf-8") as output:
+        output.write("\ndef pytest_sessionstart(session):\n    pass\n")
     if when == "both":
         with (pytester.path / "conftest.py").open("a", encoding="utf-8") as output:
             output.write('''
@@ -1285,7 +1292,7 @@ def test_shared_renderer_recovers_after_invalid_session_snapshot(pytester: pytes
         from yap_studio.render import hyperframes
 
         @pytest.fixture(scope="session")
-        def _shared_cache_root(tmp_path_factory):
+        def _shared_tools_root(tmp_path_factory):
             root = tmp_path_factory.mktemp("shared")
             prefix = root / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
             executable = prefix / "node_modules/.bin/hyperframes"
@@ -1301,10 +1308,10 @@ def test_shared_renderer_recovers_after_invalid_session_snapshot(pytester: pytes
             return root
 
         @pytest.fixture(scope="session")
-        def _shared_renderer_install(_shared_renderer_install, _shared_cache_root):
+        def _shared_renderer_install(_shared_renderer_install, _shared_tools_root):
             # Re-extraction finishes just after the worker took its session snapshot.
             assert _shared_renderer_install is None
-            (_shared_cache_root / "browser").touch()
+            (_shared_tools_root / "browser").touch()
             return None
 
         @pytest.mark.parametrize("index", range(3))
@@ -1322,9 +1329,9 @@ def test_shared_renderer_recovers_after_invalid_session_snapshot(pytester: pytes
 
 @pytest.mark.render
 def test_shared_renderer_links_under_parallel_load(
-    pytester: pytest.Pytester, _shared_cache_root: Path, monkeypatch: pytest.MonkeyPatch,
+    pytester: pytest.Pytester, _shared_tools_root: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    shared = _shared_cache_root / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
+    shared = _shared_tools_root / "renderer" / f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}"
     failure = _renderer_install_failure(shared)
     if failure is not None:
         pytest.skip(f"the real pinned renderer install is not complete: {failure}")
@@ -1357,7 +1364,7 @@ def test_shared_renderer_links_under_parallel_load(
     monkeypatch.setenv("YAP_STUDIO_RENDER_TESTS", "1")
     # Nested workers must snapshot the actual shared cache before isolating their
     # own stores, rather than inheriting the outer test's private cache prefix.
-    monkeypatch.setenv("YAP_STUDIO_CACHE", str(_shared_cache_root))
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(_shared_tools_root))
     result = pytester.runpytest_subprocess(
         "-n", "4", "--dist=load", "-q", "-p", "no:cacheprovider", "-m", "render",
         f"--basetemp={pytester.path / 'run'}", timeout=120,

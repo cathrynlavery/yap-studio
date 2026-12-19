@@ -25,10 +25,10 @@ from yap_studio.wide_cards import LAYOUTS, REFUSED, place_card
 
 
 @pytest.fixture(autouse=True)
-def installed_registry(monkeypatch, _shared_cache_root):
+def installed_registry(monkeypatch, _shared_tools_root):
     from yap_studio.hf_registry import install
 
-    monkeypatch.setattr(install, "cache_root", lambda: _shared_cache_root)
+    monkeypatch.setattr(install, "tools_root", lambda: _shared_tools_root)
 
 
 @pytest.mark.render
