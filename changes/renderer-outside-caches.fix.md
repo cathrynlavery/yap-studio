@@ -1,0 +1,1 @@
+- Keep the renderer and registry items in Application Support on macOS, where the system can't purge them; the render suite now stops early when the disk is nearly full or the renderer is missing.

@@ -348,11 +348,11 @@ def test_caption_spoken_live_builds_on_desktop_and_phone(viewport_gallery, tmp_p
 
 @pytest.mark.render
 def test_card_motion_desktop_and_phone_walk(
-    viewport_gallery, tmp_path, _shared_cache_root, monkeypatch,
+    viewport_gallery, tmp_path, _shared_tools_root, monkeypatch,
 ) -> None:
     from test_hf_registry_cards_render import _copy_gate_item
 
-    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("echo-smear", tmp_path, monkeypatch, _shared_tools_root)
     server, install = viewport_gallery
     subprocess.run(
         ["node", str(_CAPTURE.with_name("gallery_viewport.mjs")),
@@ -363,7 +363,7 @@ def test_card_motion_desktop_and_phone_walk(
 
 @pytest.mark.render
 def test_registry_cards_fit_desktop_and_phone_viewports(
-    viewport_gallery, tmp_path, _shared_cache_root, monkeypatch,
+    viewport_gallery, tmp_path, _shared_tools_root, monkeypatch,
 ) -> None:
     """Reuse installed pilots without fetching items or changing the gate cache."""
     from yap_studio.hf_registry import install as registry_install
@@ -372,7 +372,7 @@ def test_registry_cards_fit_desktop_and_phone_viewports(
     names = ("char-slam-explode", "conic-progress-ring")
     destinations = {name: registry_install.item_dir(name) for name in names}
     with monkeypatch.context() as shared:
-        shared.setenv("YAP_STUDIO_CACHE", str(_shared_cache_root))
+        shared.setenv("YAP_STUDIO_CACHE", str(_shared_tools_root))
         sources = {name: registry_install.installed(name) for name in names}
     missing = [name for name, source in sources.items() if source is None]
     if missing:

@@ -41,6 +41,30 @@ For speech-engine changes, install the `asr` extra, cache the model with
 Vision helper tests require macOS and Xcode command line tools. Tests that need
 unavailable dependencies may skip; include those skips when reporting results.
 
+The render suite stops before it starts when the disk holding the renderer has
+less than 10 GB free (`YAP_STUDIO_TEST_MIN_FREE_GB` changes the limit, `0` turns
+it off) or when the shared renderer is not installed. If the renderer disappears
+during a run, the summary at the end says so. A sudden burst of render failures
+that mention the renderer, GSAP or a missing module comes from that, not from the
+tests: run `uv run yap-studio renderer install` and run the suite again.
+
+After any change under `src/yap_studio/review/static/`, also run
+`uv run pytest -q -p no:cacheprovider tests/test_review_js.py`. It checks the
+rules every static page script must follow, such as no URL literals, and focused
+tests don't catch those. When a script needs a fact such as how a phone
+connected, send it from the saved record (for example its `via` field) instead
+of working it out from a URL.
+
+Code that depends on Mac hardware, such as VideoToolbox frame processing, must
+find out whether the hardware works by running one tiny real operation through
+the same code path. Never fall back to "supported" when the SDK can't say:
+GitHub's macOS runners are virtual machines without that hardware, so a guessed
+answer passes on every Apple silicon Mac and fails in CI. Tests for that code
+skip when the helper honestly reports that it is unsupported, not when
+`GITHUB_ACTIONS` is set. A `#if compiler(>=X)` branch for an older SDK doesn't
+compile with a newer local toolchain, so check it in a scratch copy with the
+condition forced (for example `compiler(>=99)`) before CI does.
+
 Add a file named `changes/<short-slug>.<kind>.md`. Use lowercase letters, digits
 and single hyphens for the slug. Choose feature, fix, performance, dependencies,
 docs or tests for the kind. Write one or more one-line `- ` bullets. See
@@ -92,6 +116,20 @@ pypi.org under the account's Publishing page. Set the project name to `yap-studi
 owner to `cathrynlavery`, repository to `yap-studio`, workflow file name to `pypi.yml`
 and environment to `pypi`. The workflow uses that GitHub environment and OIDC;
 no stored PyPI token is needed. See the [PyPI setup guide](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/).
+
+Code copied from another project, or written while reading it, stays credited in
+NOTICE until a measured check shows it is gone. Never accept "rewritten clean"
+without measuring it. Pair each function with its counterpart in the source at
+the cited commit, count the identical and near-identical lines (a difflib ratio
+of 0.8 or higher), and compare data lists such as folder or format lists on their
+own. Lines that only repeat our public error fields and codes, standard library
+calls or another program's error text are not copied code; list them in the
+check. A real clean room has two sides. Someone who has read the source writes a
+plain-language spec of the behaviour and interface, with no code and no
+literals. Someone who has not read it implements the spec in an export of the
+repository with the derived files and their history removed. A third person runs
+the count again on the result. Release audits repeat the count for every file
+whose history says it came from another project.
 
 Use a patch version for fixes and small changes, a minor version when a release
 adds features, and a major version when it breaks existing projects or styles.

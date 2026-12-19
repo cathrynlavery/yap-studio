@@ -81,7 +81,7 @@ jobs:
       - uses: actions/cache@v6
         with:
           path: |
-            ~/Library/Caches/yap-studio/renderer
+            ~/Library/Application Support/yap-studio/tools/renderer
             ~/Library/Caches/hyperframes
             ~/.cache/puppeteer
           key: render-${{ runner.os }}-${{ hashFiles('src/yap_studio/render/renderer-lock/package-lock.json') }}

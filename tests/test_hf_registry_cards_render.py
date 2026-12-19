@@ -108,10 +108,10 @@ def verify_twice(kind, slots, tmp_path, renderer):
     assert hashes[0] == hashes[1]
 
 
-def _copy_gate_item(name, tmp_path, monkeypatch, shared_cache_root):
+def _copy_gate_item(name, tmp_path, monkeypatch, shared_tools_root):
     # Gate items are read-only; all renderer and localization writes stay in the test cache.
     commit = catalog.load_catalog()["registry"]["commit"]
-    gate = (shared_cache_root / "registry" /
+    gate = (shared_tools_root / "registry" /
             f"hyperframes-{hyperframes.HYPERFRAMES_VERSION}-{commit[:12]}")
     with monkeypatch.context() as gate_cache:
         gate_cache.setattr(install, "items_root", lambda: gate)
@@ -128,9 +128,9 @@ def _copy_gate_item(name, tmp_path, monkeypatch, shared_cache_root):
     ("char-slam-explode", {"text": "Ship it now!"}),
     ("conic-progress-ring", {"percent": 72}),
 ])
-def test_installed_kind(name, slots, tmp_path, monkeypatch, _shared_cache_root,
+def test_installed_kind(name, slots, tmp_path, monkeypatch, _shared_tools_root,
                         offline_registry_renderer):
-    _copy_gate_item(name, tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item(name, tmp_path, monkeypatch, _shared_tools_root)
     verify_twice(f"hf:{name}", slots, tmp_path, offline_registry_renderer)
 
 
@@ -138,12 +138,12 @@ def test_installed_kind(name, slots, tmp_path, monkeypatch, _shared_cache_root,
     ("char-slam-explode", "--brand"), ("conic-progress-ring", "--fg"),
 ])
 def test_installed_card_contrast(
-    name, ink_token, tmp_path, monkeypatch, _shared_cache_root, offline_registry_renderer,
+    name, ink_token, tmp_path, monkeypatch, _shared_tools_root, offline_registry_renderer,
 ):
     from yap_studio.checks.caption_contrast import OPAQUE_ALPHA, word_contrast
     from yap_studio.checks.model import Thresholds
 
-    _copy_gate_item(name, tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item(name, tmp_path, monkeypatch, _shared_tools_root)
     entry = catalog.item(name)
     plan = cards.card_layer_plan(f"hf:{name}", entry["preview"], owner_style(f"hf:{name}"),
                                  frames=90)
@@ -245,9 +245,9 @@ def test_synthetic_item_holds_for_card_window(
 
 
 def test_installed_ring_holds_for_six_second_card(
-    tmp_path, monkeypatch, _shared_cache_root, offline_registry_renderer,
+    tmp_path, monkeypatch, _shared_tools_root, offline_registry_renderer,
 ):
-    _copy_gate_item("conic-progress-ring", tmp_path, monkeypatch, _shared_cache_root)
+    _copy_gate_item("conic-progress-ring", tmp_path, monkeypatch, _shared_tools_root)
     kind = "hf:conic-progress-ring"
     plan = cards.card_layer_plan(kind, {"percent": 72}, owner_style(kind), frames=180)
     out = tmp_path / "long-ring.mov"

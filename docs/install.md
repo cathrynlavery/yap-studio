@@ -235,8 +235,10 @@ Stop the home, style and review pages, then remove the tool:
 uv tool uninstall yap-studio
 ```
 
-On macOS, delete `~/Library/Caches/yap-studio/` to remove the renderer and other Yap Studio
-caches. Speech models use the Hugging Face cache at `~/.cache/huggingface/hub/`; remove only
+On macOS, the renderer and registry items live in
+`~/Library/Application Support/yap-studio/tools/`. Delete that folder to remove them.
+Other Yap Studio caches live in `~/Library/Caches/yap-studio/` and can also be deleted.
+Speech models use the Hugging Face cache at `~/.cache/huggingface/hub/`; remove only
 the model folders downloaded for Yap Studio if other tools share that cache.
 The default model folder is `models--mlx-community--parakeet-tdt-0.6b-v3/` on Apple silicon
 or `models--istupakov--parakeet-tdt-0.6b-v3-onnx/` on Intel.

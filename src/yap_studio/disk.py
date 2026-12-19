@@ -66,14 +66,14 @@ def _dir_bytes(path: Path) -> int:
 
 
 def _measure_caches() -> list[dict[str, Any]]:
-    """Measure children of the shared cache root without creating it."""
-    root = cache.cache_root()
-    if not root.is_dir():
-        return []
-    try:
-        entries = sorted(os.scandir(root), key=lambda item: item.name)
-    except OSError:
-        return []
+    """Measure children of the cache and tools roots without creating them."""
+    entries = []
+    for root in dict.fromkeys((cache.cache_root(), cache.tools_root())):
+        try:
+            with os.scandir(root) as children:
+                entries.extend(sorted(children, key=lambda item: item.name))
+        except OSError:
+            continue
     result: list[dict[str, Any]] = []
     for entry in entries:
         entry_path = Path(entry.path)
