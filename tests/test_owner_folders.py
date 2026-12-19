@@ -10,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -437,6 +438,93 @@ def test_test_fixtures_can_override_owner_folders(custom_owner_folders: Path) ->
     assert cache.cache_root() == custom_owner_folders / "custom-cache"
 
 
+@pytest.fixture
+def retention_suite(pytester: pytest.Pytester) -> pytest.Pytester:
+    tests = Path(__file__).parent
+    pytester.makeconftest((tests / "conftest.py").read_text(encoding="utf-8"))
+    pytester.makepyfile(synth=(tests / "synth.py").read_text(encoding="utf-8"))
+    project = tomllib.loads((tests.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    options = project["tool"]["pytest"]["ini_options"]
+    pytester.makeini(f"""
+        [pytest]
+        tmp_path_retention_policy = {options["tmp_path_retention_policy"]}
+        tmp_path_retention_count = {options["tmp_path_retention_count"]}
+    """)
+    pytester.makepyfile(test_retention="""
+        from pathlib import Path
+
+        # Run the failure first so mktemp cannot reuse a deleted owner's name.
+        def test_fail(tmp_path, _owner_folders):
+            Path("failing").write_text(f"{tmp_path}\\n{_owner_folders}")
+            assert False
+
+        def test_pass(tmp_path, _owner_folders):
+            helpers = _owner_folders / "cache" / "helpers"
+            assert helpers.is_symlink()
+            (helpers / "sentinel").touch()
+            Path("passing").write_text(f"{tmp_path}\\n{_owner_folders}\\n{helpers.resolve()}")
+    """)
+    return pytester
+
+
+def test_temp_retention_across_runs(
+    retention_suite: pytest.Pytester, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    suite = retention_suite
+    monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(suite.path))
+    # runpytest_subprocess always supplies --basetemp, disabling numbered run cleanup.
+    cmd = (sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_retention.py")
+    for _ in range(2):
+        suite.run(*cmd).assert_outcomes(passed=1, failed=1)
+        tmp, owner, helpers = map(Path, (suite.path / "passing").read_text().splitlines())
+        assert not tmp.exists()
+        assert not owner.exists()
+        assert (helpers / "sentinel").is_file()
+        tmp, owner = map(Path, (suite.path / "failing").read_text().splitlines())
+        assert tmp.is_dir() and owner.is_dir()
+        failed_run = tmp.parent
+        assert list(suite.path.glob("pytest-of-*/pytest-[0-9]*")) == [failed_run]
+
+    suite.run(*cmd, "-k", "test_pass").assert_outcomes(passed=1, deselected=1)
+    passing_run = Path((suite.path / "passing").read_text().splitlines()[0]).parent
+    assert passing_run != failed_run
+    assert not passing_run.exists()
+    assert list(suite.path.glob("pytest-of-*/pytest-[0-9]*")) in ([], [failed_run])
+
+
+def test_owner_retention_on_setup_failure(retention_suite: pytest.Pytester) -> None:
+    suite = retention_suite
+    suite.makepyfile(test_setup="""
+        import pytest
+
+        @pytest.fixture
+        def broken(_owner_folders):
+            (_owner_folders / "setup").touch()
+            pytest.fail("setup failed")
+
+        def test_setup(broken):
+            pass
+    """)
+    base = suite.path / "run"
+    result = suite.runpytest_subprocess(
+        "-q", "-p", "no:cacheprovider", f"--basetemp={base}", "test_setup.py",
+    )
+    result.assert_outcomes(errors=1)
+    assert any(base.glob("owner[0-9]*/setup"))
+
+
+@pytest.mark.parametrize("policy", ["all", "none"])
+def test_owner_retention_override(retention_suite: pytest.Pytester, policy: str) -> None:
+    suite = retention_suite
+    result = suite.runpytest_subprocess(
+        "-q", "-p", "no:cacheprovider", "-o", f"tmp_path_retention_policy={policy}",
+    )
+    result.assert_outcomes(passed=1, failed=1)
+    for name in ("passing", "failing"):
+        owner = Path((suite.path / name).read_text().splitlines()[1])
+        assert owner.exists() is (policy == "all")
+
+
 def test_home_leak_fails_with_test_and_path(pytester: pytest.Pytester) -> None:
     tests = Path(__file__).parent
     pytester.makeconftest((tests / "conftest.py").read_text(encoding="utf-8"))
@@ -550,8 +638,10 @@ def _check_detached_processes(nodeid, roots, data):
     ''')
     result = pytester.runpytest_subprocess(
         "-q", "-p", "no:cacheprovider", f"--basetemp={pytester.path / 'run'}",
+        "-o", "tmp_path_retention_policy=failed",
     )
     result.assert_outcomes(passed=1, errors=1)
+    assert any((pytester.path / "run").glob("owner[0-9]*"))
     assert result.ret == pytest.ExitCode.TESTS_FAILED
     output = result.stdout.str()
     assert ("test_owner_leak.py::test_writes_owner wrote to the owner's real "
