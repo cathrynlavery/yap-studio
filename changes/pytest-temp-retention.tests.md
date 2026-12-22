@@ -1,1 +1,1 @@
-- Delete passing tests' temporary folders and keep only the latest failed run so local tests no longer leave tens of GiB behind.
+Pytest deletes passing tests' temp folders and keeps only failing tests' folders in failed runs.

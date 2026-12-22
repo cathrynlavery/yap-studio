@@ -448,7 +448,6 @@ def retention_suite(pytester: pytest.Pytester) -> pytest.Pytester:
     pytester.makeini(f"""
         [pytest]
         tmp_path_retention_policy = {options["tmp_path_retention_policy"]}
-        tmp_path_retention_count = {options["tmp_path_retention_count"]}
     """)
     pytester.makepyfile(test_retention="""
         from pathlib import Path
@@ -458,7 +457,8 @@ def retention_suite(pytester: pytest.Pytester) -> pytest.Pytester:
             Path("failing").write_text(f"{tmp_path}\\n{_owner_folders}")
             assert False
 
-        def test_pass(tmp_path, _owner_folders):
+        def test_pass(tmp_path, tmpdir, _owner_folders):
+            assert Path(tmpdir) == tmp_path
             helpers = _owner_folders / "cache" / "helpers"
             assert helpers.is_symlink()
             (helpers / "sentinel").touch()
@@ -472,9 +472,16 @@ def test_temp_retention_across_runs(
 ) -> None:
     suite = retention_suite
     monkeypatch.setenv("PYTEST_DEBUG_TEMPROOT", str(suite.path))
+
+    def kept_runs() -> list[Path]:
+        runs = list(suite.path.glob("pytest-of-*/pytest-[0-9]*"))
+        for run in runs:
+            assert not any(run.glob("test_pass*"))
+        return runs
+
     # runpytest_subprocess always supplies --basetemp, disabling numbered run cleanup.
     cmd = (sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_retention.py")
-    for _ in range(2):
+    for run_index in range(1, 5):
         suite.run(*cmd).assert_outcomes(passed=1, failed=1)
         tmp, owner, helpers = map(Path, (suite.path / "passing").read_text().splitlines())
         assert not tmp.exists()
@@ -483,13 +490,15 @@ def test_temp_retention_across_runs(
         tmp, owner = map(Path, (suite.path / "failing").read_text().splitlines())
         assert tmp.is_dir() and owner.is_dir()
         failed_run = tmp.parent
-        assert list(suite.path.glob("pytest-of-*/pytest-[0-9]*")) == [failed_run]
+        runs = kept_runs()
+        assert failed_run in runs
+        assert len(runs) == min(run_index, 3)
 
     suite.run(*cmd, "-k", "test_pass").assert_outcomes(passed=1, deselected=1)
     passing_run = Path((suite.path / "passing").read_text().splitlines()[0]).parent
     assert passing_run != failed_run
     assert not passing_run.exists()
-    assert list(suite.path.glob("pytest-of-*/pytest-[0-9]*")) in ([], [failed_run])
+    assert len(kept_runs()) <= 3
 
 
 def test_owner_retention_on_setup_failure(retention_suite: pytest.Pytester) -> None:
@@ -521,7 +530,8 @@ def test_owner_retention_override(retention_suite: pytest.Pytester, policy: str)
     )
     result.assert_outcomes(passed=1, failed=1)
     for name in ("passing", "failing"):
-        owner = Path((suite.path / name).read_text().splitlines()[1])
+        tmp, owner = map(Path, (suite.path / name).read_text().splitlines()[:2])
+        assert tmp.exists() is (policy == "all")
         assert owner.exists() is (policy == "all")
 
 
@@ -632,7 +642,8 @@ def _check_detached_processes(nodeid, roots, data):
                 leak()
 
         {f"@pytest.mark.{marker}" if marker else ""}
-        def test_writes_owner():
+        def test_writes_owner(tmp_path):
+            (tmp_path / "evidence").touch()
             if {when!r} in ("body", "both"):
                 leak()
     ''')
@@ -642,6 +653,7 @@ def _check_detached_processes(nodeid, roots, data):
     )
     result.assert_outcomes(passed=1, errors=1)
     assert any((pytester.path / "run").glob("owner[0-9]*"))
+    assert any((pytester.path / "run").glob("test_writes_owner[0-9]*/evidence"))
     assert result.ret == pytest.ExitCode.TESTS_FAILED
     output = result.stdout.str()
     assert ("test_owner_leak.py::test_writes_owner wrote to the owner's real "
