@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -112,6 +112,9 @@ _FolderSnapshot = dict[Path, dict[str, tuple[int, int, int]] | None]
 _OWNER_ROOTS = pytest.StashKey[tuple[Path, ...]]()
 _OWNER_SNAPSHOT = pytest.StashKey[_FolderSnapshot]()
 _OWNER_LAST_SNAPSHOT = pytest.StashKey[_FolderSnapshot]()
+_OWNER_FOLDER = pytest.StashKey[Path]()
+_TMP_PATH = pytest.StashKey[Path]()
+_TEST_FAILED = pytest.StashKey[bool]()
 _OWNER_AUDIT_INSTALLED = False
 _OWNER_AUDIT_ROOTS: tuple[str, ...] = ()
 _OWNER_CURRENT_NODEID: str | None = None
@@ -340,6 +343,38 @@ def pytest_terminal_summary(terminalreporter) -> None:
         terminalreporter.write_sep("=", "owner's real Yap Studio folders changed during this run")
         for line in _owner_folder_summary(_OWNER_FOLDER_CHANGES):
             terminalreporter.write_line(line)
+
+
+@pytest.fixture
+def tmp_path(
+    request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[Path]:
+    """Keep pytest's folder available until the leftover checks finish."""
+    name = re.sub(r"[\W]", "_", request.node.name)[:30]
+    folder = tmp_path_factory.mktemp(name, numbered=True)
+    request.node.stash[_TMP_PATH] = folder
+    yield folder
+
+
+def _cleanup_test_folders(item: pytest.Item) -> None:
+    policy = item.config.getini("tmp_path_retention_policy")
+    if policy == "none" or (policy == "failed" and _TEST_FAILED not in item.stash):
+        for key in (_TMP_PATH, _OWNER_FOLDER):
+            if key in item.stash:
+                shutil.rmtree(item.stash[key], ignore_errors=True)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(
+    item: pytest.Item,
+) -> Generator[None, pytest.TestReport, pytest.TestReport]:
+    """Wait for the teardown report so leftover and owner-write failures count too."""
+    report = yield
+    if report.failed:
+        item.stash[_TEST_FAILED] = True
+    if report.when == "teardown":
+        _cleanup_test_folders(item)
+    return report
 
 
 @pytest.hookimpl(wrapper=True)
@@ -759,6 +794,7 @@ def _owner_folders(
     from yap_studio.render import hyperframes
 
     owner = tmp_path_factory.mktemp("owner")
+    request.node.stash[_OWNER_FOLDER] = owner
     shared = _prepare_owner_cache(
         owner, _shared_helpers, _shared_renderer_install, _shared_cache_root,
     )

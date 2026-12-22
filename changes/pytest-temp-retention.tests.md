@@ -1,0 +1,1 @@
+- Delete passing tests' temporary folders so local test runs no longer leave tens of GiB behind; failed runs keep only their failing tests' folders.

@@ -50,6 +50,8 @@ exclude = ["/site"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "--dist=loadscope"
+# Delete passing tests' temp folders; failed runs keep only failing tests' folders.
+tmp_path_retention_policy = "failed"
 markers = [
   "asr: needs a speech engine and YAP_STUDIO_ASR_TESTS=1",
   "e2e: end-to-end through the console entry point",
