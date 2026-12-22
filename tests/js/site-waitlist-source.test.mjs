@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { runInNewContext } from "node:vm";
-import worker, { channelFromReferrer, channelFromUtm, sourceTagFor } from "../src/worker.js";
+import worker, { channelFromReferrer, channelFromUtm, sourceTagFor } from "../../site/src/worker.js";
 
 test("normalizes UTM sources", () => {
   assert.equal(channelFromUtm(" --IG!! "), "instagram");
@@ -103,7 +103,7 @@ test("a source tagging failure still returns signup success", async (t) => {
 });
 
 test("the form sends the source captured when the landing page loaded", async () => {
-  const script = readFileSync(new URL("../public/shared/captions.js", import.meta.url), "utf8");
+  const script = readFileSync(new URL("../../site/public/shared/captions.js", import.meta.url), "utf8");
   const storage = new Map();
   const sessionStorage = { getItem: (key) => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) };
   const key = "yap-signup-source";
