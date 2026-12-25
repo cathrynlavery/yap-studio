@@ -144,6 +144,29 @@ window.Yap = (() => {
       <span class="chip-name">${esc(p.name)}</span>
     </button>`;
 
+  const signupSource = (() => {
+    const key = "yap-signup-source";
+    const utm = new URLSearchParams(window.location.search).get("utm_source");
+    let source;
+    if (utm?.trim()) {
+      source = { utm };
+    } else {
+      try {
+        const ref = document.referrer ? new URL(document.referrer).hostname : "";
+        if (ref && ref !== "yapstudio.app" && ref !== "www.yapstudio.app") source = { ref };
+      } catch {}
+    }
+    if (!source) {
+      try {
+        const stored = JSON.parse(window.sessionStorage.getItem(key));
+        if (stored && typeof stored === "object" && !Array.isArray(stored)) return stored;
+      } catch {}
+      source = {};
+    }
+    try { window.sessionStorage.setItem(key, JSON.stringify(source)); } catch {}
+    return source;
+  })();
+
   // Waitlist forms post to Kit's public form endpoint when the page sets window.YAP_KIT_FORM_ID.
   function waitlist(root = document) {
     for (const form of root.querySelectorAll("[data-waitlist]")) {
@@ -162,7 +185,7 @@ window.Yap = (() => {
           let res;
           if (url) {
             // The site's own endpoint adds the email to Kit with the waitlist tag.
-            res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, company: trap ? trap.value : "" }) });
+            res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, company: trap ? trap.value : "", source: signupSource }) });
           } else {
             const body = new FormData();
             body.append("email_address", email);

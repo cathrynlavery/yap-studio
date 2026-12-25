@@ -7,6 +7,11 @@ ID `24466506`), `/api/why` and `/api/e` (events).
 Recovered 2026-11-06 from the deployed Worker and the live site; before that the site had no repo.
 `src/worker.js` is the deployed bundle (esbuild output with its source map), not hand-written source.
 
+Updates signups also get `lm_source_yap_<channel>` in Kit (utm_source first, then the referring site,
+else `direct`), using the same channel names as littlemight.com. Unknown sources are tagged `other`.
+Run `node --test ../tests/js/site-waitlist-source.test.mjs`.
+`src/worker.js` has been edited by hand since recovery, so `src/worker.js.map` no longer matches it.
+
 Run commands from this directory (`cd site` from the repository root).
 
 Test locally:
