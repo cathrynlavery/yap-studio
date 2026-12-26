@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import time
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -21,6 +22,12 @@ def nested(pytester: pytest.Pytester):
     tests = Path(__file__).parent
     pytester.makeconftest((tests / "conftest.py").read_text())
     pytester.makepyfile(synth=(tests / "synth.py").read_text())
+    project = tomllib.loads((tests.parent / "pyproject.toml").read_text(encoding="utf-8"))
+    options = project["tool"]["pytest"]["ini_options"]
+    pytester.makeini(f"""
+        [pytest]
+        tmp_path_retention_policy = {options["tmp_path_retention_policy"]}
+    """)
     yield pytester
     # Keep the regression safe even when the guard itself is broken.
     for facts in pytester.path.glob("*.facts.json"):
