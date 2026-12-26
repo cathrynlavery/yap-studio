@@ -19,6 +19,13 @@ def cache_root() -> Path:
     return base / "yap-studio"
 
 
+def tools_root() -> Path:
+    """Return the root for installed tools without creating it."""
+    if os.environ.get("YAP_STUDIO_CACHE") or sys.platform != "darwin":
+        return cache_root()
+    return Path.home() / "Library" / "Application Support" / "yap-studio" / "tools"
+
+
 def cache_dir(*parts: str) -> Path:
     """Create and return a folder under the user cache root."""
     if any(Path(part).is_absolute() or ".." in Path(part).parts for part in parts):

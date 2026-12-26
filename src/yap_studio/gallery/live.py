@@ -317,7 +317,7 @@ def runtime_file(install: RendererInstall) -> Path:
             error_type="dependency_error",
             code="renderer_runtime_missing",
             suggested_action=(
-                f"Delete the renderer cache folder {install.prefix} and run the command again "
+                f"Delete the renderer tools folder {install.prefix} and run the command again "
                 "so the pinned renderer reinstalls."
             ),
         )

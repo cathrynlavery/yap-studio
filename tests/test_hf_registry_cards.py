@@ -300,11 +300,11 @@ def test_colour_coverage_allows_fonts_and_other_fallbacks(registry_card, card_st
 
 
 @pytest.mark.parametrize("name", ["char-slam-explode", "conic-progress-ring"])
-def test_installed_pilot_colour_tokens(name, _shared_cache_root, monkeypatch):
+def test_installed_pilot_colour_tokens(name, _shared_tools_root, monkeypatch):
     from yap_studio.hf_registry import install
 
     with monkeypatch.context() as gate:
-        gate.setenv("YAP_STUDIO_CACHE", str(_shared_cache_root))
+        gate.setenv("YAP_STUDIO_CACHE", str(_shared_tools_root))
         source = install.installed(name)
     if source is None:
         pytest.skip(f"{name} is not installed in the gate cache; run yap-studio registry install")
