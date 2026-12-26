@@ -1,11 +1,11 @@
 {
   "schema": "yap-studio/hf-registry-catalog@1",
-  "hyperframes_version": "0.10.46",
+  "hyperframes_version": "0.10.75",
   "registry": {
     "repository": "github.com/heygen-com/hyperframes",
-    "tag": "v0.10.46",
-    "commit": "3eaf9df9fe76660a16ca1715b683817d8ee8c83e",
-    "url": "https://raw.githubusercontent.com/heygen-com/hyperframes/3eaf9df9fe76660a16ca1715b683817d8ee8c83e/registry",
+    "tag": "v0.10.75",
+    "commit": "66d3055dbf854e28baa6567b6c9781dfc1a25957",
+    "url": "https://raw.githubusercontent.com/heygen-com/hyperframes/66d3055dbf854e28baa6567b6c9781dfc1a25957/registry",
     "license": "Apache-2.0",
     "license_file": "LICENSES/Apache-2.0.txt",
     "copyright": "Copyright 2026 HeyGen, Inc."
