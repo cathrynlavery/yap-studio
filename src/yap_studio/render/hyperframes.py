@@ -21,7 +21,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 from yap_studio import paths, tools
-from yap_studio.cache import cache_root
+from yap_studio.cache import tools_root
 from yap_studio.errors import (
     DependencyError,
     ProcessingError,
@@ -100,18 +100,18 @@ class LayerResult:
 
 
 def install_prefix() -> Path:
-    """Return the versioned cache prefix, refusing paths that enable self-update."""
-    prefix = cache_root() / "renderer" / f"hyperframes-{HYPERFRAMES_VERSION}"
+    """Return the versioned tools prefix, refusing paths that enable self-update."""
+    prefix = tools_root() / "renderer" / f"hyperframes-{HYPERFRAMES_VERSION}"
     executable = prefix / "node_modules" / "hyperframes" / "bin" / "hyperframes.mjs"
     if any(
         fragment in executable.resolve().as_posix()
         for fragment in ("/npm/node_modules/hyperframes/", "/lib/node_modules/hyperframes/")
     ):
         raise DependencyError(
-            "Renderer cache path would enable self-update.",
+            "Renderer tools path would enable self-update.",
             error_type="dependency_error",
             code="renderer_cache_path",
-            suggested_action="Set YAP_STUDIO_CACHE to a dedicated cache folder and try again.",
+            suggested_action="Set YAP_STUDIO_CACHE to a dedicated folder and try again.",
         )
     return prefix
 
@@ -174,11 +174,11 @@ def gsap_file(install: RendererInstall) -> Path:
     except OSError:
         pass
     raise DependencyError(
-        f"Pinned GSAP {GSAP_VERSION} is missing or altered in renderer cache {install.prefix}.",
+        f"Pinned GSAP {GSAP_VERSION} is missing or altered in renderer folder {install.prefix}.",
         error_type="dependency_error",
         code="renderer_gsap_missing",
         suggested_action=(
-            f"Delete the renderer cache folder {install.prefix} and run the command again "
+            f"Delete the renderer tools folder {install.prefix} and run the command again "
             "so the pinned renderer reinstalls."
         ),
     )
@@ -188,7 +188,7 @@ def gsap_file(install: RendererInstall) -> Path:
 def _install_lock(timeout_s: float, *, directory: Path | None = None) -> Iterator[None]:
     """Serialize the full installation across processes and threads."""
     directory = paths.validate_output_dir(directory if directory is not None
-                                          else cache_root() / "renderer")
+                                          else tools_root() / "renderer")
     descriptor = os.open(directory / ".install.lock", os.O_RDWR | os.O_CREAT, 0o600)
     locked = False
     try:

@@ -1,4 +1,4 @@
-"""Install and verify registry items inside the versioned engine cache."""
+"""Install and verify registry items inside the versioned tools folder."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from yap_studio import paths, tools
-from yap_studio.cache import cache_root
+from yap_studio.cache import tools_root
 from yap_studio.errors import DependencyError, ProcessingError
 from yap_studio.hf_registry import catalog
 from yap_studio.render import hyperframes
@@ -21,20 +21,20 @@ SCHEMA = "yap-studio/hf-registry-install@1"
 
 
 def items_root() -> Path:
-    """Return the cache folder for this renderer and registry commit."""
+    """Return the tools folder for this renderer and registry commit."""
     commit = catalog.load_catalog()["registry"]["commit"]
-    return cache_root() / "registry" / f"hyperframes-{HYPERFRAMES_VERSION}-{commit[:12]}"
+    return tools_root() / "registry" / f"hyperframes-{HYPERFRAMES_VERSION}-{commit[:12]}"
 
 
 def item_dir(name: str) -> Path:
-    """Return a catalog item's cache folder."""
+    """Return a catalog item's tools folder."""
     catalog.item(name)
     return items_root() / name
 
 
 def registry_home() -> Path:
     """Keep CLI manifest caches out of the user's home."""
-    return cache_root() / "registry" / "home"
+    return tools_root() / "registry" / "home"
 
 
 def _metadata(name: str) -> dict:

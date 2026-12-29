@@ -388,6 +388,29 @@ def test_caches_only_and_validation_errors(
         disk([str(empty_dir)])
 
 
+@pytest.mark.parametrize("cache_exists", [False, True])
+def test_reports_separate_tools_without_creating_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cache_exists: bool,
+) -> None:
+    root = tmp_path / "cache"
+    tools = tmp_path / "tools"
+    monkeypatch.setenv("YAP_STUDIO_CACHE", str(root))
+    monkeypatch.setattr(cache, "tools_root", lambda: tools)
+    assert disk()["caches"] == []
+    assert not root.exists() and not tools.exists()
+    expected = []
+    if cache_exists:
+        root.mkdir()
+        (root / "asset").write_bytes(b"abc")
+        expected.append({"name": "asset", "path": str(root / "asset"), "bytes": 3})
+    for name in ("registry", "renderer"):
+        (tools / name).mkdir(parents=True)
+        (tools / name / "installed").write_bytes(b"12345")
+        expected.append({"name": name, "path": str(tools / name), "bytes": 5})
+    assert disk()["caches"] == expected
+    assert root.exists() == cache_exists
+
+
 def test_cli_disk_json_text_and_validation(
     reel: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
