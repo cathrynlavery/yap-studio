@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hmac
 import json
+import math
 import re
 import secrets
 import threading
@@ -71,12 +72,19 @@ def _load_link(path: Path) -> dict | None:
 class OutlineServer:
     """Serve an existing outline, keeping the token and preferred port across restarts."""
 
+    _socket_timeout: float = 30.0
+
     def __init__(self, project_dir: Path, *, host: str = "127.0.0.1", port: int = 0,
-                 token: str | None = None, allowed_hosts: Sequence[str] = ()) -> None:
+                 token: str | None = None, allowed_hosts: Sequence[str] = (),
+                 socket_timeout: float = 30.0) -> None:
         if type(port) is not int or not 0 <= port <= 65535:
             raise ValidationError("port", "must be an integer from 0 to 65535")
         if token is not None and (not isinstance(token, str) or not token):
             raise ValidationError("token", "must be a nonempty string")
+        if (type(socket_timeout) not in (int, float)
+                or not math.isfinite(socket_timeout) or socket_timeout <= 0):
+            raise ValueError("socket_timeout must be a positive number")
+        self._socket_timeout = float(socket_timeout)
         self.project_dir = Path(project_dir)
         self._allowed_hosts = tuple(parse_allowed_host(value) for value in allowed_hosts)
         self._requests = threading.RLock()
@@ -142,6 +150,8 @@ class OutlineServer:
         review = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = getattr(review, "_socket_timeout", 30.0)
+
             def log_message(self, _format: str, *args: object) -> None:
                 pass
 
@@ -234,46 +244,60 @@ class OutlineServer:
                         notes = list_notes(root)
                         current = [note for note in notes
                                    if outline and note["outline"] == outline["id"]]
-                        self._json(200, {"project": review.project, "outline": outline,
-                                         "status": outline_status(root), "notes": current,
-                                         "older_notes": len(notes) - len(current)})
+                        payload = {"project": review.project, "outline": outline,
+                                   "status": outline_status(root), "notes": current,
+                                   "older_notes": len(notes) - len(current)}
+                    self._json(200, payload)
                 elif path.startswith("/api/"):
                     needs_body = self.command == "PATCH" or path in {
                         "/api/outline/notes", "/api/outline/wait",
                     }
                     body = self._body(required=needs_body)
-                    review._require_fresh()
-                    if path == "/api/outline/notes":
-                        if set(body) != {"beat", "kind", "text"}:
-                            raise ValidationError("note", "requires beat, kind, and text")
-                        self._json(201, add_note(root, **body))
-                    elif note_match:
-                        note_id = note_match[1]
-                        note = next((note for note in list_notes(root)
-                                     if note["id"] == note_id), None)
-                        if note is None:
-                            raise _RequestError(404, "not_found", "Unknown outline note.")
-                        if note["batch"] is not None:
-                            raise _RequestError(409, "note_sent", "Sent notes cannot be changed.")
-                        if note["outline"] != outline_status(root)["outline"]:
-                            raise _RequestError(409, "older_outline",
-                                                "The note belongs to an older outline.")
-                        if self.command == "PATCH":
-                            if not body or set(body) - {"kind", "text"}:
-                                raise ValidationError("note", "only kind and text can be updated")
-                            self._json(200, update_note(root, note_id, **body))
+                    with review._requests:
+                        review._require_fresh()
+                        if path == "/api/outline/notes":
+                            if set(body) != {"beat", "kind", "text"}:
+                                raise ValidationError("note", "requires beat, kind, and text")
+                            status, response = 201, add_note(root, **body)
+                        elif note_match:
+                            note_id = note_match[1]
+                            note = next((note for note in list_notes(root)
+                                         if note["id"] == note_id), None)
+                            if note is None:
+                                raise _RequestError(404, "not_found", "Unknown outline note.")
+                            if note["batch"] is not None:
+                                raise _RequestError(
+                                    409, "note_sent", "Sent notes cannot be changed.",
+                                )
+                            if note["outline"] != outline_status(root)["outline"]:
+                                raise _RequestError(
+                                    409, "older_outline",
+                                    "The note belongs to an older outline.",
+                                )
+                            if self.command == "PATCH":
+                                if not body or set(body) - {"kind", "text"}:
+                                    raise ValidationError(
+                                        "note", "only kind and text can be updated",
+                                    )
+                                status, response = 200, update_note(root, note_id, **body)
+                            else:
+                                delete_note(root, note_id)
+                                status, response = 204, None
+                        elif path == "/api/outline/send":
+                            batch = send_notes(root)
+                            status, response = 200, {
+                                "batch": batch["id"], "notes": len(batch["items"]),
+                            }
+                        elif path == "/api/outline/approve":
+                            status, response = 200, approve_outline(root)
                         else:
-                            delete_note(root, note_id)
-                            self._bytes(204, b"")
-                    elif path == "/api/outline/send":
-                        batch = send_notes(root)
-                        self._json(200, {"batch": batch["id"], "notes": len(batch["items"])})
-                    elif path == "/api/outline/approve":
-                        self._json(200, approve_outline(root))
+                            if set(body) != {"minutes"}:
+                                raise ValidationError("wait", "requires minutes")
+                            status, response = 200, set_wait(root, body["minutes"])
+                    if status == 204:
+                        self._bytes(204, b"")
                     else:
-                        if set(body) != {"minutes"}:
-                            raise ValidationError("wait", "requires minutes")
-                        self._json(200, set_wait(root, body["minutes"]))
+                        self._json(status, response)
                 else:
                     name = "outline.html" if path == "/" else path.removeprefix("/static/")
                     if path != "/" and _STATIC_NAME.fullmatch(name) is None:
@@ -288,33 +312,34 @@ class OutlineServer:
 
             def _dispatch(self) -> None:
                 try:
-                    with review._requests:
-                        try:
-                            self._route()
-                        except _RequestError as exc:
-                            self._json(exc.status, {"error": exc.to_dict()})
-                        except FeedbackError as exc:
-                            message = exc.message
-                            if exc.code == "outline_changed":
-                                exc = _RequestError(409, "outline_changed", _STALE)
-                                code = 409
-                            elif "locked" in message or message.startswith((
-                                "No unsent notes", "The note belongs to an older outline",
-                            )):
-                                code = 409
-                            elif message.startswith("Unknown outline note"):
-                                code = 404
-                            else:
-                                code = 400
-                            self._json(code, {"error": exc.to_dict()})
-                        except YapError as exc:
-                            code = 409 if exc.error_type == "project_conflict" else 400
-                            self._json(code, {"error": exc.to_dict()})
-                        except Exception:
-                            error = _RequestError(500, "internal_error", "internal server error")
-                            self._json(500, {"error": error.to_dict()})
+                    try:
+                        self._route()
+                    except _RequestError as exc:
+                        self._json(exc.status, {"error": exc.to_dict()})
+                    except FeedbackError as exc:
+                        message = exc.message
+                        if exc.code == "outline_changed":
+                            exc = _RequestError(409, "outline_changed", _STALE)
+                            code = 409
+                        elif "locked" in message or message.startswith((
+                            "No unsent notes", "The note belongs to an older outline",
+                        )):
+                            code = 409
+                        elif message.startswith("Unknown outline note"):
+                            code = 404
+                        else:
+                            code = 400
+                        self._json(code, {"error": exc.to_dict()})
+                    except YapError as exc:
+                        code = 409 if exc.error_type == "project_conflict" else 400
+                        self._json(code, {"error": exc.to_dict()})
+                    except (ConnectionError, TimeoutError):
+                        self.close_connection = True
+                    except Exception:
+                        error = _RequestError(500, "internal_error", "internal server error")
+                        self._json(500, {"error": error.to_dict()})
                 except OSError:
-                    pass
+                    self.close_connection = True
 
             def do_GET(self) -> None:
                 self._dispatch()

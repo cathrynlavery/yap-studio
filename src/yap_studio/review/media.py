@@ -76,32 +76,33 @@ class KnownMedia:
     def changed(self, path: Path, sha256: str, recorded: tuple[int, int, int, int, int],
                 stream: BinaryIO | None = None) -> bool:
         """Return whether path or an open stream differs from the launch content."""
+        key = (path, sha256)
         with self._lock:
-            known = self._known.setdefault((path, sha256), {recorded})
-            for source in (None, stream) if stream is not None else (None,):
-                try:
-                    if source is None:
-                        with path.open("rb") as opened:
-                            if self._changed_stream(opened, sha256, recorded, known):
-                                return True
-                    elif self._changed_stream(source, sha256, recorded, known):
-                        return True
-                except OSError:
+            self._known.setdefault(key, set()).add(recorded)
+        for source in (None, stream) if stream is not None else (None,):
+            try:
+                if source is None:
+                    with path.open("rb") as opened:
+                        if self._changed_stream(key, opened, sha256, recorded):
+                            return True
+                elif self._changed_stream(key, source, sha256, recorded):
                     return True
-            return False
+            except OSError:
+                return True
+        return False
 
-    @staticmethod
-    def _changed_stream(stream: BinaryIO, sha256: str,
-                        recorded: tuple[int, int, int, int, int],
-                        known: set[tuple[int, int, int, int, int]]) -> bool:
+    def _changed_stream(self, key: tuple[Path, str], stream: BinaryIO, sha256: str,
+                        recorded: tuple[int, int, int, int, int]) -> bool:
         identity = stat_identity(os.fstat(stream.fileno()))
         if identity[2] != recorded[2]:
             return True
-        if identity in known:
-            return False
+        with self._lock:
+            if identity in self._known[key]:
+                return False
         if _hash_stream(stream) != sha256 or stat_identity(os.fstat(stream.fileno())) != identity:
             return True
-        known.add(identity)
+        with self._lock:
+            self._known[key].add(identity)
         return False
 
 

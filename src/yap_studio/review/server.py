@@ -350,6 +350,7 @@ def parse_allowed_host(value: str) -> tuple[str, int | None]:
 
 class _QuietThreadingHTTPServer(LocalHTTPServer):
     daemon_threads = True
+    request_queue_size = 128
 
     def server_bind(self) -> None:
         socketserver.TCPServer.server_bind(self)
@@ -422,8 +423,20 @@ class ReviewVideo:
         return self._known_media.changed(self.media.path, self.sha256, self.media_identity, stream)
 
 
+@dataclass
+class _ThumbnailFlight:
+    """Coordinate concurrent thumbnail renders for one video without holding locks across I/O."""
+
+    event: threading.Event = field(default_factory=threading.Event)
+    payload: bytes | None = None
+    error_response: tuple[int, str, str] | None = None
+    exc: BaseException | None = None
+
+
 class ReviewServer:
     """Serve isolated video reviews on one loopback or private-network HTTP port."""
+
+    _socket_timeout: float = 30.0
 
     def __init__(
         self,
@@ -445,12 +458,17 @@ class ReviewServer:
         tabs: Path | None = None,
         tab: str | None = None,
         no_covers: bool = False,
+        socket_timeout: float = 30.0,
     ) -> None:
         from yap_studio.review.phone import is_lan_address
 
         # A private network address serves a phone on the same Wi-Fi; the token still guards it.
         if host != "127.0.0.1" and not is_lan_address(host):
             raise ValueError("review server must bind to 127.0.0.1 or a private network address")
+        if (type(socket_timeout) not in (int, float)
+                or not math.isfinite(socket_timeout) or socket_timeout <= 0):
+            raise ValueError("socket_timeout must be a positive number")
+        self._socket_timeout = float(socket_timeout)
         self.host = host
         self._allowed_hosts = tuple(parse_allowed_host(entry) for entry in allowed_hosts)
         self.store = store
@@ -484,6 +502,7 @@ class ReviewServer:
         ) else None
         self._thumbnails: dict[str, bytes] = {}
         self._thumbnail_lock = threading.Lock()
+        self._thumbnail_inflight: dict[str, _ThumbnailFlight] = {}
         self._parts_lock = threading.Lock()
         self._parts_warned: set[Path] = set()
         recovered = set()
@@ -625,6 +644,7 @@ class ReviewServer:
         review = self
 
         class Handler(BaseHTTPRequestHandler):
+            timeout = getattr(review, "_socket_timeout", 30.0)
             _video: ReviewVideo | ReviewServer = review
             _selected: ReviewVideo | ReviewVersion | ReviewServer = review
             _version_number: int | None = None
@@ -958,14 +978,17 @@ class ReviewServer:
                 cover = self._selected.media.path
                 if not is_cover(cover):
                     return None
-                with review._parts_lock:
-                    try:
-                        return load_parts(cover)
-                    except ValidationError as exc:
+                try:
+                    return load_parts(cover)
+                except ValidationError as exc:
+                    warn = False
+                    with review._parts_lock:
                         if cover not in review._parts_warned:
                             review._parts_warned.add(cover)
-                            print("Cover parts ignored: " + " ".join(str(exc).splitlines()),
-                                  file=sys.stderr)
+                            warn = True
+                    if warn:
+                        print("Cover parts ignored: " + " ".join(str(exc).splitlines()),
+                              file=sys.stderr)
                 return None
 
             def _feed_mode(self, parts: CoverParts | None) -> tuple[bool, tuple[CoverFeed, ...]]:
@@ -1383,16 +1406,21 @@ class ReviewServer:
                 root = series.project_dir
                 target = root / "project.json"
                 facts = self._selected.media.facts(self._selected.sha256)
+                error_response: tuple[int, str, str] | None = None
+                undone_id: str | None = None
+                note = None
                 with project_lock(root):
                     digest = receipt.sha256_file(target)
                     data = json.loads(target.read_bytes())
                     captions = self._captions()
                     if not captions["available"]:
-                        self._error(409, "captions_unavailable",
-                                    "Caption words are unavailable for this version. "
-                                    "Fix them with a note.")
-                        return
-                    if set(body) == {"undo"}:
+                        error_response = (
+                            409,
+                            "captions_unavailable",
+                            "Caption words are unavailable for this version. "
+                            "Fix them with a note.",
+                        )
+                    elif set(body) == {"undo"}:
                         notes = review.store.comments(self._selected.sha256)
                         note = next((note for note in notes if note.id == body["undo"]), None)
                         if note is None or (note.request or {}).get("type") != "caption_fix":
@@ -1412,75 +1440,102 @@ class ReviewServer:
                             for other in review.store.comments(version.sha256)
                         )
                         if newer or data.get(field, {}).get(key) != request["to"]:
-                            self._error(409, "fix_changed",
-                                        "This word has another fix. Undo it first.")
-                            return
-                        original = json.loads(target.read_bytes())
-                        change_word_fix(root, data,
-                                        word=None if request["heard"] else request["word"],
-                                        heard=request["heard"], to=request["previous"],
-                                        remove=request["previous"] is None)
-                        after = write_json_cas(target, data, base_sha256=digest)
-                        try:
-                            review.store.delete_comment(self._selected.sha256, note.id)
-                        except Exception:
-                            write_json_cas(target, original, base_sha256=after)
-                            raise
-                        self._json(200, {"undone": note.id})
-                        return
-                    if (not {"word", "start", "to"} <= body.keys()
-                            or body.keys() - {"word", "start", "to", "every_time"}
-                            or not isinstance(body["word"], str)
-                            or not isinstance(body["to"], str)
-                            or type(body["start"]) not in (int, float)
-                            or not math.isfinite(body["start"]) or body["start"] < 0
-                            or type(body.get("every_time", False)) is not bool):
-                        raise ValidationError("body", "choose a word and replacement text")
-                    word = min((word for phrase in captions["phrases"]
-                                for word in phrase["words"] if word["id"] == body["word"]),
-                               key=lambda word: abs(word["start"] - body["start"]), default=None)
-                    rate = facts.fps or Fraction(
-                        load_version(root, self._selected.version_id).media["fps"])
-                    if word is None or abs(word["start"] - body["start"]) > 0.5 / float(rate):
-                        raise ValidationError("word", "choose a word in this version's captions")
-                    if not word["editable"]:
-                        self._error(409, "caption_merged", word["reason"])
-                        return
-                    every_time = body.get("every_time", False)
-                    if every_time and word["repeats"] < 2:
-                        raise ValidationError("every_time", "this heard word does not repeat")
-                    one_offs = data.get("word_text_fixes", {})
-                    if every_time and any(
-                        source.id in one_offs and _stripped(source.text) == _stripped(word["heard"])
-                        for take in {identifier.split(":")[0] for identifier in one_offs}
-                        for source in load_words(
-                            paths.validate_input(root / f"ingest/{take}/words.json")).words
-                    ):
-                        self._error(409, "fix_changed",
-                                    "This word has a one-off fix. Undo it first.")
-                        return
-                    original = json.loads(target.read_bytes())
-                    field, key = change_word_fix(root, data,
-                                                word=None if every_time else word["id"],
-                                                heard=word["heard"] if every_time else None,
-                                                to=body["to"])
-                    request = {"type": "caption_fix", "word": word["id"],
-                               "heard": key if every_time else None,
-                               "from": word["text"], "to": body["to"].strip(),
-                               "previous": original.get(field, {}).get(key)}
-                    timing = ({"start_frame": frame_at(word["start"], facts.fps)} if facts.cfr
-                              else {"start_s": word["start"]})
-                    fields = {"kind": "fix", "target": "caption", "request": request, **timing,
-                              "text": f'Caption: {word["text"]} -> {request["to"]} '
-                                      f'at {format_time(word["start"])}'
-                                      + (" (every time)" if every_time else "")}
-                    normalize_input(fields, facts)
-                    note = review.store.add_comment(self._selected.sha256, facts, fields)
-                    try:
-                        write_json_cas(target, data, base_sha256=digest)
-                    except Exception:
-                        review.store.delete_comment(self._selected.sha256, note.id)
-                        raise
+                            error_response = (
+                                409, "fix_changed", "This word has another fix. Undo it first.",
+                            )
+                        else:
+                            original = json.loads(target.read_bytes())
+                            change_word_fix(root, data,
+                                            word=None if request["heard"] else request["word"],
+                                            heard=request["heard"], to=request["previous"],
+                                            remove=request["previous"] is None)
+                            after = write_json_cas(target, data, base_sha256=digest)
+                            try:
+                                review.store.delete_comment(self._selected.sha256, note.id)
+                            except Exception:
+                                write_json_cas(target, original, base_sha256=after)
+                                raise
+                            undone_id = note.id
+                    else:
+                        if (not {"word", "start", "to"} <= body.keys()
+                                or body.keys() - {"word", "start", "to", "every_time"}
+                                or not isinstance(body["word"], str)
+                                or not isinstance(body["to"], str)
+                                or type(body["start"]) not in (int, float)
+                                or not math.isfinite(body["start"]) or body["start"] < 0
+                                or type(body.get("every_time", False)) is not bool):
+                            raise ValidationError("body", "choose a word and replacement text")
+                        word = min((word for phrase in captions["phrases"]
+                                    for word in phrase["words"] if word["id"] == body["word"]),
+                                   key=lambda word: abs(word["start"] - body["start"]),
+                                   default=None)
+                        rate = facts.fps or Fraction(
+                            load_version(root, self._selected.version_id).media["fps"])
+                        if word is None or abs(word["start"] - body["start"]) > 0.5 / float(rate):
+                            raise ValidationError(
+                                "word", "choose a word in this version's captions",
+                            )
+                        if not word["editable"]:
+                            error_response = (409, "caption_merged", word["reason"])
+                        else:
+                            every_time = body.get("every_time", False)
+                            if every_time and word["repeats"] < 2:
+                                raise ValidationError(
+                                    "every_time", "this heard word does not repeat",
+                                )
+                            one_offs = data.get("word_text_fixes", {})
+                            if every_time and any(
+                                source.id in one_offs
+                                and _stripped(source.text) == _stripped(word["heard"])
+                                for take in {identifier.split(":")[0] for identifier in one_offs}
+                                for source in load_words(
+                                    paths.validate_input(root / f"ingest/{take}/words.json")
+                                ).words
+                            ):
+                                error_response = (
+                                    409,
+                                    "fix_changed",
+                                    "This word has a one-off fix. Undo it first.",
+                                )
+                            else:
+                                original = json.loads(target.read_bytes())
+                                field, key = change_word_fix(
+                                    root, data,
+                                    word=None if every_time else word["id"],
+                                    heard=word["heard"] if every_time else None,
+                                    to=body["to"],
+                                )
+                                request = {"type": "caption_fix", "word": word["id"],
+                                           "heard": key if every_time else None,
+                                           "from": word["text"], "to": body["to"].strip(),
+                                           "previous": original.get(field, {}).get(key)}
+                                timing = (
+                                    {"start_frame": frame_at(word["start"], facts.fps)}
+                                    if facts.cfr else {"start_s": word["start"]}
+                                )
+                                fields = {
+                                    "kind": "fix", "target": "caption", "request": request,
+                                    **timing,
+                                    "text": f'Caption: {word["text"]} -> {request["to"]} '
+                                            f'at {format_time(word["start"])}'
+                                            + (" (every time)" if every_time else ""),
+                                }
+                                normalize_input(fields, facts)
+                                note = review.store.add_comment(
+                                    self._selected.sha256, facts, fields,
+                                )
+                                try:
+                                    write_json_cas(target, data, base_sha256=digest)
+                                except Exception:
+                                    review.store.delete_comment(self._selected.sha256, note.id)
+                                    raise
+                if error_response is not None:
+                    self._error(*error_response)
+                    return
+                if undone_id is not None:
+                    self._json(200, {"undone": undone_id})
+                    return
+                assert note is not None
                 self._json(201, comment_to_dict(note))
 
             def _cut(self) -> None:
@@ -1701,8 +1756,30 @@ class ReviewServer:
 
             def _thumbnail(self) -> None:
                 video = self._selected
+                payload: bytes | None = None
+                error_response: tuple[int, str, str] | None = None
+                waiter: _ThumbnailFlight | None = None
+                owner: _ThumbnailFlight | None = None
                 with review._thumbnail_lock:
-                    if video.sha256 not in review._thumbnails:
+                    payload = review._thumbnails.get(video.sha256)
+                    if payload is None:
+                        waiter = review._thumbnail_inflight.get(video.sha256)
+                        if waiter is None:
+                            owner = _ThumbnailFlight()
+                            review._thumbnail_inflight[video.sha256] = owner
+                if payload is None and waiter is not None:
+                    if not waiter.event.wait(timeout=35.0):
+                        self._error(503, "thumbnail_timeout", "Thumbnail generation timed out.")
+                        return
+                    if waiter.exc is not None:
+                        raise waiter.exc
+                    if waiter.error_response is not None:
+                        self._error(*waiter.error_response)
+                        return
+                    payload = waiter.payload
+                elif payload is None:
+                    assert owner is not None
+                    try:
                         cover = is_cover(video.media.path)
                         # Seeking a still image, even to 0, leaves ffmpeg with no frame.
                         seek = [] if cover else [
@@ -1715,13 +1792,33 @@ class ReviewServer:
                             "-threads", "1", "-f", "image2pipe", "-c:v", "mjpeg", "-",
                         ], timeout_s=30, binary=True)
                         if video._media_changed():
-                            self._error(409, "media_changed", _MEDIA_CHANGED_MESSAGE)
-                            return
-                        if not result.stdout:
-                            self._error(422, "thumbnail_failed", "Could not read a video frame.")
-                            return
-                        review._thumbnails[video.sha256] = result.stdout
-                    self._bytes(200, review._thumbnails[video.sha256], "image/jpeg")
+                            error_response = (409, "media_changed", _MEDIA_CHANGED_MESSAGE)
+                            owner.error_response = error_response
+                        elif not result.stdout:
+                            error_response = (
+                                422, "thumbnail_failed", "Could not read a video frame.",
+                            )
+                            owner.error_response = error_response
+                        else:
+                            payload = result.stdout
+                            owner.payload = payload
+                            with review._thumbnail_lock:
+                                review._thumbnails[video.sha256] = payload
+                    except BaseException as exc:
+                        owner.exc = exc
+                        raise
+                    finally:
+                        with review._thumbnail_lock:
+                            if review._thumbnail_inflight.get(video.sha256) is owner:
+                                del review._thumbnail_inflight[video.sha256]
+                        owner.event.set()
+                if error_response is not None:
+                    self._error(*error_response)
+                    return
+                if payload is None:
+                    self._error(422, "thumbnail_failed", "Could not read a video frame.")
+                    return
+                self._bytes(200, payload, "image/jpeg")
 
             def _stream_file(
                 self,
@@ -2454,11 +2551,14 @@ class ReviewServer:
                     except RenderError as exc:
                         self._error(503, "cover_render", str(exc))
                     except YapError as exc:
-                        self._json(500, {"error": exc.to_dict()})
+                        status = 503 if exc.code == "review_locked" else 500
+                        self._json(status, {"error": exc.to_dict()})
+                    except (ConnectionError, TimeoutError):
+                        self.close_connection = True
                     except Exception:
                         self._error(500, "internal_error", "internal server error")
                 except OSError:
-                    pass
+                    self.close_connection = True
 
             def do_GET(self) -> None:
                 self._dispatch()
