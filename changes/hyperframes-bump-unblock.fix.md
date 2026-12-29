@@ -1,0 +1,2 @@
+- Declare all template variables on the Video in letters template so strict HyperFrames renders accept it.
+- Retry HTTP 429 and transient server errors during HyperFrames registry triage so daily bumps do not fail or drop items under rate limits.

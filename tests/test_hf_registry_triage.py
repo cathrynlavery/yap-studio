@@ -996,3 +996,148 @@ def test_script_reports_errors_without_overwriting(triage_script, triage_path, m
     output = capsys.readouterr()
     assert output.out == ""
     assert output.err == "Synthetic renderer unavailable.\nTry again.\n"
+
+
+def test_fetch_retries_http_429_honoring_retry_after_numeric_and_date(monkeypatch):
+    """_fetch retries HTTP 429/5xx and honors numeric and HTTP-date Retry-After headers."""
+    import email.utils
+    from datetime import UTC, datetime, timedelta
+
+    calls: list[str] = []
+    sleeps: list[float] = []
+    future_date = email.utils.format_datetime(
+        datetime.now(UTC) + timedelta(seconds=12), usegmt=True,
+    )
+
+    def urlopen(url, *, timeout):
+        assert timeout == 60
+        calls.append(url)
+        if len(calls) == 1:
+            raise HTTPError(url, 429, "Too Many Requests", {"Retry-After": "3"}, None)
+        if len(calls) == 2:
+            raise HTTPError(url, 429, "Too Many Requests", {"Retry-After": future_date}, None)
+        if len(calls) == 3:
+            raise HTTPError(url, 503, "Service Unavailable", {"Retry-After": "nan"}, None)
+        return io.BytesIO(b'{"ok":true}')
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr(triage, "_sleep", sleeps.append)
+    assert triage._fetch("https://example.invalid/registry.json") == b'{"ok":true}'
+    assert len(calls) == 4
+    assert sleeps[0] == 3.0
+    assert 5.0 <= sleeps[1] <= 15.0
+    assert sleeps[2] == 4.0  # attempt=2 fallback after invalid "nan" Retry-After
+
+
+def test_fetch_raises_dependency_error_after_exhausting_429_retries(monkeypatch):
+    calls: list[str] = []
+    sleeps: list[float] = []
+
+    def urlopen(url, *, timeout):
+        calls.append(url)
+        raise HTTPError(url, 429, "Too Many Requests", {"Retry-After": "120"}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", urlopen)
+    monkeypatch.setattr(triage, "_sleep", sleeps.append)
+    with pytest.raises(DependencyError) as raised:
+        triage._fetch("https://example.invalid/registry.json")
+    assert raised.value.code == "registry_triage_fetch"
+    assert len(calls) == 5
+    assert sleeps == [60.0, 60.0, 60.0, 60.0]
+
+
+def test_survey_retries_transient_stage_errors_cleans_staging_and_keeps_unrelated_429_local(
+    registry_add, records, tmp_path, monkeypatch,
+):
+    """Transient HTTP 429/5xx in stage_item retries cleanly without traversing symlinks."""
+    renderer, fetch, _, _ = registry_add
+    sleeps: list[float] = []
+    monkeypatch.setattr(triage, "_sleep", sleeps.append)
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("safe", encoding="utf-8")
+
+    real_stage = install.stage_item
+    attempts: dict[str, int] = {}
+    saw_clean_retry = False
+
+    def flaky_stage(name, executable, staging, registry_url, **kwargs):
+        nonlocal saw_clean_retry
+        attempts[name] = attempts.get(name, 0) + 1
+        if name == "conic-progress-ring" and attempts[name] == 1:
+            (staging / "partial.tmp").write_text("leftover", encoding="utf-8")
+            (staging / "nested").mkdir()
+            (staging / "nested" / "junk.txt").write_text("junk", encoding="utf-8")
+            (staging / "outside-link").symlink_to(outside)
+            raise DependencyError(
+                'Could not install HyperFrames registry item "conic-progress-ring": '
+                "HTTP Error 429: Too Many Requests",
+                code="registry_item_install",
+            )
+        if name == "conic-progress-ring" and attempts[name] == 2:
+            saw_clean_retry = not list(staging.iterdir())
+        if name == "titlecard-calm" and attempts[name] == 1:
+            raise DependencyError(
+                'Could not install HyperFrames registry item "titlecard-calm": '
+                "HTTP 503 Service Unavailable",
+                code="registry_item_install",
+            )
+        return real_stage(name, executable, staging, registry_url, **kwargs)
+
+    monkeypatch.setattr(install, "stage_item", flaky_stage)
+    result = triage.survey(
+        catalog.registry_url(), executable=renderer.executable,
+        work=tmp_path / "retry-ok",
+        home=paths.validate_output_dir(install.registry_home()), fetch=fetch,
+    )
+    assert result == records
+    assert attempts["conic-progress-ring"] == 2
+    assert attempts["titlecard-calm"] == 2
+    assert saw_clean_retry is True
+    assert sentinel.read_text(encoding="utf-8") == "safe"
+    assert sleeps == [1.0, 1.0]
+
+    # Non-HTTP error mentioning "429" stays item-local and does not retry or abort survey.
+    sleeps.clear()
+
+    def non_rate_limit_429(name, *args, **kwargs):
+        if name == "conic-progress-ring":
+            raise DependencyError(
+                'Could not install HyperFrames registry item "item-429": '
+                "syntax error at line 429 (429 bytes)",
+                code="registry_item_install",
+            )
+        return real_stage(name, *args, **kwargs)
+
+    monkeypatch.setattr(install, "stage_item", non_rate_limit_429)
+    local_result = triage.survey(
+        catalog.registry_url(), executable=renderer.executable,
+        work=tmp_path / "non-rl",
+        home=paths.validate_output_dir(install.registry_home()), fetch=fetch,
+    )
+    assert local_result["conic-progress-ring"]["use"] == "none"
+    assert "line 429" in local_result["conic-progress-ring"]["reason"]
+    assert local_result["titlecard-calm"]["use"] == "title"
+    assert sleeps == []
+
+    # Persistent HTTP 429 aborts survey cleanly instead of corrupting triage.json.
+    def always_429(name, *args, **kwargs):
+        if name == "conic-progress-ring":
+            raise DependencyError(
+                'Could not install HyperFrames registry item "conic-progress-ring": '
+                "HTTP 429 Too Many Requests",
+                code="registry_item_install",
+            )
+        return real_stage(name, *args, **kwargs)
+
+    monkeypatch.setattr(install, "stage_item", always_429)
+    with pytest.raises(DependencyError) as raised:
+        triage.survey(
+            catalog.registry_url(), executable=renderer.executable,
+            work=tmp_path / "retry-fail",
+            home=paths.validate_output_dir(install.registry_home()), fetch=fetch,
+        )
+    assert raised.value.code == "registry_triage_fetch"
+    assert sleeps == [1.0, 2.0, 4.0]
