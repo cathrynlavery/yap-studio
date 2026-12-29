@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import email.utils
 import hashlib
 import json
+import math
 import re
 import shutil
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
+from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -207,16 +212,103 @@ def classify(name, manifest, files, source, *, error=None) -> dict:
     return record
 
 
+_FETCH_ATTEMPTS = 5
+_STAGE_RETRY_ATTEMPTS = 4
+_RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
+_MAX_RETRY_DELAY_S = 60.0
+_TRANSIENT_STAGE_RE = re.compile(
+    r"(?:http(?:\s+error)?|status(?:\s+code)?)\s*[:=]?\s*(?:429|500|502|503|504)\b"
+    r"|\b429\s+too\s+many\s+requests\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\brate\s+limit(?:ed|ing)?\b"
+    r"|\b(?:500\s+internal\s+server\s+error|502\s+bad\s+gateway"
+    r"|503\s+service\s+unavailable|504\s+gateway\s+time-?out)\b",
+    re.IGNORECASE,
+)
+_sleep = time.sleep
+
+
+def _is_transient_stage_error(message: str) -> bool:
+    """Detect HTTP 429/5xx errors in stage_item detail without matching item names."""
+    detail = message.split(": ", 1)[1] if ": " in message else message
+    return _TRANSIENT_STAGE_RE.search(detail) is not None
+
+
+def _retry_delay(attempt: int, headers: object = None) -> float:
+    """Return a bounded retry delay, honoring numeric or HTTP-date Retry-After headers."""
+    retry_after = headers.get("Retry-After") if headers is not None else None
+    if isinstance(retry_after, str):
+        raw = retry_after.strip()
+        try:
+            parsed: float | None = float(raw)
+        except ValueError:
+            parsed = None
+            try:
+                target = email.utils.parsedate_to_datetime(raw)
+            except (TypeError, ValueError, OverflowError):
+                target = None
+            if target is not None:
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=UTC)
+                parsed = (target - datetime.now(UTC)).total_seconds()
+        if parsed is not None and math.isfinite(parsed) and parsed > 0:
+            return min(parsed, _MAX_RETRY_DELAY_S)
+    return min(float(2**attempt), _MAX_RETRY_DELAY_S)
+
+
 def _fetch(url: str) -> bytes:
-    try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            return response.read()
-    except (OSError, ValueError) as exc:
-        raise DependencyError(
-            f"Could not fetch the HyperFrames registry: {exc}",
-            error_type="dependency_error", code="registry_triage_fetch",
-            suggested_action="Check the network and run the triage again.",
-        ) from exc
+    for attempt in range(_FETCH_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            headers = exc.headers
+            code = exc.code
+            exc.close()
+            if code in _RETRYABLE_HTTP_STATUS and attempt + 1 < _FETCH_ATTEMPTS:
+                _sleep(_retry_delay(attempt, headers))
+                continue
+            raise DependencyError(
+                f"Could not fetch the HyperFrames registry: {exc}",
+                error_type="dependency_error", code="registry_triage_fetch",
+                suggested_action="Check the network and run the triage again.",
+            ) from exc
+        except (OSError, ValueError) as exc:
+            raise DependencyError(
+                f"Could not fetch the HyperFrames registry: {exc}",
+                error_type="dependency_error", code="registry_triage_fetch",
+                suggested_action="Check the network and run the triage again.",
+            ) from exc
+    raise AssertionError("unreachable")
+
+
+def _stage_with_retry(
+    name: str, executable: Path, staging: Path, registry_url: str, *,
+    home: Path, history: Path, timeout_s: float,
+) -> dict:
+    for attempt in range(_STAGE_RETRY_ATTEMPTS):
+        try:
+            return registry_install.stage_item(
+                name, executable, staging, registry_url, home=home,
+                history=history, timeout_s=timeout_s,
+            )
+        except YapError as exc:
+            if not _is_transient_stage_error(exc.message):
+                raise
+            if attempt + 1 < _STAGE_RETRY_ATTEMPTS:
+                for leftover in list(staging.iterdir()):
+                    if leftover.is_dir() and not leftover.is_symlink():
+                        shutil.rmtree(leftover)
+                    else:
+                        leftover.unlink(missing_ok=True)
+                _sleep(_retry_delay(attempt))
+                continue
+            raise DependencyError(
+                f"Could not fetch the HyperFrames registry: {exc.message}",
+                error_type="dependency_error", code="registry_triage_fetch",
+                suggested_action="Check the network and run the triage again.",
+            ) from exc
+    raise AssertionError("unreachable")
 
 
 def survey(registry_url, *, executable, work, home, timeout_s=300, fetch=None) -> dict[str, dict]:
@@ -238,10 +330,15 @@ def survey(registry_url, *, executable, work, home, timeout_s=300, fetch=None) -
         ):
             staging = Path(temporary).resolve()
             try:
-                response = registry_install.stage_item(
+                response = _stage_with_retry(
                     name, executable, staging, registry_url, home=home,
                     history=Path(history), timeout_s=timeout_s,
                 )
+            except DependencyError as exc:
+                if exc.code == "registry_triage_fetch":
+                    raise
+                records[name] = classify(name, manifest, None, None, error=exc.message)
+                continue
             except YapError as exc:
                 records[name] = classify(name, manifest, None, None, error=exc.message)
                 continue

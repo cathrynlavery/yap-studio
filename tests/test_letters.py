@@ -486,3 +486,42 @@ def test_existing_title_receipt_bytes_stay_unchanged() -> None:
                                 frames=48)
         assert projection_sha256(TitleSnapshot(
             "graphics-title", "behind", plan, "a" * 64, {}).placement()) == digest
+
+
+def test_all_templates_declare_composition_variables_matching_manifest() -> None:
+    """Every template with a template.json declares matching data-composition-variables on HTML."""
+    from html.parser import HTMLParser
+
+    class _DeclarationParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self.variables: list[dict] | None = None
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            raw = dict(attrs).get("data-composition-variables")
+            if raw is not None and self.variables is None:
+                self.variables = json.loads(raw)
+
+    templates_root = Path(__file__).parents[1] / "src/yap_studio/templates"
+    checked = 0
+    for folder in sorted(p for p in templates_root.iterdir() if p.is_dir()):
+        manifest_path = folder / "template.json"
+        html_path = folder / "template.html"
+        if not manifest_path.is_file() or not html_path.is_file():
+            continue
+        checked += 1
+        manifest_vars = json.loads(manifest_path.read_text(encoding="utf-8")).get("variables", [])
+        parser = _DeclarationParser()
+        parser.feed(html_path.read_text(encoding="utf-8"))
+        assert parser.variables is not None, (
+            f"{folder.name}/template.html must declare data-composition-variables"
+        )
+        assert [(v["id"], v["type"], v.get("default")) for v in parser.variables] == [
+            (v["id"], v["type"], v.get("default")) for v in manifest_vars
+        ], f"{folder.name}: HTML data-composition-variables disagrees with template.json"
+    assert checked >= 38
+    plan = title_layer_plan("Dog", "park", style(), frames=48)
+    parser = _DeclarationParser()
+    parser.feed((templates_root / "letters/template.html").read_text(encoding="utf-8"))
+    declared_ids = {v["id"] for v in (parser.variables or [])}
+    assert set(plan.variables) <= declared_ids
