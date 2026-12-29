@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import secrets
@@ -185,10 +186,20 @@ def round_to_dict(round: Round) -> dict:
 class ReviewStore:
     """Store reviews, file hashes, and reviewer settings with atomic writes."""
 
-    def __init__(self, root: Path, now: Callable[[], datetime] | None = None) -> None:
+    def __init__(
+        self,
+        root: Path,
+        now: Callable[[], datetime] | None = None,
+        *,
+        lock_timeout_s: float = 30.0,
+    ) -> None:
+        if (type(lock_timeout_s) not in (int, float)
+                or not math.isfinite(lock_timeout_s) or lock_timeout_s <= 0):
+            raise ValueError("lock_timeout_s must be a positive number")
         self.root = Path(root)
         self._now = now if now is not None else lambda: datetime.now(UTC)
         self._lock = threading.Lock()
+        self._lock_timeout_s = float(lock_timeout_s)
 
     def _timestamp(self, *, precise: bool = False) -> str:
         value = self._now()
@@ -228,49 +239,71 @@ class ReviewStore:
 
     @contextmanager
     def _write_lock(self) -> Iterator[None]:
-        """Serialize review transactions across threads and processes."""
-        with self._lock:
-            try:
-                self.root.mkdir(parents=True, exist_ok=True)
-                fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
-            except OSError as exc:
-                raise self._storage_error(exc) from exc
-            locked = False
-            try:
-                if os.name == "nt":
-                    import msvcrt
+        """Serialize review transactions across threads and processes without blocking readers."""
+        deadline = time.monotonic() + self._lock_timeout_s
+        try:
+            self.root.mkdir(parents=True, exist_ok=True)
+            fd = os.open(self.root / ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise self._storage_error(exc) from exc
+        file_locked = False
+        thread_locked = False
+        try:
+            if os.name == "nt":
+                import errno
+                import msvcrt
 
-                    deadline = time.monotonic() + 30
-                    while True:
-                        try:
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-                            break
-                        except OSError as exc:
-                            if time.monotonic() >= deadline:
-                                raise OutputPathError(
-                                    "Another review session holds the lock.", code="review_locked"
-                                ) from exc
-                            time.sleep(0.05)
-                else:
-                    import fcntl
-
+                while True:
                     try:
-                        fcntl.flock(fd, fcntl.LOCK_EX)
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        break
                     except OSError as exc:
-                        raise self._storage_error(exc) from exc
-                locked = True
-                yield
+                        if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN):
+                            raise self._storage_error(exc) from exc
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise OutputPathError(
+                                "Another review session holds the lock.", code="review_locked"
+                            ) from exc
+                        time.sleep(min(0.05, remaining))
+            else:
+                import errno
+                import fcntl
+
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                            raise self._storage_error(exc) from exc
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise OutputPathError(
+                                "Another review session holds the lock.", code="review_locked"
+                            ) from exc
+                        time.sleep(min(0.05, remaining))
+            file_locked = True
+            remaining = max(0.0, deadline - time.monotonic())
+            if not self._lock.acquire(timeout=remaining):
+                raise OutputPathError(
+                    "Another review session holds the lock.", code="review_locked"
+                )
+            thread_locked = True
+            yield
+        finally:
+            if thread_locked:
+                self._lock.release()
+            try:
+                if file_locked:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
-                try:
-                    if locked:
-                        if os.name == "nt":
-                            os.lseek(fd, 0, os.SEEK_SET)
-                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                        else:
-                            fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
+                os.close(fd)
 
     def _index(self) -> dict:
         path = self.root / "media-index.json"
