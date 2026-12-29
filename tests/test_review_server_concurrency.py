@@ -243,12 +243,17 @@ def test_concurrent_thumbnail_failure_shares_outcome_without_retry_convoy(
         t2 = threading.Thread(target=fetch)
         t1.start()
         assert entered.wait(timeout=2.0)
+        flight = server._thumbnail_inflight[sha]
+        joined = threading.Event()
+        real_wait = flight.event.wait
+
+        def spy_wait(timeout: float | None = None) -> bool:
+            joined.set()
+            return real_wait(timeout=timeout)
+
+        flight.event.wait = spy_wait  # type: ignore[method-assign]
         t2.start()
-        # Give t2 time to join the single-flight before releasing ffmpeg.
-        deadline = time.monotonic() + 2.0
-        while len(_new_handler_threads(baseline)) < 2 and time.monotonic() < deadline:
-            time.sleep(0.01)
-        time.sleep(0.05)
+        assert joined.wait(timeout=2.0)
         release.set()
         t1.join(timeout=3.0)
         t2.join(timeout=3.0)
