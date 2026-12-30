@@ -5,19 +5,47 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from yap_studio import paths, tools
 from yap_studio.cache import tools_root
-from yap_studio.errors import DependencyError, ProcessingError
+from yap_studio.errors import DependencyError, ProcessingError, YapError
 from yap_studio.hf_registry import catalog
 from yap_studio.render import hyperframes
 from yap_studio.render.hyperframes import HYPERFRAMES_VERSION, RendererInstall
 
 SCHEMA = "yap-studio/hf-registry-install@1"
+_STAGE_RETRY_ATTEMPTS = 4
+_MAX_RETRY_DELAY_S = 60.0
+_TRANSIENT_STAGE_RE = re.compile(
+    r"\b(?:http(?:\s+error)?|status(?:\s+code)?)(?:\s*[:=]\s*|\s+)(?:429|500|502|503|504)\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\brate\s+limit(?:ed|ing)?\b"
+    r"|\b(?:500\s+internal\s+server\s+error|502\s+bad\s+gateway"
+    r"|503\s+service\s+unavailable|504\s+gateway\s+time-?out)\b",
+    re.IGNORECASE,
+)
+_sleep = time.sleep
+
+
+def is_transient_stage_error(message: str) -> bool:
+    """Detect HTTP 429/5xx errors in stage_item detail without matching item names."""
+    detail = message.split(": ", 1)[1] if ": " in message else message
+    return _TRANSIENT_STAGE_RE.search(detail) is not None
+
+
+def clear_staging(staging: Path) -> None:
+    """Remove leftover files/directories from staging without following symlinks."""
+    for leftover in list(staging.iterdir()):
+        if leftover.is_dir() and not leftover.is_symlink():
+            shutil.rmtree(leftover)
+        else:
+            leftover.unlink(missing_ok=True)
 
 
 def items_root() -> Path:
@@ -171,12 +199,36 @@ def stage_item(
     return _response(name, process.stdout or "")
 
 
+def stage_item_with_retry(
+    name: str, executable: Path, staging: Path, registry_url: str, *,
+    home: Path, history: Path, timeout_s: float,
+    attempts: int = _STAGE_RETRY_ATTEMPTS,
+    sleep: Callable[[float], None] | None = None,
+) -> dict:
+    """Stage a registry item, retrying transient HTTP 429/5xx responses with backoff."""
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
+    pause = _sleep if sleep is None else sleep
+    for attempt in range(attempts):
+        try:
+            return stage_item(
+                name, executable, staging, registry_url,
+                home=home, history=history, timeout_s=timeout_s,
+            )
+        except YapError as exc:
+            if not is_transient_stage_error(exc.message) or attempt + 1 >= attempts:
+                raise
+            clear_staging(staging)
+            pause(min(float(2**attempt), _MAX_RETRY_DELAY_S))
+    raise AssertionError("unreachable")
+
+
 def _install_item(name: str, install: RendererInstall, timeout_s: float) -> None:
     staging = Path(tempfile.mkdtemp(dir=items_root(), prefix=".staging-"))
     try:
         home = paths.validate_output_dir(registry_home())
         with tempfile.TemporaryDirectory(dir=items_root(), prefix=".history-") as history:
-            result = stage_item(
+            result = stage_item_with_retry(
                 name, install.executable, staging, catalog.registry_url(),
                 home=home, history=Path(history), timeout_s=timeout_s,
             )

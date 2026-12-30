@@ -1,0 +1,2 @@
+- Include `parakeet-mlx` stderr and stdout when transcription exits without writing its JSON output.
+- Retry transient HTTP 429 and 5xx errors during `yap-studio renderer install` registry downloads.

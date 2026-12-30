@@ -300,6 +300,124 @@ def test_install_reports_cli_error(synthetic, mode):
     assert not list(install.items_root().glob(".staging-*"))
 
 
+def test_install_retries_transient_http_errors_and_cleans_staging(
+    synthetic, tmp_path, monkeypatch
+):
+    _, install, _, renderer, add, _ = synthetic
+    main = add()
+    outside = tmp_path / "outside-dir"
+    outside.mkdir()
+    sentinel = outside / "keep.txt"
+    sentinel.write_text("safe")
+
+    real_stage = install.stage_item
+    attempts = {"count": 0}
+    sleeps: list[float] = []
+
+    def flaky_stage(name, executable, staging, registry_url, **kwargs):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            (staging / "partial.txt").write_text("leftover")
+            nested = staging / "nested"
+            nested.mkdir()
+            (nested / "child.txt").write_text("leftover")
+            (staging / "outside-link").symlink_to(outside)
+            raise DependencyError(
+                f'Could not install HyperFrames registry item "{name}": '
+                "{'code': 'runtime_error', 'message': 'Registry fetch failed — HTTP 429'}",
+                code="registry_item_install",
+            )
+        if attempts["count"] == 2:
+            assert list(staging.iterdir()) == []
+            raise DependencyError(
+                f'Could not install HyperFrames registry item "{name}": '
+                "HTTP 503 Service Unavailable",
+                code="registry_item_install",
+            )
+        assert list(staging.iterdir()) == []
+        return real_stage(name, executable, staging, registry_url, **kwargs)
+
+    monkeypatch.setattr(install, "stage_item", flaky_stage)
+    monkeypatch.setattr(install, "_sleep", sleeps.append)
+
+    assert install.install_items(["sample"], install=renderer) == [
+        {"name": "sample", "status": "installed", "files": 1}
+    ]
+    assert attempts["count"] == 3
+    assert sleeps == [1.0, 2.0]
+    assert sentinel.read_text() == "safe"
+    assert (install.item_files("sample") / main).read_text() == "<div>synthetic item</div>"
+    assert not list(install.items_root().glob(".staging-*"))
+
+
+def test_install_exhausts_transient_retries_and_skips_unrelated_429_name(
+    synthetic, monkeypatch
+):
+    _, install, _, renderer, add, _ = synthetic
+    add("card-429")
+    sleeps: list[float] = []
+    calls = {"count": 0}
+
+    def fail_non_transient(name, *_args, **_kwargs):
+        calls["count"] += 1
+        raise DependencyError(
+            f'Could not install HyperFrames registry item "{name}": component not found',
+            code="registry_item_install",
+        )
+
+    monkeypatch.setattr(install, "stage_item", fail_non_transient)
+    monkeypatch.setattr(install, "_sleep", sleeps.append)
+    with pytest.raises(DependencyError, match="component not found"):
+        install.install_items(["card-429"], install=renderer)
+    assert calls["count"] == 1
+    assert sleeps == []
+
+    calls["count"] = 0
+
+    def always_rate_limited(name, *_args, **_kwargs):
+        calls["count"] += 1
+        raise DependencyError(
+            f'Could not install HyperFrames registry item "{name}": HTTP 429 Too Many Requests',
+            code="registry_item_install",
+        )
+
+    monkeypatch.setattr(install, "stage_item", always_rate_limited)
+    with pytest.raises(DependencyError, match="HTTP 429"):
+        install.install_items(["card-429"], install=renderer)
+    assert calls["count"] == install._STAGE_RETRY_ATTEMPTS
+    assert sleeps == [1.0, 2.0, 4.0]
+    assert not install.item_dir("card-429").exists()
+    assert not list(install.items_root().glob(".staging-*"))
+
+
+def test_is_transient_stage_error_classification():
+    from yap_studio.hf_registry import install
+
+    for positive in (
+        'Could not install "x": HTTP 429',
+        'Could not install "x": HTTP Error 500: Internal Server Error',
+        'Could not install "x": status=502 Bad Gateway',
+        'Could not install "x": status code: 504',
+        'Could not install "x": rate limited by origin',
+    ):
+        assert install.is_transient_stage_error(positive) is True
+
+    for negative in (
+        'Could not install "http-429": component not found',
+        'Could not install "x": /tmp/http503/a.html missing',
+        'Could not install "x": myhttp 500 failure',
+        'Could not install "x": line 429 syntax error',
+        'Could not install "x": HTTP 404 Not Found',
+    ):
+        assert install.is_transient_stage_error(negative) is False
+
+    with pytest.raises(ValueError, match="at least 1"):
+        install.stage_item_with_retry(
+            "x", Path("hf"), Path("."), "https://example.invalid",
+            home=Path("."), history=Path("."), timeout_s=1.0, attempts=0,
+        )
+
+
 def test_status_and_item_files_distinguish_missing_and_changed(synthetic):
     _, install, _, renderer, add, _ = synthetic
     add("ready")
