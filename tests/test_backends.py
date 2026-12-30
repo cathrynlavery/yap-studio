@@ -509,6 +509,43 @@ for index, wav in enumerate(wavs):
     assert transcripts[first].duration_s == pytest.approx(0.2)
 
 
+def test_mlx_missing_output_preserves_stderr_and_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    script = tmp_path / "parakeet-mlx"
+    script.write_text(
+        """#!/usr/bin/env python3
+import sys
+
+print("stdout noise " + ("x" * 600), flush=True)
+print("stderr mlx failure detail", file=sys.stderr, flush=True)
+"""
+    )
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(ParakeetMlxBackend, "executable", staticmethod(lambda: script))
+    wav = _wav(tmp_path / "take.wav")
+
+    with pytest.raises(ProcessingError) as exc_info:
+        ParakeetMlxBackend(model="fixture").transcribe_many([wav])
+
+    err = exc_info.value
+    assert err.code == "speech_engine_failed"
+    assert err.returncode == 0
+    assert "missing 0000.json" in err.message
+    assert "stderr mlx failure detail" in err.message
+    assert "stdout noise" in err.full_stderr
+
+    quiet = tmp_path / "parakeet-mlx-quiet"
+    quiet.write_text("#!/usr/bin/env python3\n")
+    quiet.chmod(quiet.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(ParakeetMlxBackend, "executable", staticmethod(lambda: quiet))
+
+    with pytest.raises(ProcessingError) as quiet_exc:
+        ParakeetMlxBackend(model="fixture").transcribe_many([wav])
+    assert quiet_exc.value.full_stderr == "missing 0000.json"
+    assert "missing 0000.json" in quiet_exc.value.message
+
+
 def _onnx_wav(
     path: Path,
     *,

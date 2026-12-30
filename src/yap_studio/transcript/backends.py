@@ -335,8 +335,15 @@ class ParakeetMlxBackend:
             for original, wav, duration in zip(originals, converted, durations, strict=True):
                 result_path = output_dir / f"{wav.stem}.json"
                 if not result_path.is_file():
+                    parts: list[str] = []
+                    if result.stdout and result.stdout.strip():
+                        parts.append(f"stdout: {result.stdout.strip()}")
+                    if result.stderr and result.stderr.strip():
+                        parts.append(f"stderr: {result.stderr.strip()}")
+                    # Keep the missing filename last inside ProcessingError's 400-char tail.
+                    parts.append(f"missing {result_path.name}")
                     raise _processing_error(
-                        command, result.returncode, f"missing {result_path.name}"
+                        command, result.returncode, "\n".join(parts)
                     )
                 try:
                     data = json.loads(result_path.read_text(encoding="utf-8"))

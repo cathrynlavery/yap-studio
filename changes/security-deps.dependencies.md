@@ -1,0 +1,1 @@
+- Update locked transitive Python and renderer dependencies (`av`, `certifi`, `filelock`, `msgpack`, `puppeteer-core`, `ws`, `zod`) to patched versions.
