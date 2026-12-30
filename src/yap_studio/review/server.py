@@ -2288,28 +2288,37 @@ class ReviewServer:
                             else:
                                 self._list_page()
                             return
-                        matched_video = next(
-                            (
-                                (number, video)
-                                for number, video in enumerate(review.videos, 1)
-                                if self._authorized(query, video.token)
-                            ),
-                            None,
+                        # Preserve saved single-video browser bookmarks (/?t=<video-token>) when
+                        # a review expands to a list, while keeping header-authenticated list
+                        # access (X-Yap-Token) restricted strictly to review.list_token.
+                        query_token = (
+                            query.get("t", [None])[0]
+                            if (self.headers.get("X-Yap-Token") is None
+                                and accepts_query_token(self.command))
+                            else None
                         )
-                        if matched_video is not None:
-                            if self.command != "GET":
-                                self._error(
-                                    405, "method_not_allowed", "method not allowed",
-                                    {"Allow": "GET"},
-                                )
-                            else:
-                                number, video = matched_video
-                                location = (
-                                    f"/v/{number}/?t={quote(video.token, safe='')}"
-                                    if "t" in query else f"/v/{number}/"
-                                )
-                                self._bytes(302, b"", None, {"Location": location})
-                            return
+                        if query_token is not None:
+                            matched_video = next(
+                                (
+                                    (number, video)
+                                    for number, video in enumerate(review.videos, 1)
+                                    if hmac.compare_digest(
+                                        query_token.encode("utf-8"), video.token.encode("utf-8"),
+                                    )
+                                ),
+                                None,
+                            )
+                            if matched_video is not None:
+                                if self.command != "GET":
+                                    self._error(
+                                        405, "method_not_allowed", "method not allowed",
+                                        {"Allow": "GET"},
+                                    )
+                                else:
+                                    number, video = matched_video
+                                    location = f"/v/{number}/?t={quote(video.token, safe='')}"
+                                    self._bytes(302, b"", None, {"Location": location})
+                                return
                         self._error(403, "forbidden", "invalid review token")
                         return
                     if path == "/api/list":

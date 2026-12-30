@@ -753,11 +753,13 @@ def test_expanding_single_video_review_preserves_original_bookmark_url(
         assert _get_status(f"http://127.0.0.1:{port}{hdrs['Location']}") == 200
         assert _get_status(f"http://127.0.0.1:{port}/v/1/api/review?t={tok_a}") == 200
 
-        # Non-GET with valid video token returns 405, wrong token still returns 403.
-        post_status, _ = request_raw(
-            f"http://127.0.0.1:{port}/", method="POST", headers={"X-Yap-Token": tok_a},
+        # Non-GET bookmark query returns 405, header auth and wrong token still return 403.
+        head_status, _ = request_raw(bookmark_a, method="HEAD")
+        assert head_status == 405
+        hdr_status, _ = request_raw(
+            f"http://127.0.0.1:{port}/", method="GET", headers={"X-Yap-Token": tok_a},
         )
-        assert post_status == 405
+        assert hdr_status == 403
         assert _get_status(f"http://127.0.0.1:{port}/?t=" + "X" * 32) == 403
 
         # Reordering puts a second -> original bookmark redirects to /v/2/.
