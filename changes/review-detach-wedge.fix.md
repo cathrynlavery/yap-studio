@@ -1,1 +1,0 @@
-- Prevent detached review servers from wedging on stalled connections by adding client socket timeouts, bounding POSIX store lock waits, and releasing server locks before socket I/O, hashing, and thumbnail generation.
