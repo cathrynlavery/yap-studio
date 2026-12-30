@@ -1,1 +1,0 @@
-- Pin the renderer to HyperFrames 0.10.81: supports screen recordings ending on a still frame and `bt2020c` HDR clips, removes black frames at scene endings, prevents distortion on boosted volume curves, speeds up `check` and long segmented renders, improves face-overlap detection, and verifies 9 new registry items.

@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+## 1.8.0 (2026-12-29)
+
+Detached reviews now keep their links across relaunches and can survive reboots on macOS, rendering moves to HyperFrames 0.10.81 in Application Support, and locked dependencies and review concurrency are hardened.
+
+### Features
+
+- Add `review --token-file PATH` and automatic token reuse for detached reviews on a fixed port so relaunches keep existing list and video links working.
+- Add `review --keep` on macOS to register a `launchd` LaunchAgent with health-check restarts across reboots and server stalls; `review --stop` unloads and cleans it up.
+
+### Fixes
+
+- Declare all template variables on the Video in letters template so strict HyperFrames renders accept it.
+- Retry HTTP 429 and transient server errors during HyperFrames registry triage so daily bumps do not fail or drop items under rate limits.
+- Keep the renderer and registry items in Application Support on macOS, where the system can't purge them; the render suite now stops early when the disk is nearly full or the renderer is missing.
+- Prevent detached review servers from wedging on stalled connections by adding client socket timeouts, bounding POSIX store lock waits, and releasing server locks before socket I/O, hashing, and thumbnail generation.
+- Include `parakeet-mlx` stderr and stdout when transcription exits without writing its JSON output.
+- Retry transient HTTP 429 and 5xx errors during `yap-studio renderer install` registry downloads.
+
+### Dependencies
+
+- Pin the renderer to HyperFrames 0.10.81: supports screen recordings ending on a still frame and `bt2020c` HDR clips, removes black frames at scene endings, prevents distortion on boosted volume curves, speeds up `check` and long segmented renders, improves face-overlap detection, and verifies 9 new registry items.
+- Update locked transitive Python and renderer dependencies (`av`, `certifi`, `filelock`, `hono`, `msgpack`, `puppeteer-core`, `semver`, `ws`, `zod`) to patched versions.
+
+### Tests
+
+- Delete passing tests' temporary folders so local test runs no longer leave tens of GiB behind; failed runs keep only their failing tests' folders.
+
 ## 1.7.0 (2026-12-17)
 
 Review a video, its text hook and its cover options on one page. Each decision opens the next unfinished step.
