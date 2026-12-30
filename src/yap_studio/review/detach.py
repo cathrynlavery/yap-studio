@@ -219,6 +219,35 @@ def _command_flag(command: object, flag: str) -> str | None:
     return None
 
 
+def _carried_bound_port(
+    stopped_kept_specs: Sequence[dict],
+    *,
+    media: list[str],
+    versions: bool,
+    token_file_str: str | None,
+) -> int | None:
+    def _valid_port(spec: dict) -> int | None:
+        port = spec.get("bound_port")
+        if type(port) is int and 1 <= port <= 65535:
+            return port
+        return None
+
+    for spec in stopped_kept_specs:
+        if (spec.get("media") == media
+                and spec.get("versions") == versions
+                and not spec.get("versions")):
+            port = _valid_port(spec)
+            if port is not None:
+                return port
+    if token_file_str is not None:
+        for spec in stopped_kept_specs:
+            if spec.get("token_file") == token_file_str and not spec.get("versions"):
+                port = _valid_port(spec)
+                if port is not None:
+                    return port
+    return None
+
+
 def _matches_replacement(
     previous: dict,
     *,
@@ -421,6 +450,14 @@ def _start(
                 )
             )
         )
+        carried_bound_port: int | None = None
+        if effective_port in (None, 0) and not args.versions:
+            carried_bound_port = _carried_bound_port(
+                stopped_kept_specs,
+                media=media,
+                versions=args.versions,
+                token_file_str=token_file_str,
+            )
         saved = keep.install(
             command,
             media=media,
@@ -429,6 +466,7 @@ def _start(
             port=effective_port,
             token_file=effective_token_file,
             json_output=args.json,
+            bound_port=carried_bound_port,
         )
         if saved is None:
             _restore(stopped, stopped_kept=stopped_kept_specs, json_output=args.json)

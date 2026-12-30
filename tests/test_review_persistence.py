@@ -700,3 +700,328 @@ def test_status_path_does_not_collide_with_spec_glob_and_refresh_preserves_kept_
     assert detach._strip_token_file_flag(child_cmd) == detach._strip_token_file_flag(base_cmd)
 
 
+@pytest.mark.e2e
+def test_expanding_single_video_review_preserves_original_bookmark_url(
+    tmp_path: Path, review_env: dict[str, str],
+) -> None:
+    a = _make_video(tmp_path / "a.mp4", hue=0)
+    b = _make_video(tmp_path / "b.mp4", hue=120)
+    token_file = tmp_path / "expand-tokens.json"
+    port = _free_port()
+
+    def request_raw(
+        url: str, *, method: str = "GET", headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str]]:
+        parsed = urlsplit(url)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+        try:
+            path = parsed.path or "/"
+            if parsed.query:
+                path = f"{path}?{parsed.query}"
+            conn.request(method, path, headers=headers or {})
+            response = conn.getresponse()
+            response.read()
+            return response.status, dict(response.getheaders())
+        finally:
+            conn.close()
+
+    try:
+        r1 = _run_review(
+            review_env, str(a), "--port", str(port),
+            "--token-file", str(token_file), "--detach", "--no-open", "--json",
+        )
+        assert r1.returncode == 0, r1.stderr
+        doc1 = json.loads(r1.stdout)
+        assert doc1["list"] is None
+        bookmark_a = doc1["videos"][0]["url"]
+        tok_a = parse_qs(urlsplit(bookmark_a).query)["t"][0]
+        assert _get_status(bookmark_a) == 200
+
+        # Expand to 2 videos with a first -> old single-video bookmark redirects to /v/1/.
+        r2 = _run_review(
+            review_env, str(a), str(b), "--port", str(port),
+            "--token-file", str(token_file), "--detach", "--no-open", "--json",
+        )
+        assert r2.returncode == 0, r2.stderr
+        doc2 = json.loads(r2.stdout)
+        list_tok = parse_qs(urlsplit(doc2["list"]).query)["t"][0]
+
+        status, hdrs = request_raw(bookmark_a)
+        assert status == 302
+        assert hdrs["Location"] == f"/v/1/?t={tok_a}"
+        assert list_tok not in hdrs["Location"]
+        assert _get_status(f"http://127.0.0.1:{port}{hdrs['Location']}") == 200
+        assert _get_status(f"http://127.0.0.1:{port}/v/1/api/review?t={tok_a}") == 200
+
+        # Non-GET with valid video token returns 405, wrong token still returns 403.
+        post_status, _ = request_raw(
+            f"http://127.0.0.1:{port}/", method="POST", headers={"X-Yap-Token": tok_a},
+        )
+        assert post_status == 405
+        assert _get_status(f"http://127.0.0.1:{port}/?t=" + "X" * 32) == 403
+
+        # Reordering puts a second -> original bookmark redirects to /v/2/.
+        r3 = _run_review(
+            review_env, str(b), str(a), "--port", str(port),
+            "--token-file", str(token_file), "--detach", "--no-open", "--json",
+        )
+        assert r3.returncode == 0, r3.stderr
+        status3, hdrs3 = request_raw(bookmark_a)
+        assert status3 == 302
+        assert hdrs3["Location"] == f"/v/2/?t={tok_a}"
+        assert _get_status(f"http://127.0.0.1:{port}{hdrs3['Location']}") == 200
+        assert _run_review(review_env, "--stop").returncode == 0
+    finally:
+        _cleanup(review_env)
+
+
+def test_keep_relaunch_without_fixed_port_carries_bound_port_and_falls_back_if_busy(
+    tmp_path: Path, review_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    from yap_studio.review import keep
+
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", review_env["YAP_STUDIO_DATA_DIR"])
+    agents_dir = tmp_path / "LaunchAgents"
+    agents_dir.mkdir()
+    monkeypatch.setattr(keep, "supported", lambda: True)
+    monkeypatch.setattr(keep, "launch_agents_dir", lambda: agents_dir)
+    monkeypatch.setattr(background, "command_matches", lambda _pid, _path: False)
+
+    clip = _make_video(tmp_path / "ephemeral.mp4")
+    installed_specs: list[dict] = []
+
+    def fake_launchctl(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "bootstrap":
+            plist_data = plistlib.loads(Path(argv[-1]).read_bytes())
+            spec_file = Path(plist_data["ProgramArguments"][-1])
+            spec = json.loads(spec_file.read_text())
+            installed_specs.append(dict(spec))
+            chosen_port = spec.get("bound_port") or 54321
+            background.write_json(Path(spec["record"]), {
+                "pid": 43000 + len(installed_specs),
+                "media": spec["media"],
+                "versions": False,
+                "command": spec["command"],
+                "log": spec["log"],
+                "started_at": "2099-01-01T00:00:00+00:00",
+                "document": {
+                    "list": None,
+                    "videos": [{
+                        "name": "ephemeral.mp4",
+                        "sha256": "1" * 64,
+                        "url": f"http://127.0.0.1:{chosen_port}/?t=" + "B" * 32,
+                    }],
+                },
+            })
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(keep, "_run_launchctl", fake_launchctl)
+
+    assert main(["review", str(clip), "--keep", "--detach", "--no-open", "--json"]) == 0
+    capsys.readouterr()
+    assert len(installed_specs) == 1
+    assert "bound_port" not in installed_specs[0]
+
+    # Relaunch without --port -> carries bound_port from live record / stopped spec.
+    assert main(["review", str(clip), "--keep", "--detach", "--no-open", "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert len(installed_specs) == 2
+    assert installed_specs[1]["bound_port"] == 54321
+    assert ":54321/" in out2["videos"][0]["url"]
+
+    # If a carried ephemeral bound_port is busy on first launch, supervisor falls back to ephemeral
+    # without writing a failure status file.
+    spec_file = tmp_path / "fallback-spec.json"
+    record_file = tmp_path / "fallback-rec.json"
+    status_file = tmp_path / "fallback-status.json"
+    log_file = tmp_path / "fallback.log"
+    launches: list[list[str]] = []
+    stop_event = threading.Event()
+
+    class Child:
+        def __init__(self, exit_code: int | None) -> None:
+            self._code = exit_code
+
+        def poll(self) -> int | None:
+            return self._code
+
+    def fake_spawn(argv: list[str], **_kwargs: object) -> Child:
+        launches.append(argv)
+        if len(launches) == 1:
+            return Child(2)
+        background.write_json(record_file, {
+            "pid": 5555,
+            "media": [str(clip)],
+            "versions": False,
+            "command": argv,
+            "log": str(log_file),
+            "started_at": "2099-01-01T00:00:00+00:00",
+            "document": {
+                "list": None,
+                "videos": [{
+                    "name": "ephemeral.mp4",
+                    "sha256": "1" * 64,
+                    "url": "http://127.0.0.1:54322/?t=" + "B" * 32,
+                }],
+            },
+        })
+        return Child(None)
+
+    def fake_probe(_doc: dict, *, timeout_s: float) -> bool:
+        stop_event.set()
+        return True
+
+    background.write_json(spec_file, {
+        "schema": "yap-studio/review-keep@1",
+        "label": "app.yapstudio.review.1111222233334444",
+        "command": [sys.executable, "-m", "yap_studio", "review", str(clip), "--json", "--no-open"],
+        "media": [str(clip)],
+        "versions": False,
+        "port": None,
+        "bound_port": 54321,
+        "token_file": str(tmp_path / "tok.json"),
+        "record": str(record_file),
+        "log": str(log_file),
+        "status_file": str(status_file),
+        "health_interval_s": 0.01,
+        "health_timeout_s": 0.1,
+        "max_failures": 2,
+    })
+    monkeypatch.setattr(keep, "_spawn_child", fake_spawn)
+    monkeypatch.setattr(background, "terminate", lambda _c: None)
+    monkeypatch.setattr(keep, "probe_healthy", fake_probe)
+    assert keep.supervise(spec_file, stop_event=stop_event) == 0
+    assert "--port" in launches[0] and "54321" in launches[0]
+    assert "--port" not in launches[1]
+    assert not status_file.exists()
+    assert json.loads(spec_file.read_text())["bound_port"] == 54322
+
+
+def test_keep_stop_fails_without_deleting_files_when_bootout_fails(
+    tmp_path: Path, review_env: dict[str, str], monkeypatch: pytest.MonkeyPatch, capsys,
+) -> None:
+    from yap_studio.review import keep
+
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", review_env["YAP_STUDIO_DATA_DIR"])
+    agents_dir = tmp_path / "LaunchAgents"
+    agents_dir.mkdir()
+    monkeypatch.setattr(keep, "launch_agents_dir", lambda: agents_dir)
+
+    label = "app.yapstudio.review.fedcba9876543210"
+    background.directory().mkdir(parents=True, mode=0o700, exist_ok=True)
+    plist = keep.plist_path(label)
+    spec_file = keep.spec_path(label)
+    record_file = background.directory() / "review-keep-fedcba9876543210.json"
+    plist.write_text("<plist/>")
+    background.write_json(spec_file, {
+        "schema": "yap-studio/review-keep@1",
+        "label": label,
+        "command": [sys.executable, "-m", "yap_studio", "review", str(tmp_path / "a.mp4")],
+        "media": [str(tmp_path / "a.mp4")],
+        "versions": False,
+        "port": 52916,
+        "token_file": str(tmp_path / "tok.json"),
+        "record": str(record_file),
+        "log": str(tmp_path / "a.log"),
+    })
+    background.write_json(record_file, {
+        "pid": 99999,
+        "media": [str(tmp_path / "a.mp4")],
+        "versions": False,
+        "command": [sys.executable, "-m", "yap_studio", "review", str(tmp_path / "a.mp4")],
+        "log": str(tmp_path / "a.log"),
+        "started_at": "2099-01-01T00:00:00+00:00",
+        "document": {"list": None, "videos": [{"url": "http://127.0.0.1:52916/?t=" + "A" * 32}]},
+    })
+
+    # All unload attempts fail and launchctl print says the job is still loaded -> must fail.
+    def fail_unload(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "print":
+            return subprocess.CompletedProcess(argv, 0, "state = running\n", "")
+        return subprocess.CompletedProcess(argv, 1, "", "Operation not permitted")
+
+    monkeypatch.setattr(keep, "_run_launchctl", fail_unload)
+    stopped, failed, _handled, stopped_specs = keep.stop_kept(None, json_output=True)
+    assert failed is True
+    assert stopped == []
+    assert stopped_specs == []
+    assert json.loads(capsys.readouterr().err)["error"]["code"] == "review_stop_failed"
+    assert plist.exists()
+    assert spec_file.exists()
+    assert record_file.exists()
+
+    # If unload fails with ambiguous error 5 but launchctl print confirms not loaded -> succeeds.
+    def already_unloaded(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "print":
+            return subprocess.CompletedProcess(
+                argv, 113, "", f'Could not find service "{label}" in domain',
+            )
+        return subprocess.CompletedProcess(argv, 5, "", "Boot-out failed: 5: Input/output error")
+
+    monkeypatch.setattr(keep, "_run_launchctl", already_unloaded)
+    monkeypatch.setattr(background, "command_matches", lambda _pid, _path: False)
+    stopped2, failed2, _handled2, _specs2 = keep.stop_kept(None, json_output=True)
+    assert failed2 is False
+    assert len(stopped2) == 1
+    assert not plist.exists()
+    assert not spec_file.exists()
+    assert not record_file.exists()
+
+
+def test_keep_preserved_env_keeps_tool_overrides_as_absolute_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.review import keep
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("YAP_STUDIO_FFMPEG", "./tools/ffmpeg")
+    monkeypatch.setenv("YAP_STUDIO_FFPROBE", "./tools/ffprobe")
+    monkeypatch.setenv("YAP_STUDIO_CHROME", "./tools/chrome")
+    monkeypatch.setenv("YAP_STUDIO_DATA_DIR", "./data")
+    monkeypatch.setenv("YAP_STUDIO_CACHE", "./cache")
+    monkeypatch.setenv("YAP_STUDIO_CONFIG", "./config")
+
+    env = keep._preserved_env()
+    assert env["YAP_STUDIO_FFMPEG"] == os.path.abspath("./tools/ffmpeg")
+    assert env["YAP_STUDIO_FFPROBE"] == os.path.abspath("./tools/ffprobe")
+    assert env["YAP_STUDIO_CHROME"] == os.path.abspath("./tools/chrome")
+    assert env["YAP_STUDIO_DATA_DIR"] == os.path.abspath("./data")
+    assert env["YAP_STUDIO_CACHE"] == os.path.abspath("./cache")
+    assert env["YAP_STUDIO_CONFIG"] == os.path.abspath("./config")
+
+
+def test_load_tokens_tightens_broad_permissions_and_rejects_unfixable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yap_studio.errors import InputError
+    from yap_studio.review import tokens
+
+    sha = "a" * 64
+    token_file = tmp_path / "tokens.json"
+    tok = "T" * 32
+    tokens.save_tokens(token_file, list_token=None, video_tokens={sha: tok})
+    token_file.chmod(0o644)
+    assert token_file.stat().st_mode & 0o777 == 0o644
+
+    # Unchanged resolve_tokens still tightens permissions back to 0600.
+    list_tok, video_toks = tokens.resolve_tokens(token_file, shas=[sha], needs_list=False)
+    assert list_tok is None
+    assert video_toks == {sha: tok}
+    assert token_file.stat().st_mode & 0o777 == 0o600
+
+    # Corrupt 0644 file is rejected without altering its permissions.
+    unrelated = tmp_path / "unrelated.json"
+    unrelated.write_text('{"hello": "world"}')
+    unrelated.chmod(0o644)
+    with pytest.raises(InputError, match="not a valid review token file"):
+        tokens.load_tokens(unrelated)
+    assert unrelated.stat().st_mode & 0o777 == 0o644
+
+    # Valid 0644 file whose permissions cannot be tightened is rejected.
+    token_file.chmod(0o644)
+    monkeypatch.setattr(os, "fchmod", lambda _fd, _mode: (_ for _ in ()).throw(PermissionError()))
+    with pytest.raises(InputError, match="readable by other users"):
+        tokens.load_tokens(token_file)
+
+
+

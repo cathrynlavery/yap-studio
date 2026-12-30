@@ -70,12 +70,27 @@ def _status_path(label: str) -> Path:
     return background.directory() / f"keep-status-{label}.json"
 
 
+_PASSTHROUGH_ENV_KEYS = ("PATH", "HOME")
+_PATH_ENV_KEYS = (
+    "YAP_STUDIO_DATA_DIR",
+    "YAP_STUDIO_CACHE",
+    "YAP_STUDIO_CONFIG",
+    "YAP_STUDIO_FFMPEG",
+    "YAP_STUDIO_FFPROBE",
+    "YAP_STUDIO_CHROME",
+)
+
+
 def _preserved_env() -> dict[str, str]:
     env: dict[str, str] = {}
-    for key in ("PATH", "HOME", "YAP_STUDIO_DATA_DIR", "YAP_STUDIO_CACHE", "YAP_STUDIO_CONFIG"):
+    for key in _PASSTHROUGH_ENV_KEYS:
         value = os.environ.get(key)
         if value:
             env[key] = value
+    for key in _PATH_ENV_KEYS:
+        value = os.environ.get(key)
+        if value:
+            env[key] = os.path.abspath(os.path.expanduser(value))
     return env
 
 
@@ -108,19 +123,39 @@ def _run_launchctl(argv: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _is_not_loaded(result: subprocess.CompletedProcess[str]) -> bool:
+    if result.returncode == 0:
+        return False
+    if result.returncode in {3, 113}:
+        return True
+    text = f"{result.stdout}\n{result.stderr}".lower()
+    return any(
+        phrase in text
+        for phrase in (
+            "no such process",
+            "could not find service",
+            "could not find specified service",
+            "service not found",
+        )
+    )
+
+
 def _bootout(label: str, plist: Path) -> bool:
-    """Unload a LaunchAgent via bootout with unload -w fallback; return whether launchctl ran."""
+    """Unload a LaunchAgent; return True only if unloaded or confirmed not loaded."""
     domain = _domain()
     try:
         res1 = _run_launchctl(["launchctl", "bootout", f"{domain}/{label}"])
-        if res1.returncode == 0:
+        if res1.returncode == 0 or _is_not_loaded(res1):
             return True
         if plist.exists():
             res2 = _run_launchctl(["launchctl", "bootout", domain, str(plist)])
-            if res2.returncode == 0:
+            if res2.returncode == 0 or _is_not_loaded(res2):
                 return True
-            _run_launchctl(["launchctl", "unload", "-w", str(plist)])
-        return True
+            res3 = _run_launchctl(["launchctl", "unload", "-w", str(plist)])
+            if res3.returncode == 0 or _is_not_loaded(res3):
+                return True
+        check = _run_launchctl(["launchctl", "print", f"{domain}/{label}"])
+        return _is_not_loaded(check)
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -201,7 +236,13 @@ def install(
     child_log = record.with_suffix(".log")
     supervisor_log = folder / f"keep-{label}.log"
 
-    _bootout(label, plist)
+    if not _bootout(label, plist):
+        background.error(
+            f"could not unload existing launchd agent {label}; try again",
+            "review_keep_failed",
+            json_output=json_output,
+        )
+        return None
     background.remove_record(record)
     status_file.unlink(missing_ok=True)
 
@@ -523,6 +564,16 @@ def supervise(spec_file: Path, *, stop_event: threading.Event | None = None) -> 
                 break
 
             if saved is None or child.poll() is not None:
+                # If a remembered ephemeral port became busy, retry on an ephemeral port first.
+                if spec.get("port") in (None, 0) and bound_port is not None:
+                    bound_port = None
+                    spec.pop("bound_port", None)
+                    if not should_stop() and spec_file.exists():
+                        try:
+                            background.write_json(spec_file, spec)
+                        except OSError:
+                            pass
+                    continue
                 if status_file is not None and startup_failures == 0:
                     try:
                         background.write_json(
@@ -534,9 +585,6 @@ def supervise(spec_file: Path, *, stop_event: threading.Event | None = None) -> 
                         )
                     except OSError:
                         pass
-                # If a remembered ephemeral port became busy, fall back to ephemeral on next try.
-                if spec.get("port") in (None, 0) and bound_port is not None:
-                    bound_port = None
                 startup_failures += 1
                 wait_stop(_backoff_seconds(startup_failures))
                 continue
@@ -685,6 +733,16 @@ def stop_kept(
             background.remove_record(record_path)
 
         _cleanup_agent_files(label, plist, path, record_path)
+        if (
+            not spec.get("versions")
+            and spec.get("port") in (None, 0)
+            and not (type(spec.get("bound_port")) is int and 1 <= spec["bound_port"] <= 65535)
+            and saved is not None
+            and isinstance(saved.get("document"), dict)
+        ):
+            live_port = _document_bound_port(saved["document"])
+            if type(live_port) is int and 1 <= live_port <= 65535:
+                spec = {**spec, "bound_port": live_port}
         stopped_specs.append(spec)
         stopped.append({"pid": pid, "url": url, "label": label})
     return stopped, failed, handled_records, stopped_specs

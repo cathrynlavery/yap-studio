@@ -2278,14 +2278,39 @@ class ReviewServer:
                             or getattr(review, "list_token", None) is not None)
                 if multiple:
                     if path == "/":
-                        if not self._authorized(query, review.list_token):
-                            self._error(403, "forbidden", "invalid review token")
-                        elif self.command != "GET":
-                            self._error(
-                                405, "method_not_allowed", "method not allowed", {"Allow": "GET"}
-                            )
-                        else:
-                            self._list_page()
+                        if (review.list_token is not None
+                                and self._authorized(query, review.list_token)):
+                            if self.command != "GET":
+                                self._error(
+                                    405, "method_not_allowed", "method not allowed",
+                                    {"Allow": "GET"},
+                                )
+                            else:
+                                self._list_page()
+                            return
+                        matched_video = next(
+                            (
+                                (number, video)
+                                for number, video in enumerate(review.videos, 1)
+                                if self._authorized(query, video.token)
+                            ),
+                            None,
+                        )
+                        if matched_video is not None:
+                            if self.command != "GET":
+                                self._error(
+                                    405, "method_not_allowed", "method not allowed",
+                                    {"Allow": "GET"},
+                                )
+                            else:
+                                number, video = matched_video
+                                location = (
+                                    f"/v/{number}/?t={quote(video.token, safe='')}"
+                                    if "t" in query else f"/v/{number}/"
+                                )
+                                self._bytes(302, b"", None, {"Location": location})
+                            return
+                        self._error(403, "forbidden", "invalid review token")
                         return
                     if path == "/api/list":
                         if not self._authorized(query, review.list_token):

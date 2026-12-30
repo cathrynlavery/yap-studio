@@ -63,28 +63,38 @@ def load_tokens(path: Path) -> dict[str, Any] | None:
             raise InputError(str(checked), "token file must be a regular file")
         with os.fdopen(fd, "r", encoding="utf-8") as handle:
             data = json.load(handle)
+            if (
+                not isinstance(data, dict)
+                or set(data) != {"schema", "list", "videos"}
+                or data["schema"] != SCHEMA
+                or (data["list"] is not None and not is_valid_token(data["list"]))
+                or not isinstance(data["videos"], dict)
+                or any(
+                    not isinstance(sha, str)
+                    or SHA256_RE.fullmatch(sha) is None
+                    or not is_valid_token(token)
+                    for sha, token in data["videos"].items()
+                )
+            ):
+                raise InputError(
+                    str(checked),
+                    "not a valid review token file; move it aside to start fresh",
+                )
+            if os.name == "posix" and (info.st_mode & 0o077) != 0:
+                try:
+                    os.fchmod(handle.fileno(), 0o600)
+                except OSError as exc:
+                    raise InputError(
+                        str(checked),
+                        "token file is readable by other users and its permissions could not "
+                        f"be tightened to 0600: {exc.strerror or exc}",
+                    ) from exc
     except InputError:
         raise
     except (OSError, UnicodeError, ValueError) as exc:
         raise InputError(
             str(checked), "not a valid review token file; move it aside to start fresh",
         ) from exc
-    if (
-        not isinstance(data, dict)
-        or set(data) != {"schema", "list", "videos"}
-        or data["schema"] != SCHEMA
-        or (data["list"] is not None and not is_valid_token(data["list"]))
-        or not isinstance(data["videos"], dict)
-        or any(
-            not isinstance(sha, str)
-            or SHA256_RE.fullmatch(sha) is None
-            or not is_valid_token(token)
-            for sha, token in data["videos"].items()
-        )
-    ):
-        raise InputError(
-            str(checked), "not a valid review token file; move it aside to start fresh",
-        )
     return {"schema": SCHEMA, "list": data["list"], "videos": dict(data["videos"])}
 
 
