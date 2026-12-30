@@ -459,6 +459,7 @@ class ReviewServer:
         tab: str | None = None,
         no_covers: bool = False,
         socket_timeout: float = 30.0,
+        list_token: str | None = None,
     ) -> None:
         from yap_studio.review.phone import is_lan_address
 
@@ -497,9 +498,14 @@ class ReviewServer:
         )
         if len({video.sha256 for video in self.videos}) != len(self.videos):
             raise ValidationError("media", "duplicate video; give each video's contents only once")
-        self.list_token = secrets.token_urlsafe(24) if (
-            len(self.videos) > 1 or covers or tabs is not None
-        ) else None
+        if list_token is not None:
+            from yap_studio.review.tokens import is_valid_token
+
+            if not is_valid_token(list_token):
+                raise ValueError("list_token must be a valid URL-safe review token")
+        self.list_token = (
+            list_token if list_token is not None else secrets.token_urlsafe(24)
+        ) if (len(self.videos) > 1 or covers or tabs is not None) else None
         self._thumbnails: dict[str, bytes] = {}
         self._thumbnail_lock = threading.Lock()
         self._thumbnail_inflight: dict[str, _ThumbnailFlight] = {}

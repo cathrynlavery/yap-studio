@@ -1,0 +1,2 @@
+- Add `review --token-file PATH` and automatic token reuse for detached reviews on a fixed port so relaunches keep existing list and video links working.
+- Add `review --keep` on macOS to register a `launchd` LaunchAgent with health-check restarts across reboots and server stalls; `review --stop` unloads and cleans it up.

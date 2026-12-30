@@ -727,9 +727,19 @@ def _review_ask(args: argparse.Namespace) -> int:
 
 def _review(args: argparse.Namespace) -> int:
     """Start local review sessions for videos on one server."""
-    from yap_studio.review import detach
+    import os
+    from dataclasses import replace
+
+    from yap_studio.review import detach, keep, tokens
     from yap_studio.review.server import ReviewServer
     from yap_studio.review.tabs import TAB_ID
+
+    keep_supervise = getattr(args, "keep_supervise", None)
+    if keep_supervise is not None:
+        return keep.supervise(Path(keep_supervise))
+
+    use_keep = getattr(args, "keep", False)
+    token_file = getattr(args, "token_file", None)
 
     try:
         if args.covers and args.versions:
@@ -744,36 +754,80 @@ def _review(args: argparse.Namespace) -> int:
         _review_error(exc, json_output=args.json)
         return 2
 
-    if (args.stop or args.detach) and not detach.posix_supported():
+    if args.stop:
+        incompatible = (args.detach or use_keep or args.phone or args.public_base is not None
+                        or args.versions or args.port is not None or token_file is not None)
+        if incompatible:
+            error = ValidationError("stop", "cannot combine --stop with --detach, --keep, "
+                                    "--phone, --public-base, --versions, --port or --token-file")
+            _review_error(error, json_output=args.json)
+            return 2
+        if not detach.posix_supported():
+            _review_error(YapError(
+                "background reviews need macOS or Linux", code="background_unsupported",
+                suggested_action="run review without --detach and keep it open",
+            ), json_output=args.json)
+            return 2
+        return detach.stop(args.media if args.media else None, json_output=args.json)
+
+    if use_keep and not keep.supported():
+        _review_error(YapError(
+            "kept reviews need macOS launchd", code="keep_unsupported",
+            suggested_action="run review --detach without --keep",
+        ), json_output=args.json)
+        return 2
+    if (args.detach or use_keep) and not detach.posix_supported():
         _review_error(YapError(
             "background reviews need macOS or Linux", code="background_unsupported",
             suggested_action="run review without --detach and keep it open",
         ), json_output=args.json)
         return 2
-    if args.stop:
-        incompatible = (args.detach or args.phone or args.public_base is not None
-                        or args.versions or args.port is not None)
-        if incompatible:
-            error = ValidationError("stop", "cannot combine --stop with --detach, --phone, "
-                                    "--public-base, --versions or --port")
-            _review_error(error, json_output=args.json)
-            return 2
-        return detach.stop(args.media if args.media else None, json_output=args.json)
     if not args.media:
         _review_error(YapError("give at least one video or project folder", code="missing_media"),
                       json_output=args.json)
         return 2
+
+    env_token_file = os.environ.get(tokens.ENV_TOKEN_FILE)
+    active_token_file: Path | None = (
+        token_file if token_file is not None
+        else (Path(env_token_file) if env_token_file and args.detached_record is not None else None)
+    )
     try:
+        if token_file is not None:
+            tokens.load_tokens(token_file)
         store, videos, allowed_hosts = _prepare_review(args)
     except YapError as exc:
         _review_error(exc, json_output=args.json)
         return 2
-    if args.detach:
-        return detach.start(
-            args,
-            newest_sha=videos[0].sha256 if args.versions else None,
-            cover_shas=tuple(video.sha256 for video in videos[1:]) if args.versions else (),
-        )
+    if args.detach or use_keep:
+        try:
+            return detach.start(
+                args,
+                newest_sha=videos[0].sha256 if args.versions else None,
+                cover_shas=tuple(video.sha256 for video in videos[1:]) if args.versions else (),
+            )
+        except YapError as exc:
+            _review_error(exc, json_output=args.json)
+            return 2
+    list_token: str | None = None
+    if active_token_file is not None:
+        try:
+            needs_list = len(videos) > 1 or args.covers or args.tabs is not None
+            non_series_shas = [video.sha256 for video in videos if video.series is None]
+            if needs_list or non_series_shas:
+                list_token, video_tokens = tokens.resolve_tokens(
+                    active_token_file,
+                    shas=non_series_shas,
+                    needs_list=needs_list,
+                )
+                videos = [
+                    video if video.series is not None
+                    else replace(video, token=video_tokens[video.sha256])
+                    for video in videos
+                ]
+        except YapError as exc:
+            _review_error(exc, json_output=args.json)
+            return 2
     if args.port is None:
         args.port = 0
     first = videos[0]
@@ -784,7 +838,7 @@ def _review(args: argparse.Namespace) -> int:
             port=args.port, token=first.token, media_identity=first.media_identity,
             allowed_hosts=hosts, additional_videos=videos[1:], series=first.series,
             cover_for=first.cover_for, covers=args.covers, tabs=args.tabs, tab=args.tab,
-            no_covers=not args.covers and not args.versions,
+            no_covers=not args.covers and not args.versions, list_token=list_token,
         )
 
     stopping = False
@@ -2149,9 +2203,16 @@ def _parser() -> argparse.ArgumentParser:
     )
     review_parser.add_argument("--detach", action="store_true",
                                help="keep serving after this command returns")
+    review_parser.add_argument("--keep", action="store_true",
+                               help="keep a detached review running across reboots and stalls "
+                               "via macOS launchd")
+    review_parser.add_argument("--token-file", type=Path, metavar="PATH",
+                               help="read and save review tokens in this private file so "
+                               "relaunches keep the same URLs")
     review_parser.add_argument("--stop", action="store_true",
                                help="stop matching background reviews, or all without MEDIA")
     review_parser.add_argument("--detached-record", help=argparse.SUPPRESS)
+    review_parser.add_argument("--keep-supervise", help=argparse.SUPPRESS)
     review_parser.add_argument("--refresh-tabs", action="store_true", help=argparse.SUPPRESS)
     review_parser.set_defaults(func=_review)
     from yap_studio.review.hooks import add_parser as add_hooks_parser
