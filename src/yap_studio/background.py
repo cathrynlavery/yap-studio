@@ -166,8 +166,9 @@ def terminate(child: subprocess.Popen) -> None:
         child.wait(timeout=5)
 
 
-def spawn_record(command: list[str], *, kind: str, cwd: str | None = None
-                 ) -> tuple[subprocess.Popen, Path, Path]:
+def spawn_record(
+    command: list[str], *, kind: str, cwd: str | None = None, env: dict[str, str] | None = None,
+) -> tuple[subprocess.Popen, Path, Path]:
     folder = directory()
     folder.mkdir(parents=True, mode=0o700, exist_ok=True)
     folder.chmod(0o700)
@@ -176,9 +177,17 @@ def spawn_record(command: list[str], *, kind: str, cwd: str | None = None
     log = folder / f"{identifier}.log"
     try:
         with private_file(log) as output:
-            child = subprocess.Popen([*command, "--detached-record", str(record)], cwd=cwd,
-                                     stdin=subprocess.DEVNULL, stdout=output, stderr=output,
-                                     close_fds=True, start_new_session=True)
+            popen_kwargs: dict[str, object] = {
+                "cwd": cwd,
+                "stdin": subprocess.DEVNULL,
+                "stdout": output,
+                "stderr": output,
+                "close_fds": True,
+                "start_new_session": True,
+            }
+            if env is not None:
+                popen_kwargs["env"] = env
+            child = subprocess.Popen([*command, "--detached-record", str(record)], **popen_kwargs)
     except OSError:
         log.unlink(missing_ok=True)
         raise

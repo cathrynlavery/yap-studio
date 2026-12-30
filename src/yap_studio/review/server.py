@@ -459,6 +459,7 @@ class ReviewServer:
         tab: str | None = None,
         no_covers: bool = False,
         socket_timeout: float = 30.0,
+        list_token: str | None = None,
     ) -> None:
         from yap_studio.review.phone import is_lan_address
 
@@ -497,9 +498,14 @@ class ReviewServer:
         )
         if len({video.sha256 for video in self.videos}) != len(self.videos):
             raise ValidationError("media", "duplicate video; give each video's contents only once")
-        self.list_token = secrets.token_urlsafe(24) if (
-            len(self.videos) > 1 or covers or tabs is not None
-        ) else None
+        if list_token is not None:
+            from yap_studio.review.tokens import is_valid_token
+
+            if not is_valid_token(list_token):
+                raise ValueError("list_token must be a valid URL-safe review token")
+        self.list_token = (
+            list_token if list_token is not None else secrets.token_urlsafe(24)
+        ) if (len(self.videos) > 1 or covers or tabs is not None) else None
         self._thumbnails: dict[str, bytes] = {}
         self._thumbnail_lock = threading.Lock()
         self._thumbnail_inflight: dict[str, _ThumbnailFlight] = {}
@@ -2272,14 +2278,48 @@ class ReviewServer:
                             or getattr(review, "list_token", None) is not None)
                 if multiple:
                     if path == "/":
-                        if not self._authorized(query, review.list_token):
-                            self._error(403, "forbidden", "invalid review token")
-                        elif self.command != "GET":
-                            self._error(
-                                405, "method_not_allowed", "method not allowed", {"Allow": "GET"}
+                        if (review.list_token is not None
+                                and self._authorized(query, review.list_token)):
+                            if self.command != "GET":
+                                self._error(
+                                    405, "method_not_allowed", "method not allowed",
+                                    {"Allow": "GET"},
+                                )
+                            else:
+                                self._list_page()
+                            return
+                        # Preserve saved single-video browser bookmarks (/?t=<video-token>) when
+                        # a review expands to a list, while keeping header-authenticated list
+                        # access (X-Yap-Token) restricted strictly to review.list_token.
+                        query_token = (
+                            query.get("t", [None])[0]
+                            if (self.headers.get("X-Yap-Token") is None
+                                and accepts_query_token(self.command))
+                            else None
+                        )
+                        if query_token is not None:
+                            matched_video = next(
+                                (
+                                    (number, video)
+                                    for number, video in enumerate(review.videos, 1)
+                                    if hmac.compare_digest(
+                                        query_token.encode("utf-8"), video.token.encode("utf-8"),
+                                    )
+                                ),
+                                None,
                             )
-                        else:
-                            self._list_page()
+                            if matched_video is not None:
+                                if self.command != "GET":
+                                    self._error(
+                                        405, "method_not_allowed", "method not allowed",
+                                        {"Allow": "GET"},
+                                    )
+                                else:
+                                    number, video = matched_video
+                                    location = f"/v/{number}/?t={quote(video.token, safe='')}"
+                                    self._bytes(302, b"", None, {"Location": location})
+                                return
+                        self._error(403, "forbidden", "invalid review token")
                         return
                     if path == "/api/list":
                         if not self._authorized(query, review.list_token):
